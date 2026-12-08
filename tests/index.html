@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Seam Tests</title>
+<style>
+  :root { color-scheme: dark; }
+  body { background: #0e0f12; color: #e8e6e3; font: 13px/1.5 system-ui, sans-serif; margin: 0; padding: 16px; }
+  h1 { font-size: 16px; margin: 0 0 4px; }
+  #sum { margin: 0 0 12px; color: #8b919b; }
+  .t { padding: 6px 10px; border-left: 3px solid #444; margin: 4px 0; background: #16181c; border-radius: 4px; }
+  .t.pass { border-color: #46d37a; }
+  .t.fail { border-color: #e5484d; }
+  .t small { display: block; color: #8b919b; white-space: pre-wrap; }
+  #hidden { position: absolute; left: -9999px; width: 900px; }
+</style>
+</head>
+<body>
+  <h1>Seam acceptance and unit tests</h1>
+  <p id="sum">Running…</p>
+  <div id="out"></div>
+  <div id="hidden"></div>
+  <script type="module" src="tests.js"></script>
+</body>
+</html>
