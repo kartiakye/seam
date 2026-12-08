@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Seam Transition Editor</title>
+<link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+  <header class="top">
+    <div class="brand"><span class="logo"></span>Seam</div>
+    <div class="mixctl">
+      <select id="mixSelect" title="Your mixes"></select>
+      <details class="menu"><summary title="Mix options" aria-label="Mix options">⋯</summary>
+        <div class="menu-pop">
+          <button id="newMix">New mix</button>
+          <button id="renameMix">Rename</button>
+          <button id="exportMix" title="Copy this mix's transitions as text">Export</button>
+          <label class="btn" title="Load a mix .json">Import<input type="file" id="importMix" accept=".json,application/json" hidden></label>
+          <hr>
+          <label class="chk" title="Play in a new order each time, with Auto transitions"><input type="checkbox" id="shuffleChk"> Shuffle play</label>
+          <hr>
+          <button id="deleteMix" class="danger-t">Delete mix</button>
+        </div>
+      </details>
+    </div>
+    <div class="transport">
+      <label class="switch" title="Mix on: songs blend with their transitions. Off: they play back to back."><input type="checkbox" id="mixOn" checked><span></span>Mix</label>
+      <label class="switch" title="Beat sync: every song plays at one tempo (half or double time where closer), key unchanged, so every transition is beat-matched with no stretching"><input type="checkbox" id="syncOn"><span></span>Beat sync</label>
+      <label class="syncbpm"><input type="number" id="syncBpm" step="0.1" min="40" max="250" aria-label="Beat sync tempo in BPM" title="The tempo every song plays at" hidden></label>
+      <button id="playMix" class="primary">▶ Play mix</button>
+      <button id="skipBtn" title="Next song">⏭</button>
+      <button id="stopAll" title="Stop (Esc)">■</button>
+      <span id="clock" class="clock">0:00.0</span>
+      <span id="nowPlaying" class="muted np"></span>
+      <label class="vol" title="Master volume"><span aria-hidden="true">🔊</span><input aria-label="Master volume" type="range" id="master" min="0" max="1" step="0.01" value="0.9"></label>
+    </div>
+  </header>
+
+  <main>
+    <aside class="library">
+      <div class="libhead">
+        <h2>Library</h2>
+        <label class="btn primary">+ Add songs<input id="fileInput" type="file" accept="audio/*" multiple hidden></label>
+      </div>
+      <div id="libList" class="liblist"></div>
+      <p class="hint" id="libHint">Drop audio files anywhere (MP3, M4A, WAV, FLAC, OGG). They stay in this browser on this device and are never uploaded. Tap <b>▶ Stems</b> on a song to hear it split into drums, bass, vocals and other, and mute or solo each.</p>
+      <button id="demoBtn" class="demo">Load two demo loops</button>
+    </aside>
+
+    <section class="work">
+      <div class="stripbar">
+        <h2>Playlist</h2>
+        <span id="mixState" class="muted"></span>
+        <span class="spacer"></span>
+        <span id="djStatus" class="muted dj-status" hidden></span>
+        <button id="djStop" hidden>Stop</button>
+        <button id="djBtn" class="dj" title="Plan every transition like a DJ: finds each song's intro, outro, drops and vocals, then picks where and how to mix">✦ AI DJ</button>
+        <button id="undoDj" hidden>Undo DJ</button>
+        <button id="undoReorder" hidden>Undo reorder</button>
+        <details class="menu"><summary title="Playlist options" aria-label="Playlist options">⋯</summary>
+          <div class="menu-pop right">
+            <button id="reorderBtn" title="Re-sequence by tempo, key and energy. The first song stays first.">Smart Reorder</button>
+            <button id="forgetStyle" title="The AI DJ copies the transitions you make by hand. This clears what it has learned.">Forget my style</button>
+          </div>
+        </details>
+      </div>
+      <div class="strip" id="strip"></div>
+
+      <div class="editor" id="editor">
+        <div class="ed-head">
+          <button id="edClose" title="Close the editor">✕</button>
+          <div class="ed-title">Edit transition <span id="edSub" class="muted"></span></div>
+          <span id="edDirty" class="dirty" hidden>Unsaved</span>
+          <span id="edWhy" class="why" hidden></span>
+          <span class="spacer"></span>
+          <button id="edUndo" title="Undo (⌘Z / Ctrl+Z)">Undo</button>
+          <button id="edSave" class="primary" disabled>Save</button>
+        </div>
+        <div class="presets" id="presets"></div>
+        <div class="ed-toolbar sub">
+          <label id="barsWrap">Length <select id="barsSel"></select></label>
+          <span id="noGrid" class="note"></span>
+          <label class="chk" id="tempoWrap" title="Stretch B to A's tempo during the window, without changing its key"><input type="checkbox" id="tempoChk"> Tempo match</label>
+          <span id="syncInfo" hidden></span>
+          <div class="spacer"></div>
+          <button id="previewBtn" class="primary" title="Play this transition (Space)">▶ Play</button>
+          <span class="zoom"><button id="zoomOut" title="Zoom out">−</button><button id="fitBtn" title="Fit the transition">Fit</button><button id="zoomIn" title="Zoom in">+</button></span>
+          <details class="menu"><summary title="More" aria-label="More playback options">⋯</summary>
+            <div class="menu-pop right">
+              <button id="mixHereBtn" title="Play the whole mix from just before this transition">Play mix from here</button>
+              <button id="pinStyleBtn" title="The AI DJ learns from every transition you make, and picks the one that fits each pair. Your favourite is used more often where it fits.">★ Favourite transition</button>
+              <label class="chk">Start playing <select id="prerollSel"><option value="2">2 s</option><option value="4" selected>4 s</option><option value="8">8 s</option></select> before</label>
+            </div>
+          </details>
+        </div>
+        <div class="ings" id="ings"></div>
+        <div class="sheet" id="sheet" hidden></div>
+        <div class="curvebar" id="curvebar" hidden></div>
+        <div class="deckhead" id="headA"></div>
+        <div class="canvasWrap"><canvas id="edCanvas"></canvas><canvas id="edOverlay"></canvas></div>
+        <div class="deckhead" id="headB"></div>
+        <details class="help"><summary>How to edit</summary><p class="hint">Drag the yellow window over song A to choose where A mixes out, or over song B to choose where B comes in. Drag a waveform outside the window to move the song instead (both snap to beats; hold Alt for free). Drag either yellow handle to change the length. Coloured flags mark where each part starts (Intro, Verse, Chorus, Drop, Bridge, Instrumental, Outro); click one to make the mix end right there.
+          In Customize, drag points (they snap to beats and the midpoint); double-click adds a point, double- or right-click removes one. Scroll to zoom, shift-scroll to pan. Click the ruler to play from there.</p></details>
+      </div>
+      <div class="empty" id="emptyEd"></div>
+    </section>
+  </main>
+
+  <div id="dropOverlay">Drop to add songs</div>
+  <div id="toast"></div>
+  <dialog id="dlg">
+    <form method="dialog" id="dlgForm">
+      <h3 id="dlgTitle"></h3>
+      <p id="dlgBody" class="muted"></p>
+      <input id="dlgInput" type="text" autocomplete="off" hidden>
+      <textarea id="dlgText" readonly hidden></textarea>
+      <div class="dlgBtns">
+        <button type="button" id="dlgExtra" hidden></button>
+        <span class="spacer"></span>
+        <button type="button" id="dlgCancel">Cancel</button>
+        <button type="submit" id="dlgOk" class="primary">OK</button>
+      </div>
+    </form>
+  </dialog>
+  <script type="module" src="js/app.js"></script>
+<div id="tempoPop" class="tempopop" hidden></div>
+</body>
+</html>

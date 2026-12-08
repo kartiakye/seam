@@ -1,0 +1,98 @@
+# Seam: song transition editor
+
+A web app for building DJ-style transitions between your own songs. Transitions are planned
+ahead, saved with the playlist and rendered live when it plays. Your audio files are never changed.
+
+## Playlist
+
+- Upload songs (MP3, M4A, WAV, FLAC, OGG). Each one is analysed for a 3-band waveform, BPM and beat
+  grid (with a confidence score), key (shown as a Camelot code like 8A), loudness (LUFS), and per-bar
+  energy and phrase boundaries.
+- Each row shows BPM and key. A red **!** means the song has no clear beat grid, so its transitions are
+  short crossfades instead of beat-matched ones.
+- A chip between two songs shows the transition (**Auto** or **Custom**) and its length.
+  Click it to edit.
+- **Mix** switch: off plays the songs back to back with no gap; on brings the saved transitions back.
+- **Smart Reorder** re-sequences the playlist by tempo, key and energy (the first song stays first).
+  **Undo reorder** puts it back.
+- **Shuffle** plays a new order using Auto transitions only. **⏭** skips to the next song (during a
+  transition it jumps to just after it).
+
+## AI DJ
+
+**✦ AI DJ** plans every transition in the playlist the way a club DJ would:
+
+1. **It reads each song's structure.** Using the per-bar energy, bass, mids and onset density, it splits the
+   song at 8-bar phrase boundaries where the sound changes, and labels the parts: intro, build, drop,
+   groove, breakdown, outro. Parts with strong mids are flagged as likely vocals.
+2. **It finds mix points like a DJ.** Candidates sit on phrase boundaries (as in cue-point research,
+   Zehren et al. 2020). The rules prefer A's outro over B's intro, B's drop landing as A leaves, letting A
+   play out, and they avoid vocals over vocals, drop over drop and clashing keys.
+3. **It picks a technique** for each situation: a long blend for outro into intro, a filter build or noise
+   riser when energy rises, a cut on the one for drop to drop, echo or reverb out when keys clash.
+4. **Claude makes the final call.** In the hosted app, Claude sees both songs' structure and the
+   best-scored candidates for every pair, picks one and a technique for each, keeps the set's energy flowing,
+   and says why. It runs on the viewer's own Claude account and asks once before the first use. Where
+   Claude isn't available (another host, or declined) the rules plan on their own.
+
+DJ-planned chips are marked **✦**; hover one (or open it) to read why. **Undo DJ** puts the previous
+transitions back. Editing a DJ transition and saving it makes it yours.
+
+**Phrase mixing.** Songs are built in 16- and 32-beat phrases (4 and 8 bars). The DJ finds each
+song's phrase grid (where the arrangement changes, which also catches pickups that shift it off the
+first bar) and its choruses. A leaves at the end of a chorus: the overlap is exactly one phrase, 16 or
+32 beats, starting on beat 1 of a phrase and ending on the downbeat where the chorus finishes.
+
+**Where B comes in.** The DJ brings the next song in at its intro, or so the mix ends just as its
+first verse starts. It never comes in on B's chorus or drop; those play after the hand-over.
+
+**It learns your style.** Every transition you make or edit by hand is an example. The DJ remembers
+where in A you leave (even if you cut a song early), where in B you come in, how many bars you mix and
+which ingredients you use. It then prefers mix points like yours and copies the ingredients of your
+most similar transition (shown as *Your style*). Claude sees your examples too. The DJ keeps the
+transitions you made in the current playlist and plans only the rest. To clear what it learned, use
+**⋯ → Forget my style**.
+
+## A transition
+
+Five ingredients, each set to one style:
+
+| Ingredient | Styles |
+|---|---|
+| Volume | Smooth crossfade, Overlap, Fade in fade out, Cut in fade out, Fade in cut out, Center cut, Crossfade, Fade in fast out |
+| EQ (3-band kill: <200 Hz, 200 Hz–2.5 kHz, >2.5 kHz) | Center / End / Start bass swap, 3-band fade, Quick / Long bass cut, Start fade out, Bass fade out, None |
+| Filter (resonant low/high-pass) | Low/high pass in, out and combinations, High pass half out, Noise out end (white-noise riser), None |
+| Effects (outgoing song only) | Reverb out center / cut end / out end, Delay ½ and ¾, Echo ½ ¾ 1 (cut or out), None |
+| Loop (outgoing song) | 1, 2, 4, 8, 16-beat loop, Loop halving, None |
+
+- There are no preset buttons: pick **Auto**, or set each ingredient yourself. (The AI DJ keeps a few built-in recipes for when it hasn't learned your style yet.)
+  Choosing one keeps the position and length. **Auto** resets everything (position, length and styles)
+  from both songs' analysis.
+- **Customize** in an ingredient's sheet lets you drag its curves. Points snap to beats and the midpoint
+  (hold Alt for free), double-click adds a point, double- or right-click removes one, and each segment
+  can be eased or straight. Choosing a new style drops that ingredient's hand-drawn curves.
+- **Length**: 1, 2, 4, 8, 12 or 16 bars. Drag either waveform to move it (snaps to beats), or nudge it
+  10 ms at a time.
+- **Tempo match**: during the window the incoming song is time-stretched to the outgoing song's tempo
+  without changing its key, then eases back to its own tempo over 16 beats. Songs more than 10% apart
+  are never stretched; they get a short crossfade.
+- Edits apply to a draft: **Save** keeps them, **✕** asks before discarding. **Undo** (⌘Z) steps back.
+
+## Playback
+
+Two decks, each: pitch-locked stretch / loop → 3-band isolator → resonant filters → effect send →
+volume → loudness match (to −11 LUFS) → summed → limiter. All automation runs on the audio clock.
+
+## Tests
+
+Open `tests/` in the hosted app (or on a local server). It runs the spec's acceptance tests
+against the real audio graph with an offline render, plus unit tests.
+
+## Limits
+
+- **YouTube / YT Music:** not supported. Their embedded player's audio can't be processed by a web page.
+- **Beat and key detection are automatic and can be wrong.** Tempo detection struggles most with
+  sustained chords and no drums. Fix it with **Fix grid** (BPM, ÷2 / ×2, grid shift) under each song.
+- **The time-stretch is a simple one (WSOLA).** Under about 6% it is clean; near the 10% limit you may
+  hear some smearing on sustained notes.
+- Everything is stored in this browser (IndexedDB). Export / Import moves a mix as `.json`.
