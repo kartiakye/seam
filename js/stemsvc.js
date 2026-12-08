@@ -1,0 +1,81 @@
+// Splits song regions into stems on demand, in a worker, and keeps recent results.
+// Only the parts playback needs are split: a transition window, or the next few seconds of a
+// library preview. Results are AudioBuffers keyed by song and sample range.
+import { splitRegion, regionSlice, STEMS } from './stems.js';
+
+const KEEP = 24;   // regions kept in memory
+
+export class StemService {
+  constructor() {
+    this.cache = new Map();   // key -> Promise<{s0, s1, bufs}>
+    this.worker = null;
+    this.noWorker = false;
+    this.jobs = new Map();
+    this.seq = 0;
+  }
+
+  // Stems of track `id` (decoded as `buf`) for song samples [s0, s1). Resolves to
+  // { s0, s1, bufs: {drums, bass, vocals, other} } with stereo AudioBuffers of length s1 - s0.
+  get(ctx, id, buf, s0, s1, onProgress = null) {
+    s0 = Math.max(0, Math.floor(s0)); s1 = Math.min(buf.length, Math.ceil(s1));
+    const key = `${id}|${buf.sampleRate}|${s0}|${s1}`;
+    if (this.cache.has(key)) {
+      const p = this.cache.get(key);
+      this.cache.delete(key); this.cache.set(key, p);
+      return p;
+    }
+    const chans = [buf.getChannelData(0), buf.getChannelData(buf.numberOfChannels > 1 ? 1 : 0)];
+    const sl = regionSlice(chans, buf.sampleRate, s0, s1);
+    const p = this.run({ L: sl.L, R: sl.R, sr: buf.sampleRate, offset: sl.offset, s0, s1 }, onProgress).then(st => {
+      const bufs = {};
+      for (const k of STEMS) {
+        const b = ctx.createBuffer(2, s1 - s0, buf.sampleRate);
+        b.copyToChannel(st[k].L, 0); b.copyToChannel(st[k].R, 1);
+        bufs[k] = b;
+      }
+      return { s0, s1, bufs };
+    });
+    p.catch(() => this.cache.delete(key));
+    this.cache.set(key, p);
+    while (this.cache.size > KEEP) this.cache.delete(this.cache.keys().next().value);
+    return p;
+  }
+
+  // Already split? (synchronous peek, for the offline renderer and tests)
+  has(id, buf, s0, s1) {
+    return this.cache.has(`${id}|${buf.sampleRate}|${Math.max(0, Math.floor(s0))}|${Math.min(buf.length, Math.ceil(s1))}`);
+  }
+
+  run(job, onProgress) {
+    if (!this.worker && !this.noWorker) {
+      try {
+        this.worker = new Worker(new URL('./stems-worker.js', import.meta.url), { type: 'module' });
+        this.worker.onmessage = e => {
+          const j = this.jobs.get(e.data.id);
+          if (!j) return;
+          if (e.data.progress != null) { j.onProgress?.(e.data.progress); return; }
+          this.jobs.delete(e.data.id);
+          if (e.data.error) j.reject(new Error(e.data.error)); else j.resolve(e.data.stems);
+        };
+        this.worker.onerror = e => {
+          console.warn('Stem worker failed, splitting on the main thread', e.message);
+          this.noWorker = true; this.worker = null;
+          const pending = [...this.jobs.values()];
+          this.jobs.clear();
+          for (const j of pending) this.runHere(j.job, j.onProgress).then(j.resolve, j.reject);
+        };
+      } catch (e) { this.noWorker = true; }
+    }
+    if (this.noWorker) return this.runHere(job, onProgress);
+    const id = ++this.seq;
+    return new Promise((resolve, reject) => {
+      this.jobs.set(id, { resolve, reject, onProgress, job });
+      this.worker.postMessage({ id, ...job }); // copies: the job keeps its arrays for a retry
+    });
+  }
+
+  async runHere(job, onProgress) {
+    await new Promise(r => setTimeout(r, 0));
+    return splitRegion(job.L, job.R, job.sr, job.offset, job.s0, job.s1, onProgress);
+  }
+}
