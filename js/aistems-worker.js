@@ -1,7 +1,7 @@
 // AI stem separation off the main thread: Meta's HTDemucs (MIT) as ONNX, run with ONNX Runtime Web
 // on WebGPU where the browser has it, otherwise on WebAssembly. The model (~172 MB) downloads once
 // and is kept in the browser's Cache Storage.
-import { DemucsProcessor } from './vendor/demucs/processor.js';
+import { DemucsProcessor } from './demucs-processor.js';
 
 let proc = null, loading = null, backend = null;
 
