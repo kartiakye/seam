@@ -11,6 +11,10 @@
 // and tap to play from that spot. The bar above the decks picks the transition, its length and
 // style, previews it, and saves.
 //
+// Above them, a small overview shows both whole songs: tap anywhere to play from there, drag to
+// scrub. Below the mix bar sit the transition's moves (volume, EQ, filter, effects, loop, stems):
+// pick a style for each, or Customize to draw its curves over the window.
+//
 // Each deck also has: SYNC (match this song's tempo to the other deck's, key kept), tempo nudge,
 // live loops, and four stem pads (tap to mute, drag across to set a level; Acapella and
 // Instrumental shortcuts). Stem levels can be set on the next song before it comes in.
@@ -25,6 +29,15 @@ const ZOOMS = [6, 10, 16, 24, 40, 64];   // seconds of mix shown across a deck
 
 const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const mmss = s => { s = Math.max(0, s); return `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`; };
+
+// Mix time at which voice v plays song position p (clamped to the part of the song the mix plays).
+export function songToMix(v, p) {
+  let lo = v.Ts, hi = v.end - 0.02;
+  if (p <= posAt(v, lo)) return lo;
+  if (p >= posAt(v, hi)) return hi;
+  for (let k = 0; k < 40; k++) { const m = (lo + hi) / 2; if (posAt(v, m) < p) lo = m; else hi = m; }
+  return (lo + hi) / 2;
+}
 
 export class Decks {
   // hooks: { onLoop(v, beats), onExit(), getStemPeaks(id) -> Promise<peaks|null>, keyOf(T), looping() }
@@ -48,6 +61,19 @@ export class Decks {
     mix.className = 'dmix';
     root.insertBefore(mix, root.firstChild);
     this.mix = mix;
+    // transition tools (volume, EQ, filter, effect, loop and stem moves, and their curves) sit
+    // under the mix bar; app.js moves the editor's controls in here
+    const tools = document.createElement('div');
+    tools.className = 'dtools';
+    tools.hidden = true;
+    mix.after(tools);
+    this.tools = tools;
+    // overview: both whole songs, small, at the very top, to jump anywhere fast
+    const over = document.createElement('div');
+    over.className = 'dover';
+    over.innerHTML = [0, 1].map(i => `<div class="orow o${i + 1}"><span class="onum">${i + 1}</span><canvas></canvas><span class="otime"></span></div>`).join('');
+    root.insertBefore(over, root.firstChild);
+    this.over = [...over.querySelectorAll('.orow')].map(el => ({ el, cv: el.querySelector('canvas'), time: el.querySelector('.otime'), img: null, key: '' }));
     mix.addEventListener('click', e => {
       const b = e.target.closest('[data-m]');
       if (b && !b.disabled) this.hooks.mixAction(b.dataset.m, b.dataset.v);
@@ -60,8 +86,10 @@ export class Decks {
       const z = e.target.closest('[data-zoom]')?.dataset.zoom;
       if (z) this.zoom = Math.max(0, Math.min(ZOOMS.length - 1, this.zoom - Number(z)));
     });
-    this.ro = new ResizeObserver(() => { for (const d of this.decks) d.dirtySize = true; });
+    this.ro = new ResizeObserver(() => { for (const d of this.decks) d.dirtySize = true; for (const o of this.over) o.key = ''; });
     for (const d of this.decks) this.ro.observe(d.cv);
+    for (const o of this.over) this.ro.observe(o.cv);
+    this.over.forEach((o, i) => this.wireOverview(o, this.decks[i]));
   }
 
   buildDeck(i) {
@@ -135,12 +163,93 @@ export class Decks {
     cv.addEventListener('pointercancel', () => { g = null; });
   }
 
+  // Overview: tap a spot to play from there; drag to scrub. Times outside the part of the song
+  // the mix reaches are clamped to where it comes in or goes out.
+  wireOverview(o, d) {
+    let g = null;
+    const timeAt = e => {
+      const v = d.v, r = o.cv.getBoundingClientRect();
+      if (!v || !r.width) return null;
+      const p = Math.max(0, Math.min(1, (e.clientX - r.left) / r.width)) * v.track.duration;
+      return songToMix(v, p);
+    };
+    o.cv.addEventListener('pointerdown', e => {
+      if (!d.v) return;
+      o.cv.setPointerCapture?.(e.pointerId);
+      g = { x: e.clientX, moved: false };
+    });
+    o.cv.addEventListener('pointermove', e => {
+      if (!g) return;
+      if (!g.moved && Math.abs(e.clientX - g.x) < 4) return;
+      g.moved = true;
+      const t = timeAt(e);
+      if (t != null) this.hooks.scrub(t);
+    });
+    o.cv.addEventListener('pointerup', e => {
+      if (!g) return;
+      const G = g; g = null;
+      if (G.moved) { this.hooks.dragEnd(false); return; }
+      const t = timeAt(e);
+      if (t != null) this.hooks.tapAt(t);
+    });
+    o.cv.addEventListener('pointercancel', () => { g = null; });
+  }
+
+  drawOverview(o, d, now) {
+    const v = d.v;
+    o.el.classList.toggle('idle', !v);
+    const r = o.cv.getBoundingClientRect(), dpr = Math.min(2, window.devicePixelRatio || 1);
+    const W = Math.max(50, Math.round(r.width * dpr)), H = Math.max(16, Math.round(r.height * dpr));
+    if (o.cv.width !== W || o.cv.height !== H) { o.cv.width = W; o.cv.height = H; o.key = ''; }
+    const g = o.cv.getContext('2d');
+    if (!v) { g.clearRect(0, 0, W, H); if (o.time.textContent) o.time.textContent = ''; return; }
+    const T = v.track, dur = T.duration;
+    const key = `${T.id}|${W}|${H}`;
+    if (o.key !== key) {       // the whole song's waveform, coloured by frequency, drawn once
+      o.key = key;
+      o.img = document.createElement('canvas'); o.img.width = W; o.img.height = H;
+      const c = o.img.getContext('2d'), pk = T.peaks, n = pk.low.length, mid = H / 2;
+      for (let x = 0; x < W; x++) {
+        const i0 = Math.floor(x / W * n), i1 = Math.max(i0 + 1, Math.floor((x + 1) / W * n));
+        let l = 0, m = 0, h = 0;
+        for (let i = i0; i < i1 && i < n; i++) { if (pk.low[i] > l) l = pk.low[i]; if (pk.mid[i] > m) m = pk.mid[i]; if (pk.high[i] > h) h = pk.high[i]; }
+        l /= 255; m /= 255; h /= 255;
+        const amp = Math.max(l, m * 0.95, h * 0.85);
+        if (amp < 0.01) continue;
+        const wl = l * l, wm = m * m, wh = h * h, ws = wl + wm + wh || 1;
+        const col = k => Math.round((BAND_RGB.low[k] * wl + BAND_RGB.mid[k] * wm + BAND_RGB.high[k] * wh) / ws * (0.6 + 0.4 * amp));
+        c.fillStyle = `rgb(${col(0)},${col(1)},${col(2)})`;
+        const hh = Math.max(1, amp * (mid - 1));
+        c.fillRect(x, mid - hh, 1, hh * 2);
+      }
+    }
+    g.clearRect(0, 0, W, H);
+    g.drawImage(o.img, 0, 0);
+    const X = p => p / dur * W;
+    // the parts of the song the mix never plays are dimmed
+    const pa = posAt(v, v.Ts), pb = posAt(v, v.end);
+    g.fillStyle = 'rgba(12, 13, 16, 0.72)';
+    if (pa > 0.05) g.fillRect(0, 0, X(pa), H);
+    if (pb < dur - 0.05) g.fillRect(X(pb), 0, W - X(pb), H);
+    for (const seg of [v.in, v.out]) {
+      if (!seg) continue;
+      const xa = X(posAt(v, seg.start)), xb = X(posAt(v, seg.start + seg.dur));
+      g.fillStyle = 'rgba(255, 211, 110, 0.25)'; g.fillRect(xa, 0, Math.max(2, xb - xa), H);
+      g.fillStyle = '#ffd36e'; g.fillRect(xa, 0, dpr, H); g.fillRect(xb - dpr, 0, dpr, H);
+    }
+    const pNow = posAt(v, Math.max(v.Ts, Math.min(v.end, now)));
+    g.fillStyle = '#fff'; g.fillRect(Math.round(X(pNow)) - dpr, 0, 2 * dpr, H);
+    const t = `${mmss(pNow)} / ${mmss(dur)}`;
+    if (o.time.textContent !== t) o.time.textContent = t;
+  }
+
   renderMix() {
     const st = this.hooks.mixState();
     const sig = JSON.stringify(st);
     if (sig === this.mixSig) return;
     this.mixSig = sig;
     this.mix.hidden = !st;
+    this.tools.hidden = !st;
     if (!st) { this.mix.innerHTML = ''; return; }
     const opt = (v, l, on) => `<option value="${v}"${on ? ' selected' : ''}>${esc(l)}</option>`;
     this.mix.innerHTML = `<div class="mrow">
@@ -227,6 +336,7 @@ export class Decks {
     const as = this.bar.querySelector('[data-autosync]');
     if (as.checked !== this.hooks.autoSyncOn()) as.checked = this.hooks.autoSyncOn();
     for (const d of this.decks) this.drawDeck(d, now, voices, L, loopsAllowed);
+    this.over.forEach((o, i) => this.drawOverview(o, this.decks[i], now));
   }
 
   drawDeck(d, now, voices, L, loopsAllowed) {

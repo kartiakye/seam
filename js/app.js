@@ -8,7 +8,8 @@ import {
 } from './curves.js';
 import { buildTimeline, transitionTiming, beatMatchable, gridOk, RAMP_BEATS, MAX_TEMPO, syncRate, rhoOf, pickRate, posAt, timeAtPos } from './timeline.js';
 import { autoTransition, smartReorder, camelotOf, PLACEMENT_V } from './auto.js';
-import { planMix } from './dj.js';
+import { planMix, radioTransition, vocalBarsFrom } from './dj.js';
+import { matchSet, energyArc } from './setbuilder.js';
 import { collectExamples, learnStyle, save as saveStyle, forget as forgetStyle, isMine, exampleOf, pin as pinStyle } from './style.js';
 import { STEMS, STEM_LABELS } from './stems.js';
 import * as audius from './audius.js';
@@ -249,12 +250,14 @@ function toast(msg) {
 // ---------- transitions ----------
 const pairKey = (a, b) => `${a}>${b}`;
 
+// A pair's automatic transition: the usual placement, or a radio edit when the mix asks for one.
+function autoFor(A, B, m = S.mix) { return m?.radio ? radioTransition(A, B) : autoTransition(A, B); }
 function transitionAt(i) {
   const ids = S.mix.trackIds;
   const A = S.tracks.get(ids[i]), B = S.tracks.get(ids[i + 1]);
   if (!A || !B) return null;
   const k = pairKey(ids[i], ids[i + 1]);
-  if (!S.mix.trans[k]) { S.mix.trans[k] = autoTransition(A, B); saveMix(); }
+  if (!S.mix.trans[k]) { S.mix.trans[k] = autoFor(A, B); saveMix(); }
   return { A, B, tr: S.mix.trans[k], k };
 }
 
@@ -276,7 +279,7 @@ function fullTimeline() {
 function shuffledTimeline() {
   const tracks = mixTracks();
   for (let i = tracks.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [tracks[i], tracks[j]] = [tracks[j], tracks[i]]; }
-  const trans = tracks.slice(1).map((B, i) => autoTransition(tracks[i], B));
+  const trans = tracks.slice(1).map((B, i) => autoFor(tracks[i], B));
   return buildTimeline(tracks, trans, { mixOn: S.mix.mixOn !== false });
 }
 
@@ -288,7 +291,7 @@ function refreshAutos(trackId) {
       const [a, b] = k.split('>');
       if (!tr.auto || (a !== trackId && b !== trackId)) continue;
       const A = S.tracks.get(a), B = S.tracks.get(b);
-      if (A && B) { m.trans[k] = autoTransition(A, B); changed = true; }
+      if (A && B) { m.trans[k] = autoFor(A, B, m); changed = true; }
     }
     if (changed) db.put('mixes', m);
   }
@@ -393,12 +396,25 @@ function renderAiStatus() {
   el.textContent = t;
   $('#aiRetry').hidden = m.state !== 'error';
 }
+// Once a song has AI stems, its vocals come from the vocal stem: the DJ then really knows where
+// the singing is, and never stacks two vocals.
+async function learnVocals(id) {
+  const T = S.tracks.get(id);
+  if (!T || !T.bars) return;
+  const pk = await engine.ai.peaks(id);
+  const vb = pk && vocalBarsFrom(T, pk);
+  if (!vb) return;
+  T.vocalBars = vb;
+  saveTrack(T); refreshAutos(id);
+  if (S.draft && editor.tr) renderControls();
+  renderStrip();
+}
 let aiRender = 0;
-engine.ai.on(what => {
+engine.ai.on((what, id) => {
   if (what === 'model' || what === 'state') { renderAiStatus(); return; }
   const now = performance.now();
   if (what === 'done' || what === 'failed' || !engine.ai.current || now - aiRender > 500) { aiRender = now; renderAiStatus(); if (!S.lib || S.play?.kind !== 'lib') renderLibrary(); }
-  if (what === 'done') decks?.refreshPeaks?.();
+  if (what === 'done') { decks?.refreshPeaks?.(); learnVocals(id); }
 });
 
 function renderLibrary() {
@@ -623,6 +639,7 @@ function renderStrip() {
   $('#undoDj').hidden = !S.djUndo || !!S.djRun;
   applyTempo();
   $('#syncOn').checked = !!S.mix.sync?.on;
+  $('#radioChk').checked = !!S.mix.radio;
   $('#syncBpm').hidden = !S.mix.sync?.on;
   if (document.activeElement !== $('#syncBpm')) $('#syncBpm').value = syncBpm().toFixed(1);
   if (!ids.length) { el.innerHTML = '<div class="empty" style="padding:20px">Add songs from the library with <b>+ Add</b>.</div>'; return; }
@@ -765,6 +782,98 @@ $('#reorderBtn').addEventListener('click', async () => {
   saveMix(); renderStrip(); renderEditor();
   toast('Reordered by tempo, key and energy.');
 });
+$('#arcBtn').addEventListener('click', async () => {
+  if (!(await confirmDiscard())) return;
+  stopAll();
+  const before = S.mix.trackIds.slice();
+  const next = energyArc(mixTracks()).map(T => T.id);
+  if (next.join() === before.join()) { toast('Already in an energy arc.'); return; }
+  S.reorderUndo = before;
+  S.mix.trackIds = next;
+  closeEditor(true);
+  saveMix(); renderStrip(); renderEditor();
+  toast('Ordered as an energy arc: warm up, peak in the middle, wind down.');
+});
+
+// ---------- radio edits ----------
+function setRadio(on) {
+  if (!!S.mix.radio === on) return;
+  S.mix.radio = on;
+  let planned = 0;
+  for (const [k, tr] of Object.entries(S.mix.trans)) {
+    const [a, b] = k.split('>'), A = S.tracks.get(a), B = S.tracks.get(b);
+    if (!A || !B) continue;
+    if (tr.auto) S.mix.trans[k] = autoFor(A, B); else planned++;
+  }
+  if (S.draft) { const t = S.mix.trans[S.draft.k]; if (t?.auto && !S.draft.dirty) { S.draft.tr = cloneTr(t); renderEditor(); } }
+  saveMix(); renderStrip();
+  toast(on ? `Radio edits on: songs leave after their first chorus.${planned ? ` Tap AI DJ to re-plan the ${planned} transition${planned > 1 ? 's' : ''} it or you set by hand.` : ''}` : 'Radio edits off: songs play out to their last chorus.');
+}
+$('#radioChk').addEventListener('change', e => setRadio(e.target.checked));
+
+// ---------- build a set from text ----------
+let setMatches = [];
+const setBusy = new Map(), setBound = new Map();   // phrase -> track found for it on Audius
+function renderSetMatches() {
+  const text = $('#setText').value;
+  setMatches = matchSet(text, [...S.tracks.values()].filter(T => ![...setBound.values()].includes(T.id)))
+    .map(m => (!m.T && setBound.has(m.q) && S.tracks.get(setBound.get(m.q)) ? { ...m, T: S.tracks.get(setBound.get(m.q)) } : m));
+  $('#setMatches').innerHTML = setMatches.length ? setMatches.map((m, i) => `<div class="sm ${m.T ? 'ok' : 'miss'}">
+      <span class="si">${i + 1}</span>
+      <span class="sq">${esc(m.q)}</span>
+      <span class="sa">${m.T ? `→ ${esc(m.T.name)}` : setBusy.has(m.q) ? esc(setBusy.get(m.q)) : `not in your library <button type="button" data-find="${esc(m.q)}">Find on Audius</button>`}</span>
+    </div>`).join('') : '<p class="muted">Songs appear here as you type.</p>';
+  $('#setOk').disabled = !setMatches.some(m => m.T);
+  $('#setOk').textContent = setMatches.some(m => m.T) ? `Build (${setMatches.filter(m => m.T).length} song${setMatches.filter(m => m.T).length > 1 ? 's' : ''})` : 'Build';
+}
+let setTimer = 0;
+$('#setText').addEventListener('input', () => { clearTimeout(setTimer); setTimer = setTimeout(renderSetMatches, 120); });
+$('#setBtn').addEventListener('click', () => {
+  try { $('#setText').value = localStorage.getItem('seam.setText') || ''; } catch (e) { /* private mode */ }
+  $('#setRadio').checked = !!S.mix.radio;
+  renderSetMatches();
+  $('#setDlg').showModal();
+  $('#setText').focus();
+});
+$('#setCancel').addEventListener('click', () => $('#setDlg').close());
+$('#setMatches').addEventListener('click', async e => {
+  const q = e.target.closest('[data-find]')?.dataset.find;
+  if (!q || setBusy.has(q)) return;
+  setBusy.set(q, 'Searching Audius…'); renderSetMatches();
+  try {
+    const [t] = await audius.search({ query: q, limit: 5 });
+    if (!t) { setBusy.set(q, 'Not found on Audius either'); renderSetMatches(); setTimeout(() => { setBusy.delete(q); renderSetMatches(); }, 2500); return; }
+    setBusy.set(q, `Downloading ${t.title}…`); renderSetMatches();
+    const file = await audius.fetchTrack(t, p => { setBusy.set(q, `Downloading ${t.title}${p != null ? ` ${Math.round(p * 100)}%` : '…'}`); const el = [...document.querySelectorAll('#setMatches .sm')].find(x => x.querySelector('.sq')?.textContent === q); if (el) el.querySelector('.sa').textContent = setBusy.get(q); });
+    setBusy.set(q, 'Analysing…'); renderSetMatches();
+    const [id] = await addFiles([file], [{ name: `${t.artist} – ${t.title}`, source: { kind: 'audius', id: String(t.id), url: t.url, artist: t.artist, title: t.title, genre: t.genre } }]);
+    if (id) setBound.set(q, id);
+  } catch (err) {
+    toast(err.message || "Couldn't get that from Audius.");
+  }
+  setBusy.delete(q); renderSetMatches();
+});
+$('#setForm').addEventListener('submit', async e => {
+  e.preventDefault();
+  const ids = setMatches.filter(m => m.T).map(m => m.T.id);
+  if (!ids.length) return;
+  try { localStorage.setItem('seam.setText', $('#setText').value); } catch (err) { /* private mode */ }
+  $('#setDlg').close();
+  if (!(await confirmDiscard())) return;
+  stopAll();
+  let order = ids;
+  if ($('#setArc').checked) order = energyArc(order.map(id => S.tracks.get(id))).map(T => T.id);
+  const before = S.mix.trackIds.slice();
+  S.mix.trackIds = $('#setAppend').checked ? [...before, ...order.filter(id => !before.includes(id))] : order;
+  S.reorderUndo = before;
+  closeEditor(true);
+  setRadio(!!$('#setRadio').checked);
+  saveMix(); renderStrip(); renderEditor();
+  if (S.mix.trackIds.length >= 2) openEditor(0);
+  const missed = setMatches.filter(m => !m.T).length;
+  toast(`Set built: ${order.length} song${order.length > 1 ? 's' : ''}${missed ? `, ${missed} not found` : ''}. Undo reorder puts the old playlist back.`);
+});
+
 $('#undoReorder').addEventListener('click', () => {
   if (!S.reorderUndo) return;
   stopAll();
@@ -813,7 +922,7 @@ $('#djBtn').addEventListener('click', async () => {
   let res;
   try {
     const sample = await getSample();
-    res = await planMix(todo, { sample, signal: ctl.signal, style, onStatus: () => djStatus(`The DJ is planning ${todo.length} transition${todo.length > 1 ? 's' : ''}${style ? ' in your style' : ''}…`) });
+    res = await planMix(todo, { sample, signal: ctl.signal, style, radio: !!S.mix.radio, onStatus: () => djStatus(`The DJ is planning ${todo.length} transition${todo.length > 1 ? 's' : ''}${style ? ' in your style' : ''}…`) });
   } finally {
     S.djRun = null;
     $('#djStop').hidden = true;
@@ -859,6 +968,26 @@ const editor = new Editor($('#editor'), {
   onSeek: t => startPreview(t),
 });
 $('#editor').addEventListener('lengthchange', () => { markDirty(); renderControls(); });
+
+// The decks are where transitions are edited now: the editor's moves (volume, EQ, filter, effect,
+// loop, stems), tempo match and its menu move under the decks' mix bar, and its own waveform
+// view goes. Customize opens a curves-only view there to draw a move's curves over the window.
+{
+  const tools = decks.tools;
+  const row = document.createElement('div');
+  row.className = 'trow';
+  row.append($('#ings'));
+  const opts = document.createElement('div');
+  opts.className = 'topts';
+  opts.append($('#tempoWrap'), $('#noGrid'), $('#syncInfo'), $('#editor .ed-toolbar details.menu'));
+  const curves = document.createElement('div');
+  curves.className = 'dcurves';
+  curves.hidden = true;
+  curves.append($('#editor .canvasWrap'));
+  tools.append(row, opts, $('#sheet'), $('#curvebar'), curves);
+  editor.curvesOnly = true;
+  $('#editor').classList.add('ondecks');
+}
 $('#editor').addEventListener('selpoint', () => renderCurveBar());
 
 function markDirty() {
@@ -975,6 +1104,7 @@ function renderControls() {
     el.textContent = Math.abs(pct) < 0.05 ? (rhoOf(A) !== 1 || rhoOf(B) !== 1 ? `Both at ${playBpm(B).toFixed(1)} BPM, no stretch needed` : 'Same tempo, no stretch needed')
       : `B ${playBpm(B).toFixed(1)} → ${(B.bpm * tm.r).toFixed(1)} BPM in the window (${pct >= 0 ? '+' : ''}${pct.toFixed(1)}%), then eases back over ${RAMP_BEATS} beats. Key unchanged.`;
   }
+  if (tm.matched && tr.aligned) el.textContent += ` B's entry nudged ${tr.aligned > 0 ? '+' : ''}${tr.aligned} ms so the kicks line up.`;
   $('#tempoWrap').title = el.textContent || "Stretch B to A's tempo during the window, without changing its key";
 
   $('#ings').innerHTML = ING_KEYS.map(ing => {
@@ -995,7 +1125,7 @@ $('#presets').addEventListener('click', e => {
   editor.pushUndo();
   if (k === 'auto') {
     // Auto resets everything, position and length included.
-    const fresh = autoTransition(editor.A, editor.B);
+    const fresh = autoFor(editor.A, editor.B);
     for (const key of Object.keys(S.draft.tr)) delete S.draft.tr[key];
     Object.assign(S.draft.tr, fresh);
     editor.fit();
@@ -1045,8 +1175,13 @@ $('#sheet').addEventListener('click', e => {
   }
 });
 
+let curvesFor = null;
 function renderCurveBar() {
   const bar = $('#curvebar');
+  const cv = document.querySelector('.dcurves');
+  if (cv && cv.hidden !== !editor.ing) cv.hidden = !editor.ing;
+  if (editor.ing && curvesFor !== editor.ing) requestAnimationFrame(() => { editor.resize?.(); editor.fit(); });
+  curvesFor = editor.ing;
   if (!editor.ing) { bar.hidden = true; return; }
   const I = INGREDIENTS[editor.ing];
   const seg = editor.selSeg();
@@ -1419,7 +1554,7 @@ async function boot() {
       const t2 = m.trans[k];
       if (t2.auto && t2.pv !== PLACEMENT_V) {
         const [a, b] = k.split('>'), A = S.tracks.get(a), B = S.tracks.get(b);
-        if (A && B) { m.trans[k] = autoTransition(A, B); changed = true; }
+        if (A && B) { m.trans[k] = autoFor(A, B, m); changed = true; }
       }
     }
     if (m.mixOn == null) { m.mixOn = true; changed = true; }
@@ -1432,6 +1567,7 @@ async function boot() {
   try { await engine.ai.init(); } catch (e) { console.warn('AI stems store unavailable', e); }
   renderAll();
   renderAiStatus();
+  for (const T of S.tracks.values()) if (!T.vocalBars && engine.ai.has(T.id)) learnVocals(T.id);
   if (S.mix.trackIds.length >= 2) openEditor(0);
   offerReplan();
   wantAi();

@@ -268,14 +268,20 @@ export class Editor {
     g.fillStyle = this.hover?.kind === 'win' || this.drag?.kind === 'win' ? 'rgba(255,214,120,0.12)' : 'rgba(255,214,120,0.06)';
     g.fillRect(x0, RULER, x1 - x0, H - RULER);
 
-    this.drawGrid('a');
-    this.drawGrid('b');
-    this.drawWave('a');
-    this.drawWave('b');
     this.cueHits = [];
-    this.drawCues('a');
-    this.drawCues('b');
-    this.drawLoop();
+    if (!this.curvesOnly) {   // on the decks the songs' waveforms are up there: this view is just the curves
+      this.drawGrid('a');
+      this.drawGrid('b');
+      this.drawWave('a');
+      this.drawWave('b');
+      this.drawCues('a');
+      this.drawCues('b');
+      this.drawLoop();
+    } else {
+      g.fillStyle = 'rgba(255,255,255,0.45)'; g.font = '600 10px system-ui, sans-serif'; g.textBaseline = 'top'; g.textAlign = 'right';
+      g.fillText('Song A (going out)', W - 8, this.laneTop('a') + 6); g.fillText('Song B (coming in)', W - 8, this.laneTop('b') + 6);
+      g.textAlign = 'left';
+    }
     this.drawRuler();
     if (this.drag?.kind === 'pan') this.drawBeatTicks();
 

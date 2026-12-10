@@ -7,7 +7,7 @@
 // explains each choice; without it the top-scored rule plan is used.
 import { presetByKey, PRESETS } from './curves.js';
 import { beatMatchable } from './timeline.js';
-import { camelotDistance, camelotOf, autoTransition, bodyEnergy, musicBars, edgeHug, PLACEMENT_V } from './auto.js';
+import { camelotDistance, camelotOf, autoTransition, bodyEnergy, musicBars, edgeHug, PLACEMENT_V, alignBeats } from './auto.js';
 import { styleCost, nearest, describeStyle, pickExample, markUsed } from './style.js';
 
 const mean = (a, i0, i1) => { let s = 0, c = 0; for (let i = Math.max(0, i0); i < Math.min(a.length, i1); i++) { s += a[i]; c++; } return c ? s / c : 0; };
@@ -31,11 +31,31 @@ const MINE = 'Your style: copies the ingredients (volume, EQ, filter, effect, st
 const techniquesFor = style => style ? { mine: MINE } : TECHNIQUES;
 
 // ---------- structure ----------
+const VOCAL_ON = 0.3;   // share of the song's sung vocal level that counts as singing
+
+// Per-bar vocal activity from a song's AI vocal stem peaks (100 per second, 0..255, sqrt-scaled),
+// as 0..1 of its typical sung level. Used for vocals in structure() once a song has AI stems.
+export function vocalBarsFrom(T, peaks, rate = 100) {
+  const n = T.bars?.energy?.length || 0, bar = 240 / T.bpm;
+  if (!n || !peaks?.vocals || !(T.bpm > 0)) return null;
+  const v = peaks.vocals, out = new Array(n).fill(0);
+  for (let i = 0; i < n; i++) {
+    const a = Math.max(0, Math.floor((T.firstBeat + i * bar) * rate)), b = Math.min(v.length, Math.ceil((T.firstBeat + (i + 1) * bar) * rate));
+    let s = 0;
+    for (let j = a; j < b; j++) { const x = v[j] / 255; s += x * x; }  // undo the sqrt scaling
+    out[i] = b > a ? s / (b - a) : 0;
+  }
+  const sorted = out.slice().sort((x, y) => x - y);
+  // Its sung level: near the top of the song (many songs only sing in a few sections), with a floor
+  // so leakage in an instrumental's vocal stem never counts as singing.
+  const ref = Math.max(sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.95))], 0.02);
+  return out.map(x => Math.round(Math.min(1, x / ref) * 100) / 100);
+}
 // Splits a song into sections at 8-bar phrase boundaries where its sound changes, and labels them.
 const structCache = new WeakMap();
 export function structure(T) {
   const hit = structCache.get(T);
-  if (hit && hit.bars === T.bars) return hit.secs;
+  if (hit && hit.bars === T.bars && hit.vb === T.vocalBars) return hit.secs;
   const b = T.bars;
   const n = b?.energy?.length || 0;
   if (!n) return [];
@@ -53,7 +73,10 @@ export function structure(T) {
   for (let i = 0; i < cuts.length - 1; i++) {
     const s = cuts[i], e = cuts[i + 1], v = vec(s, e);
     const half = Math.max(1, (e - s) >> 1);
-    secs.push({ start: s, end: e, ...v, rising: mean(b.energy, s + half, e) - mean(b.energy, s, s + half) > 0.08, bass: v.lo >= loMed * 0.9 && v.e > 0.35, vocal: v.mi - miMed > 0.06 });
+    // Vocals: from the song's AI vocal stem when it has one (T.vocalBars, 0..1 per bar), otherwise
+    // guessed from a lift in the mid band.
+    const vocal = T.vocalBars?.length ? mean(T.vocalBars, s, e) > VOCAL_ON : v.mi - miMed > 0.06;
+    secs.push({ start: s, end: e, ...v, rising: mean(b.energy, s + half, e) - mean(b.energy, s, s + half) > 0.08, bass: v.lo >= loMed * 0.9 && v.e > 0.35, vocal });
   }
   const maxE = Math.max(...secs.map(s => s.e));
   secs.forEach((s, i) => {
@@ -65,7 +88,7 @@ export function structure(T) {
     else if (s.rising && secs[i + 1] && secs[i + 1].e > s.e + 0.1) s.label = 'build';
     else s.label = 'groove';
   });
-  structCache.set(T, { bars: T.bars, secs });
+  structCache.set(T, { bars: T.bars, vb: T.vocalBars, secs });
   return secs;
 }
 export const sectionAt = (secs, bar) => secs.find(s => bar >= s.start && bar < s.end) || secs[secs.length - 1];
@@ -86,7 +109,8 @@ function share(secs, i0, i1, pred) {
 // A's fade-out tail and B's empty lead-in are cut rather than mixed over.
 
 // Every plausible (A exit, B entry, length), scored. Lower score is better.
-export function candidates(A, B, { max = 6, style = null } = {}) {
+// radio: leave A at the end of its first chorus (a radio edit), not near the end of the song.
+export function candidates(A, B, { max = 6, style = null, radio = false } = {}) {
   const m = beatMatchable(A, B);
   if (!m.ok || !A.bars || !B.bars) return [];
   const SA = structure(A), SB = structure(B);
@@ -104,7 +128,8 @@ export function candidates(A, B, { max = 6, style = null } = {}) {
   // still playing. The overlap ends exactly there, so it starts on beat 1 of a phrase too.
   const lastExit = Math.min(nA, mA.last);
   const po = phraseOffset(A);
-  const ends = new Set(chorusEnds(A, SA, po).filter(k => k >= Math.floor(nA * 0.2) && k <= lastExit));
+  let ends = new Set(chorusEnds(A, SA, po).filter(k => k >= Math.floor(nA * 0.2) && k <= lastExit));
+  if (radio) ends = new Set(radioExits(A, [...ends], po, lastExit));
   const fromChorus = ends.size > 0;
   if (!fromChorus) { // no clear chorus: phrase boundaries in A's last quarter
     for (let k = po + 4; k <= lastExit; k += 4) if (k >= Math.floor(nA * 0.75)) ends.add(k);
@@ -316,6 +341,41 @@ export function ruleTechnique(c) {
   return 'smooth';
 }
 
+// Radio edit exits: the end of A's first chorus (once a third of a minute in), or with no clear
+// chorus, the phrase boundary nearest 45% of the way through.
+function radioExits(A, ends, po, lastExit) {
+  const barA = 240 / A.bpm, nA = A.bars.energy.length;
+  const first = ends.filter(k => A.firstBeat + k * barA >= 30).sort((a, b) => a - b)[0];
+  if (first != null) return [first];
+  let k = Math.round((nA * 0.45 - po) / 4) * 4 + po;
+  return [Math.max(po + 8, Math.min(lastExit, k))];
+}
+
+// A whole radio-edit transition for one pair: A leaves after its first chorus and echoes out
+// unless the two blend cleanly. Kept as Auto, so it follows the songs if they're re-analysed.
+export function radioTransition(A, B) {
+  const cs = candidates(A, B, { max: 1, radio: true });
+  let tr;
+  if (cs.length) {
+    const c = cs[0];
+    const tech = c.dKey >= 3 || c.notes.includes('vocals overlap') ? 'trail' : c.technique;
+    tr = toTransition(A, B, c, tech, `Radio edit: leave after A's first chorus. ${ruleWhy(c, null)}`, 'rules');
+  } else {
+    tr = autoTransition(A, B);
+    if (A.bars?.energy?.length && A.bpm > 0) {
+      const nA = A.bars.energy.length;
+      const [k] = radioExits(A, chorusEnds(A).filter(x => x >= nA * 0.2), phraseOffset(A), nA);
+      tr.seconds = 3; // their echo-out is 3 s
+      tr.aOut = Math.max(0, Math.min(A.duration - 3.1, A.firstBeat + k * 240 / A.bpm - 3));
+    }
+    tr.styles = { ...presetByKey('trail').styles, loop: 'none' };
+    tr.dj = { by: 'rules', why: "Radio edit: A echoes out after its first chorus and B starts." };
+  }
+  tr.auto = true;
+  tr.radio = true;
+  return tr;
+}
+
 // A Seam transition from a candidate and a technique.
 export function toTransition(A, B, c, technique, why, by, style = null, chosen = null) {
   const ex = technique === 'mine' && style ? chosen || nearest(style, c, A.bars.energy.length, B.bars.energy.length, A, B) : null;
@@ -325,11 +385,11 @@ export function toTransition(A, B, c, technique, why, by, style = null, chosen =
   const s = c.k - L;
   const dj = { by, why: String(why || '').slice(0, 200) };
   if (ex) dj.like = `${ex.a} → ${ex.b}`.slice(0, 120);
-  return {
+  return alignBeats(A, B, {
     v: 2, pv: PLACEMENT_V, auto: false, aOut: A.firstBeat + s * 240 / A.bpm, bIn: B.firstBeat + c.j * 240 / B.bpm, bars: L, tempoMatch: true,
     styles: ex ? { loop: 'none', ...ex.styles } : { ...p.styles, loop: c.loop ? 'l8' : 'none' },
     curves: ex?.curves ? structuredClone(ex.curves) : {}, dj,
-  };
+  });
 }
 
 // A fade between songs that can't be beat-matched, placed the way you mix: A leaves as a chorus
@@ -381,10 +441,10 @@ function ruleWhy(c, ex) {
 
 // ---------- the whole playlist ----------
 // pairs: [{A, B}]. Returns one transition per pair, with dj.by = 'ai' or 'rules'.
-export function rulePlan(pairs, style = null) {
+export function rulePlan(pairs, style = null, { radio = false } = {}) {
   style?.used?.clear(); // variety is counted per playlist
   return pairs.map(({ A, B }) => {
-    const cs = candidates(A, B, { max: 1, style });
+    const cs = candidates(A, B, { max: 1, style, radio });
     if (!cs.length) return unmatched(A, B, 'wash', '', 'rules', style);
     const c = cs[0];
     const ex = c.technique === 'mine' && style ? nearest(style, c, A.bars.energy.length, B.bars.energy.length, A, B) : null;
@@ -423,9 +483,9 @@ Reply with only a JSON array, one object per pair in order: {"i": pair index, "o
 }
 
 // Ask Claude to choose. Falls back to the rules for any pair it gets wrong or if it isn't there.
-export async function planMix(pairs, { sample = null, signal, onStatus = () => {}, style = null } = {}) {
-  const cands = pairs.map(({ A, B }) => candidates(A, B, { style }));
-  const rules = rulePlan(pairs, style);
+export async function planMix(pairs, { sample = null, signal, onStatus = () => {}, style = null, radio = false } = {}) {
+  const cands = pairs.map(({ A, B }) => candidates(A, B, { style, radio }));
+  const rules = rulePlan(pairs, style, { radio });
   if (!sample || !pairs.length) return { plan: rules, by: 'rules', note: sample ? '' : 'no-ai' };
   onStatus('thinking');
   let reply;

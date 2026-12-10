@@ -1,6 +1,6 @@
 // Auto transitions and Smart Reorder, from each song's analysis.
 import { DEFAULT_STYLES, presetByKey } from './curves.js';
-import { beatMatchable, pickRate, SHORT_FADE, gridOk } from './timeline.js';
+import { beatMatchable, pickRate, SHORT_FADE, gridOk, transitionTiming, rhoOf } from './timeline.js';
 import { PEAK_RATE } from './analysis.js';
 
 // ---------- keys ----------
@@ -130,10 +130,39 @@ export function autoTransition(A, B) {
   if (vocal(A, fa) && vocal(B, fb) && L > 4) L = 4;                         // vocal overlap: shorter window
   const aOut = A.firstBeat + (k - L) * barA;
   const bIn = B.firstBeat + j * barB;
-  return {
+  return alignBeats(A, B, {
     v: 2, pv: PLACEMENT_V, auto: true, aOut, bIn, bars: L, tempoMatch: true,
     styles: { ...pickPreset(A, B, m.r, fa, fb, phraseStrength.get(k) || 0).styles, loop: 'none' }, curves: {},
-  };
+  });
+}
+
+// ---------- phase alignment ----------
+// Fine-tunes where B comes in, by up to ±60 ms, so its kicks land on A's through the window.
+// Beat grids can be a few ms off; the two songs' bass onsets (from the 10 ms waveform peaks) are
+// cross-correlated over the overlap and B's entry moves to the best lag, the way the AI DJ Mixing
+// System (github.com/kckDeepak/AI-DJ-Mixing-System) aligns waveform phase before it mixes.
+// Only moves it when the match is clearly better, so tight grids stay as they are.
+export const ALIGN_MAX = 0.06;
+export function alignBeats(A, B, tr) {
+  if (!tr || tr.bars == null || !A.peaks?.low || !B.peaks?.low || !gridOk(A) || !gridOk(B)) return tr;
+  const tm = transitionTiming(A, B, tr);
+  if (!tm?.matched) return tr;
+  const ra = rhoOf(A), r = tm.r, D = Math.min(tm.D, 16);
+  const onset = x => { const o = new Float32Array(x.length); for (let i = 1; i < x.length; i++) o[i] = Math.max(0, x[i] - x[i - 1]); return o; };
+  const oa = onset(A.peaks.low), ob = onset(B.peaks.low);
+  const at = (o, t) => { const f = t * PEAK_RATE, i = Math.floor(f), u = f - i; return i < 0 || i + 1 >= o.length ? 0 : o[i] * (1 - u) + o[i + 1] * u; };
+  const steps = Math.floor(D * PEAK_RATE);
+  const corr = lag => { let s = 0; for (let q = 0; q < steps; q++) { const t = q / PEAK_RATE; s += at(oa, tr.aOut + t * ra) * at(ob, tr.bIn + lag + t * r); } return s; };
+  const lags = [];
+  for (let l = -ALIGN_MAX; l <= ALIGN_MAX + 1e-9; l += 0.005) lags.push(l);
+  const scores = lags.map(corr);
+  const c0 = corr(0);
+  let bi = 0;
+  scores.forEach((v, i) => { if (v > scores[bi]) bi = i; });
+  if (!(scores[bi] > 1.15 * c0 + 1e-6) || Math.abs(lags[bi]) < 0.004) return tr;
+  tr.bIn = Math.max(0, tr.bIn + lags[bi]);
+  tr.aligned = Math.round(lags[bi] * 1000);   // ms moved, shown in the editor
+  return tr;
 }
 function firstBeatEnd(A, k) { return A.firstBeat + k * 240 / A.bpm; }
 
