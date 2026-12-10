@@ -380,3 +380,34 @@ button.psep:hover { color: #7fefe0; }
   .dmix .mlen { margin-right: auto; }
   .dmix .mname { font-size: 11.5px; }
 }
+/* build a set */
+.setdlg { width: min(560px, 94vw); }
+.setdlg textarea { width: 100%; font-size: 16px; padding: 10px; border-radius: 9px; border: 1px solid var(--line); background: var(--panel); color: var(--text); resize: vertical; }
+.setmatches { display: grid; gap: 4px; margin: 10px 0; max-height: 40vh; overflow: auto; }
+.setmatches .sm { display: grid; grid-template-columns: 22px minmax(0, 1fr); gap: 2px 8px; align-items: baseline; padding: 6px 8px; border-radius: 8px; background: var(--panel); font-size: 13px; }
+.setmatches .si { grid-row: 1 / span 2; color: var(--muted); font-variant-numeric: tabular-nums; }
+.setmatches .sq { font-weight: 600; }
+.setmatches .sa { color: var(--muted); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.setmatches .sm.ok .sa { color: #36d6c3; }
+.setmatches .sm.miss .sa button { margin-left: 6px; padding: 2px 8px; min-height: 26px; font-size: 12px; }
+.setopts { display: flex; flex-wrap: wrap; gap: 6px 14px; font-size: 13px; }
+.radiochk { font-size: 12.5px; white-space: nowrap; }
+/* overview of both whole songs, at the top of the decks */
+.dover { display: grid; gap: 3px; padding: 0 2px 6px; border-bottom: 1px solid var(--line); }
+.dover .orow { display: grid; grid-template-columns: 16px minmax(0, 1fr) auto; align-items: center; gap: 6px; }
+.dover .orow.idle { opacity: 0.35; }
+.dover .onum { font-size: 10px; font-weight: 700; color: var(--muted); text-align: center; }
+.dover canvas { display: block; width: 100%; height: 26px; border-radius: 4px; background: #111317; cursor: pointer; touch-action: none; }
+.dover .otime { font-size: 10.5px; color: var(--muted); font-variant-numeric: tabular-nums; min-width: 78px; text-align: right; }
+/* transition moves, under the decks' mix bar */
+.dtools { display: grid; gap: 6px; padding: 0 2px 6px; border-bottom: 1px solid var(--line); }
+.dtools[hidden], .dcurves[hidden], .dtools .curvebar[hidden], .dtools .sheet[hidden] { display: none; }
+.dtools .ings { margin: 0; gap: 5px; }
+.dtools .ing { min-width: 0; flex: 1 1 120px; padding: 4px 8px; }
+.dtools .topts { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 12px; }
+.dtools .topts #syncInfo { color: var(--muted); }
+.dtools .sheet, .dtools .curvebar { margin: 0; }
+.dcurves .canvasWrap { margin-top: 2px; }
+/* the editor below keeps only its header: the decks show the songs */
+.editor.ondecks .presets, .editor.ondecks .ed-toolbar, .editor.ondecks .deckhead, .editor.ondecks > details.help { display: none; }
+@media (max-width: 640px) { .dover .otime { min-width: 0; font-size: 9.5px; } .dtools .ing { flex-basis: 30%; } }
