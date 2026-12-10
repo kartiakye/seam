@@ -504,6 +504,7 @@ export class Decks {
     sb.disabled = !d.other || !this.hooks.canSync(v, d.other);
     const why = !d.other ? 'Nothing on the other deck to sync to.' : this.hooks.syncBlock(v, d.other);
     sb.title = why || "Match this song's tempo to the other deck (half or double time where closer). Key unchanged.";
+    d.ctl.title = why || '';
     if (why && d.msg.dataset.auto !== why) { d.msg.textContent = d.other ? why : ''; d.msg.dataset.auto = why; }
     else if (!why && d.msg.dataset.auto) { d.msg.textContent = ''; delete d.msg.dataset.auto; }
     sb.classList.toggle('on', !!d.other && this.hooks.isSynced(v, d.other));
@@ -527,7 +528,7 @@ export class Decks {
     d.stems.querySelector('[data-q="acapella"]').classList.toggle('on', SL.vocals > 0.98 && SL.drums < 0.02 && SL.bass < 0.02 && SL.other < 0.02);
     d.stems.querySelector('[data-q="instr"]').classList.toggle('on', SL.vocals < 0.02 && SL.drums > 0.98 && SL.bass > 0.98 && SL.other > 0.98);
     const sq = this.hooks.stemQuality(v);
-    if (d.sq.textContent !== sq) d.sq.textContent = sq;
+    if (d.sq.textContent !== sq) { d.sq.textContent = sq; d.stems.title = `Stems: ${sq}`; }
     const ex = d.ctl.querySelector('[data-exit]');
     ex.hidden = !mine; ex.disabled = !!L?.exiting; ex.textContent = L?.exiting && mine ? 'Leaving…' : 'Exit loop';
   }
