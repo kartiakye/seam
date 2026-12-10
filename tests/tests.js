@@ -494,11 +494,13 @@ await test('DJ and Auto: songs at full energy to the last bar still don\'t mix e
   return { ok, detail: `DJ: A out at bar ${endBar(d)} of ${n}, B in at ${inBar(d)}; Auto: A out at ${endBar(au)}, B in at ${inBar(au)}` };
 });
 
-await test('DJ: clashing keys get a short echo or reverb exit', async () => {
+await test('DJ: clashing keys get a key-safe stem swap (no echo or reverb, no two keys at once)', async () => {
   const A = clubSong('a', 124, '8A'), B = clubSong('b', 124, '2B');
   const [t] = rulePlan([{ A, B }]);
-  const ok = ['trail', 'wash'].includes(t.styles.effect === 'echoThreeQOut' ? 'trail' : t.styles.effect === 'reverbOutEnd' ? 'wash' : '') && t.bars <= 4;
-  return { ok, detail: `${t.bars} bars, effect ${t.styles.effect}` };
+  const c = resolveCurves(t), at = (k, side, x) => evalCurve(c[k][side], x);
+  let both = 0;
+  for (let x = 0; x <= 1; x += 0.01) for (const k of ['sBass', 'sVox', 'sOther']) if (at(k, 'a', x) > 0.05 && at(k, 'b', x) > 0.05) both++;
+  return { ok: t.styles.stems === 'keySafe' && t.styles.effect === 'none' && both === 0 && validateTransition(t).length === 0, detail: `${t.bars} bars, stems ${t.styles.stems}, effect ${t.styles.effect}, harmonic overlap at ${both} points` };
 });
 
 await test('DJ: tempos too far apart get a clean stem handover, never two beats at once', async () => {
