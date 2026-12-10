@@ -523,47 +523,100 @@ export class Engine {
     if (!sess || sess.preview || !v?.track?.bpm) return { ok: false, why: 'Play the mix first.' };
     const buf = await this.getBuffer(v.track.id);
     if (this.session !== sess) return { ok: false };
-    const ctx = this.ctx, sr = buf.sampleRate;
+    const ctx = this.ctx;
     const beat = 60 / v.track.bpm;                      // song seconds per beat
     const cur = sess.loop;
-    const nowMix = this.now();
-    const rho = rateAt(v, nowMix);
-    const Lsrc = beats * beat, Lout = Lsrc / rho;
-    let pb, tb, cb;
     if (cur && cur.v === v) {
       // Resize: same loop start; switch on the next beat of the loop as it plays.
-      pb = cur.pb; tb = cur.tb;
+      const Lsrc = beats * beat, Lout = Lsrc / cur.rho;
       const c = ctx.currentTime + 0.03;
-      const beatOut = beat / rho;
+      const beatOut = beat / cur.rho;
       const k = Math.ceil((c - cur.cb) / beatOut);       // beats since the loop began
       const sw = cur.cb + k * beatOut;
       const phase = (k % beats) * beatOut;
-      const lb = this.loopAudio(buf, pb, Lsrc, rho);
-      const { src, gain } = this.loopVoice(lb, v, sess);
-      src.start(sw, phase);
-      gain.gain.setValueAtTime(0, sw); gain.gain.linearRampToValueAtTime(1, sw + 0.004);
-      cur.gain.gain.setValueAtTime(1, sw); cur.gain.gain.linearRampToValueAtTime(0, sw + 0.004);
-      cur.src.stop(sw + 0.02);
-      Object.assign(cur, { src, gain, beats, Lsrc, Lout, cb: sw - phase });
+      const part = this.loopPart(cur, Lsrc, cur.st);
+      this.swapLoopPart(sess, cur, part, sw, phase);
+      Object.assign(cur, { beats, Lsrc, Lout, cb: sw - phase });
       return { ok: true, beats };
     }
     if (cur) return { ok: false, why: 'Exit the loop on the other song first.' };
+    const nowMix = this.now();
+    const rho = rateAt(v, nowMix);
+    const Lsrc = beats * beat, Lout = Lsrc / rho;
     if (rho <= 0 || nowMix < v.Ts || nowMix >= v.end) return { ok: false, why: 'That song isn\'t playing.' };
     const pNow = posAt(v, nowMix);
-    pb = v.track.firstBeat + Math.ceil((pNow - v.track.firstBeat) / beat + 0.08) * beat;
-    tb = nowMix + (pb - pNow) / rho;
+    const pb = v.track.firstBeat + Math.ceil((pNow - v.track.firstBeat) / beat + 0.08) * beat;
+    const tb = nowMix + (pb - pNow) / rho;
     if (sess.voices.some(o => o !== v && o.Ts < tb + Lout && o.end > tb - 0.05)) return { ok: false, why: 'Loops work while one song plays on its own, not during a transition.' };
     if (pb + Lsrc > buf.duration - 0.05) return { ok: false, why: 'Too close to the end of the song.' };
-    cb = sess.t0 + (tb - sess.s);
-    const lb = this.loopAudio(buf, pb, Lsrc, rho);
+    const cb = sess.t0 + (tb - sess.s);
+    const L = { v, pb, tb, cb, beats, Lsrc, Lout, rho, buf, beat, st: null, part: null };
+    // The deck's stems may already be split for this spot (they are, when it plays as stems).
+    if (this.deckStemsOn(v.track.id)) L.st = await this.loopStemsReady(L, 0.25);
+    if (this.session !== sess || sess.loop) return { ok: false };
+    const part = this.loopPart(L, Lsrc, L.st);
     // The scheduled mix fades out at the loop start and the loop takes over (same audio there).
     sess.bus.gain.setValueAtTime(1, cb); sess.bus.gain.linearRampToValueAtTime(0, cb + 0.004);
     for (const n of sess.nodes) { try { n.stop(cb + 0.02); } catch (e) { /* not started */ } }
-    const { src, gain } = this.loopVoice(lb, v, sess);
-    src.start(cb);
-    gain.gain.setValueAtTime(0, cb); gain.gain.linearRampToValueAtTime(1, cb + 0.004);
-    sess.loop = { v, pb, tb, cb, beats, Lsrc, Lout, src, gain, buf };
+    for (const sn of part.srcs) sn.start(cb);
+    part.gain.gain.setValueAtTime(0, cb); part.gain.gain.linearRampToValueAtTime(1, cb + 0.004);
+    L.part = part;
+    sess.loop = L;
+    // Stems wanted but not split yet: switch the loop over to stems once they are.
+    if (this.deckStemsOn(v.track.id) && !L.st) this.upgradeLoop(sess, L);
     return { ok: true, beats, at: cb };
+  }
+
+  // Stems for the loop's spot (room for the largest loop), or null if not ready within `wait` s.
+  loopStemsReady(L, wait = Infinity) {
+    const sr = L.buf.sampleRate;
+    const s0 = Math.max(0, Math.floor((L.pb - 0.3) * sr)), s1 = Math.min(L.buf.length, Math.ceil((L.pb + 16 * L.beat + 0.6) * sr));
+    const job = this.stems.get(this.ctx, L.v.track.id, L.buf, s0, s1).then(st => ({ s0: st.s0, bufs: st.bufs })).catch(() => null);
+    if (!isFinite(wait)) return job;
+    return Promise.race([job, new Promise(r => setTimeout(() => r(null), wait * 1000))]);
+  }
+
+  // Swap a playing loop to its stems at the next loop pass (they add up to the same audio).
+  async upgradeLoop(sess, L) {
+    if (L.upgrading || L.st) return;
+    L.upgrading = true;
+    const st = await this.loopStemsReady(L);
+    L.upgrading = false;
+    if (!st || this.session !== sess || sess.loop !== L || L.exiting) return;
+    L.st = st;
+    const c = this.ctx.currentTime + 0.05;
+    const at = L.cb + Math.max(0, Math.ceil((c - L.cb) / L.Lout)) * L.Lout;
+    this.swapLoopPart(sess, L, this.loopPart(L, L.Lsrc, st), at, 0);
+  }
+
+  swapLoopPart(sess, L, part, at, phase) {
+    for (const sn of part.srcs) sn.start(at, phase);
+    part.gain.gain.setValueAtTime(0, at); part.gain.gain.linearRampToValueAtTime(1, at + 0.004);
+    const old = L.part;
+    old.gain.gain.setValueAtTime(1, at); old.gain.gain.linearRampToValueAtTime(0, at + 0.004);
+    for (const sn of old.srcs) { try { sn.stop(at + 0.02); } catch (e) { /* stopped */ } }
+    L.part = part;
+  }
+
+  // Looping sources for [pb, pb + Lsrc): the whole song, or with st its four stems, each through
+  // a volume set to the deck's stem levels (setDeckStems changes them live).
+  loopPart(L, Lsrc, st) {
+    const ctx = this.ctx;
+    const gain = ctx.createGain(); gain.gain.value = 0;
+    const loud = ctx.createGain(); loud.gain.value = loudGain(L.v.track);
+    gain.connect(loud).connect(this.master);
+    const sess = this.session;
+    sess.loopNodes = [...(sess.loopNodes || []), gain, loud];
+    const mk = (b, dest) => { const sn = ctx.createBufferSource(); sn.buffer = b; sn.loop = true; sn.connect(dest); sess.nodes.push(sn); return sn; };
+    if (!st) return { srcs: [mk(this.loopAudio(L.buf, L.pb, Lsrc, L.rho), gain)], gain, stemGains: null };
+    const lbs = this.loopAudioStems(L.buf, st, L.pb, Lsrc, L.rho);
+    const lv = this.deckLevels(L.v.track.id), stemGains = {}, srcs = [];
+    for (const k of STEMS) {
+      const g = ctx.createGain(); g.gain.value = lv[k]; g.connect(gain);
+      stemGains[k] = g; sess.loopNodes.push(g);
+      srcs.push(mk(lbs[k], g));
+    }
+    return { srcs, gain, stemGains };
   }
 
   // The loop's audio: [pb, pb + Lsrc) of the song at tempo rho (key kept), with its end
@@ -579,6 +632,35 @@ export class Engine {
     } else {
       out = wsola(chans, sr, pb, () => rho, Lout + xf / sr + 0.01);
     }
+    return this.loopFinish(out, n, xf, sr);
+  }
+
+  // The same loop for each stem: the same samples, or the same stretch grains as the song got,
+  // so the four stem loops add up to the song's loop.
+  loopAudioStems(buf, st, pb, Lsrc, rho) {
+    const sr = buf.sampleRate;
+    const Lout = Lsrc / rho, n = Math.round(Lout * sr), xf = Math.min(Math.round(0.006 * sr), n >> 2);
+    let plan = null;
+    if (Math.abs(rho - 1) >= 1e-4) {
+      const chans = [];
+      for (let c = 0; c < buf.numberOfChannels; c++) chans.push(buf.getChannelData(c));
+      plan = [];
+      wsola(chans, sr, pb, () => rho, Lout + xf / sr + 0.01, plan);
+    }
+    const res = {};
+    for (const k of STEMS) {
+      const sb = st.bufs[k], ch = [sb.getChannelData(0), sb.getChannelData(1)];
+      let out;
+      if (!plan) {
+        const a = Math.round(pb * sr) - st.s0;
+        out = ch.map(x => { const y = new Float32Array(n + xf); y.set(x.subarray(Math.max(0, a), Math.max(0, a) + n + xf)); return y; });
+      } else out = wsolaReplay(ch, sr, st.s0, plan, Lout + xf / sr + 0.01);
+      res[k] = this.loopFinish(out, n, xf, sr);
+    }
+    return res;
+  }
+
+  loopFinish(out, n, xf, sr) {
     const b = this.ctx.createBuffer(out.length, n, sr);
     out.forEach((y, c) => {
       const z = y.slice(0, n);
@@ -586,17 +668,6 @@ export class Engine {
       b.copyToChannel(z, c);
     });
     return b;
-  }
-
-  loopVoice(lb, v, sess) {
-    const src = this.ctx.createBufferSource();
-    src.buffer = lb; src.loop = true;
-    const gain = this.ctx.createGain(); gain.gain.value = 0;
-    const loud = this.ctx.createGain(); loud.gain.value = loudGain(v.track);
-    src.connect(gain).connect(loud).connect(this.master);
-    sess.nodes.push(src);
-    sess.loopNodes = [...(sess.loopNodes || []), gain, loud];
-    return { src, gain };
   }
 
   // Leave the loop at the end of a loop pass and carry on from the loop's end.
@@ -611,8 +682,8 @@ export class Engine {
     const k = Math.max(1, Math.ceil((c - L.cb) / L.Lout));
     const at = L.cb + k * L.Lout;                        // a loop boundary still ahead
     clearInterval(sess.timer);
-    L.gain.gain.setValueAtTime(1, at); L.gain.gain.linearRampToValueAtTime(0, at + 0.004);
-    try { L.src.stop(at + 0.02); } catch (e) { /* stopped */ }
+    L.part.gain.gain.setValueAtTime(1, at); L.part.gain.gain.linearRampToValueAtTime(0, at + 0.004);
+    for (const sn of L.part.srcs) { try { sn.stop(at + 0.02); } catch (e) { /* stopped */ } }
     const old = sess;
     setTimeout(() => { for (const n of old.nodes) { try { n.stop(); } catch (e) { /* done */ } } old.bus.disconnect(); for (const g of old.loopNodes || []) g.disconnect(); }, Math.max(0, (at - this.ctx.currentTime) * 1000) + 200);
     const next = this.startSession(sess.voices, prep, { from, until: sess.until, onEnd: sess.onEnd, tag: sess.tag, at });
@@ -631,7 +702,7 @@ export class Engine {
     clearInterval(sess.timer);
     const t = this.ctx.currentTime;
     sess.bus.gain.setTargetAtTime(0, t, 0.015);
-    for (const g of sess.loop ? [sess.loop.gain] : []) g.gain.setTargetAtTime(0, t, 0.015);
+    if (sess.loop?.part) sess.loop.part.gain.gain.setTargetAtTime(0, t, 0.015);
     setTimeout(() => {
       for (const s of sess.nodes) { try { s.stop(); } catch (e) { /* already stopped */ } }
       sess.bus.disconnect();
@@ -692,6 +763,11 @@ export class Engine {
     const sess = this.session;
     if (!sess || sess.preview) return;
     const L = this.deckLevels(id), t = this.ctx.currentTime;
+    const lp = sess.loop;
+    if (lp && lp.v.track.id === id) {
+      if (lp.part?.stemGains) for (const k of STEMS) lp.part.stemGains[k].gain.setTargetAtTime(L[k], t, 0.012);
+      else if (this.deckStemsOn(id)) this.upgradeLoop(sess, lp);
+    }
     for (const v of sess.voices) {
       if (v.track.id !== id) continue;
       const c = sess.chunks?.get(v);
