@@ -266,3 +266,67 @@ button.psep:hover { color: #7fefe0; }
 .tempopop .pct { width: 52px; text-align: right; font-variant-numeric: tabular-nums; color: var(--muted); font-size: 12px; }
 .tempopop .tb { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
 .tempopop .tr label { white-space: nowrap; display: flex; align-items: center; gap: 4px; }
+
+/* ---------- library tabs + find music (Audius) ---------- */
+.libtabs { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; margin-bottom: 12px; background: #0e0f12; border: 1px solid var(--line); border-radius: 10px; padding: 3px; }
+.libtabs button { border: 0; background: transparent; padding: 8px 6px; border-radius: 7px; color: var(--muted); font-weight: 600; min-height: 36px; }
+.libtabs button.on { background: var(--panel2); color: var(--text); }
+.libhead { gap: 6px; }
+.libhead h2 { margin-right: auto; }
+.findform { display: flex; gap: 6px; }
+.findform input { flex: 1; min-width: 0; font-size: 16px; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--panel); color: var(--text); }
+.findfilters { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; align-items: center; }
+.findfilters select { flex: 1 1 120px; min-width: 0; padding: 6px; border-radius: 7px; border: 1px solid var(--line); background: var(--panel); color: var(--text); font-size: 13px; }
+.findbar { display: flex; align-items: center; gap: 6px; margin-top: 8px; font-size: 12px; min-height: 28px; }
+.findbar .spacer { flex: 1; }
+.song.find { grid-template-columns: 40px minmax(0, 1fr) auto; }
+.song.find .art { grid-row: 1 / span 2; grid-column: 1; width: 40px; height: 40px; border-radius: 6px; object-fit: cover; background: var(--panel2); display: block; }
+.song.find .n, .song.find .m { grid-column: 2; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.song.find .n a { color: var(--text); text-decoration: none; }
+.song.find .n a:hover { text-decoration: underline; }
+.song.find .acts { grid-column: 3; opacity: 1; align-items: center; }
+.song.find .acts button { min-height: 32px; min-width: 32px; }
+.fbusy, .fdone { font-size: 11.5px; color: var(--muted); white-space: nowrap; }
+.fdone { color: #36d6c3; }
+.song .m a.src { color: #36d6c3; text-decoration: none; }
+.linkish { background: none; border: 0; padding: 0; color: var(--b); text-decoration: underline; font: inherit; cursor: pointer; }
+.hint a { color: var(--b); }
+.library.finding { width: 340px; }
+@media (max-width: 760px) { .library.finding { width: auto; max-height: 62vh; } }
+
+/* ---------- AI stems ---------- */
+.aibox { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; margin-top: 10px; padding: 8px 9px; border: 1px solid #2f6f68; border-radius: 9px; background: #10201e; font-size: 11.5px; }
+.aibox .switch { font-size: 12.5px; font-weight: 600; color: #bff3ec; }
+.aibox #aiStatus { flex: 1 1 100%; line-height: 1.35; }
+.aib { display: inline-block; padding: 0 5px; border-radius: 4px; font-size: 10.5px; border: 1px solid #2f6f68; color: #9fd9d1; }
+.aib.done { background: #36d6c3; color: #062320; border-color: #36d6c3; font-weight: 600; }
+.aib.work { border-color: #ffd36e; color: #ffd36e; }
+
+/* ---------- live decks ---------- */
+.decks { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; margin-bottom: 12px; padding: 8px; border: 1px solid var(--line); border-radius: 12px; background: #08090b; }
+.deck { display: grid; grid-template-columns: minmax(0, 1fr); gap: 4px; }
+.deck.idle { opacity: .45; }
+.dhead { display: flex; align-items: center; gap: 8px; min-width: 0; font-size: 12.5px; }
+.dnum { flex: none; width: 20px; height: 20px; border-radius: 5px; display: grid; place-items: center; font-weight: 700; font-size: 12px; color: #08090b; }
+.d1 .dnum { background: var(--a); } .d2 .dnum { background: var(--b); }
+.dtitle { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; flex: 1 1 auto; }
+.dinfo { flex: none; color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; font-size: 11.5px; }
+.dbeats { flex: none; display: flex; gap: 3px; }
+.dbeats i { width: 9px; height: 9px; border-radius: 2px; background: #22262d; }
+.dbeats i.on { background: #e8e6e3; } .dbeats i.on.one { background: #ffd36e; }
+.dwave { position: relative; height: 84px; border-radius: 8px; overflow: hidden; background: #000; }
+.d1 .dwave { box-shadow: inset 0 0 0 1px rgba(255,122,69,.35); } .d2 .dwave { box-shadow: inset 0 0 0 1px rgba(60,198,255,.35); }
+.dwave canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+.dctl { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; font-size: 11.5px; }
+.dctl button { min-width: 34px; min-height: 30px; padding: 2px 8px; font-size: 12px; font-variant-numeric: tabular-nums; }
+.dctl button.on { background: #36d6c3; color: #062320; border-color: #36d6c3; font-weight: 700; }
+.dctl button[data-exit] { border-color: #36d6c3; color: #36d6c3; }
+.dctl button:disabled { opacity: .35; }
+.dmsg { margin-left: 4px; }
+.dbar { display: flex; align-items: center; gap: 6px; font-size: 12px; }
+.dbar .spacer { flex: 1; }
+.dbar button { min-width: 32px; min-height: 30px; }
+.dbar .seg { display: inline-flex; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+.dbar .seg button { border: 0; border-radius: 0; background: transparent; }
+.dbar .seg button.on { background: var(--panel2); color: var(--text); }
+@media (max-width: 760px) { .dwave { height: 64px; } .dinfo { font-size: 10.5px; } .dbeats { display: none; } }
