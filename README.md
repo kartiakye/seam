@@ -14,7 +14,13 @@ ahead, saved with the playlist and rendered live when it plays. Your audio files
   Click it to edit.
 - **Mix** switch: off plays the songs back to back with no gap; on brings the saved transitions back.
 - **Smart Reorder** re-sequences the playlist by tempo, key and energy (the first song stays first).
-  **Undo reorder** puts it back.
+  **Energy arc** orders it to warm up, peak in the middle and wind down. **Undo reorder** puts it back.
+- **✎ Build set**: type the set in plain English ("start with love me jeje, then cruel summer, and
+  finally kolaveri"). Seam matches each song in your library as you type (typos and "D.K." vs "dk"
+  are fine); anything it can't find, **Find on Audius** fetches. Options: order as an energy arc,
+  radio edits, add to the end instead of replacing.
+- **Radio edits**: each song leaves after its first chorus instead of its last, echoing out unless
+  the two songs blend cleanly (same key, no vocals on vocals). Shorter, punchier sets.
 - **Shuffle** plays a new order using Auto transitions only. **⏭** skips to the next song (during a
   transition it jumps to just after it).
 
@@ -46,8 +52,15 @@ songs lined up, beat grids and all, with the transition window marked on both. D
 window to move where A leaves, Deck 2's to move where B comes in (both snap to the beat), and drag a
 window's right edge to make it longer or shorter (1 to 16 bars). Drag anywhere else to scrub, tap to
 play from that spot. The bar above the decks steps between transitions, sets the length and style
-(including the stem moves), previews, undoes and saves. While the mix plays, tap or drag a deck to
-jump through the mix.
+(including the stem moves), previews, undoes and saves. Under it sit the transition's six moves,
+**Volume, EQ, Filter, Effects, Loop and Stems**: tap one to pick its style (every fade, filter sweep,
+echo, loop and stem swap), or **Customize** to draw its curves over the window in a curves view that
+opens right there. **Tempo match** and the **⋯** menu (play the mix from here, favourite) are there
+too. The old editor waveform below is gone; only its header (the DJ's reasoning) stays.
+
+**Overview.** A slim strip at the top of the decks shows both whole songs, with the mix windows in
+yellow, the parts the mix skips dimmed, and where each song is now. Tap anywhere to play from there,
+drag to scrub. While the mix plays, tap or drag a deck to jump through the mix.
 
 **Deck controls.** The decks sit at the top of the page while a mix plays. **SYNC** on a deck
 matches that song's tempo to the other deck (half or double time where that's closer, key unchanged);
@@ -93,6 +106,15 @@ You can also add a whole folder of songs with **+ Folder**, or drop a folder any
    best-scored candidates for every pair, picks one and a technique for each, keeps the set's energy flowing,
    and says why. It runs on the viewer's own Claude account and asks once before the first use. Where
    Claude isn't available (another host, or declined) the rules plan on their own.
+
+5. **Vocals come from the AI vocal stem** once a song has AI stems, instead of guessing from the mids,
+   so "never stack two vocals" works on real singing.
+6. **Kicks are phase-aligned.** After placing B, Seam cross-correlates the two songs' bass hits through
+   the window and nudges B's entry by up to 60 ms so the kicks land together (shown next to Tempo match).
+
+Ideas 5, 6, radio edits, energy-arc ordering and the text set builder come from
+[AI-DJ-Mixing-System](https://github.com/kckDeepak/AI-DJ-Mixing-System) (MIT), rebuilt to run in the
+browser with no API keys.
 
 DJ-planned chips are marked **✦**; hover one (or open it) to read why. **Undo DJ** puts the previous
 transitions back. Editing a DJ transition and saving it makes it yours.

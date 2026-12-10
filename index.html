@@ -83,12 +83,15 @@
         <span class="spacer"></span>
         <span id="djStatus" class="muted dj-status" hidden></span>
         <button id="djStop" hidden>Stop</button>
+        <button id="setBtn" title="Type the songs you want in plain English, like: start with love me jeje, then cruel summer, and finally kolaveri">✎ Build set</button>
+        <label class="chk radiochk" title="Radio edits: each song leaves after its first chorus, echoing out unless the two blend cleanly. Shorter, punchier mixes."><input type="checkbox" id="radioChk"> Radio edits</label>
         <button id="djBtn" class="dj" title="Plan every transition like a DJ: finds each song's intro, outro, drops and vocals, then picks where and how to mix">✦ AI DJ</button>
         <button id="undoDj" hidden>Undo DJ</button>
         <button id="undoReorder" hidden>Undo reorder</button>
         <details class="menu"><summary title="Playlist options" aria-label="Playlist options">⋯</summary>
           <div class="menu-pop right">
             <button id="reorderBtn" title="Re-sequence by tempo, key and energy. The first song stays first.">Smart Reorder</button>
+            <button id="arcBtn" title="Order for an energy arc: start moderate, peak in the middle, wind down at the end">Energy arc</button>
             <button id="forgetStyle" title="The AI DJ copies the transitions you make by hand. This clears what it has learned.">Forget my style</button>
           </div>
         </details>
@@ -137,6 +140,24 @@
 
   <div id="dropOverlay">Drop to add songs</div>
   <div id="toast"></div>
+  <dialog id="setDlg" class="setdlg">
+    <form method="dialog" id="setForm">
+      <h3>Build a set</h3>
+      <p class="muted">Say which songs, in order. Seam finds them in your library; anything it can't find, it can look for on Audius.</p>
+      <textarea id="setText" rows="3" placeholder="start with love me jeje, then cruel summer, kajra re, and finally kolaveri"></textarea>
+      <div id="setMatches" class="setmatches"></div>
+      <div class="setopts">
+        <label class="chk"><input type="checkbox" id="setArc"> Order as an energy arc</label>
+        <label class="chk"><input type="checkbox" id="setRadio"> Radio edits</label>
+        <label class="chk"><input type="checkbox" id="setAppend"> Add to the end instead of replacing</label>
+      </div>
+      <div class="dlgBtns">
+        <span class="spacer"></span>
+        <button type="button" id="setCancel">Cancel</button>
+        <button type="submit" id="setOk" class="primary" disabled>Build</button>
+      </div>
+    </form>
+  </dialog>
   <dialog id="dlg">
     <form method="dialog" id="dlgForm">
       <h3 id="dlgTitle"></h3>
