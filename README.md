@@ -41,6 +41,15 @@ beat-matched songs visibly lock together; the mix window, BPM (with any tempo ch
 and a beat counter are shown. Songs alternate between Deck 1 and Deck 2; the next song waits parked at
 the point it comes in from.
 
+**Deck controls.** The decks sit at the top of the page while a mix plays. **SYNC** on a deck
+matches that song's tempo to the other deck (half or double time where that's closer, key unchanged);
+**Auto sync** on the decks bar makes every next song follow the tempo of the one playing; **− / +**
+nudge a deck by 0.5 BPM (with Auto sync on, the whole mix follows). Four **stem pads** per deck: tap
+to mute or unmute drums, bass, vocals or other, drag across a pad to set its level, or use
+**Acapella**, **Instr.** and **All**. You can set the next song's stems before it comes in. A deck
+with stems changed plays as four stems the whole way through (AI stems once that song is split, the
+quick split until then), split a few seconds ahead in chunks that join seamlessly.
+
 **Live loops.** While a song plays on its own, tap **1, 2, 4, 8 or 16** to loop that many beats from
 the next beat (with Beat sync, at the synced tempo, key kept). Tap another size to resize it on the next
 beat; **Exit loop** carries on from the loop's end at the end of the current pass, and the rest of the
