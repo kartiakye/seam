@@ -39,16 +39,44 @@
 
   <main>
     <aside class="library">
+      <div class="libtabs" role="tablist">
+        <button id="tabLib" role="tab" class="on" aria-selected="true">Library</button>
+        <button id="tabFind" role="tab" aria-selected="false">Find music</button>
+      </div>
+      <div id="libPane">
       <div class="libhead">
         <h2>Library</h2>
         <label class="btn primary">+ Add songs<input id="fileInput" type="file" accept="audio/*" multiple hidden></label>
+        <label class="btn" title="Add every song in a folder">+ Folder<input id="folderInput" type="file" webkitdirectory directory multiple hidden></label>
+      </div>
+      <div class="aibox">
+        <label class="switch" title="Split each song in your playlist with Meta's open-source HTDemucs model, in this browser. Downloads a 172 MB model once."><input type="checkbox" id="aiOn"><span></span>AI stems</label>
+        <span id="aiStatus" class="muted"></span>
+        <button id="aiRetry" hidden>Retry</button>
       </div>
       <div id="libList" class="liblist"></div>
-      <p class="hint" id="libHint">Drop audio files anywhere (MP3, M4A, WAV, FLAC, OGG). They stay in this browser on this device and are never uploaded. Tap <b>▶ Stems</b> on a song to hear it split into drums, bass, vocals and other, and mute or solo each.</p>
+      <p class="hint" id="libHint">Drop audio files or a whole folder anywhere (MP3, M4A, WAV, FLAC, OGG), or tap <b>Find music</b> to pick songs from Audius. Songs stay in this browser on this device and are never uploaded. Tap <b>▶ Stems</b> on a song to hear it split into drums, bass, vocals and other, and mute or solo each.</p>
       <button id="demoBtn" class="demo">Load two demo loops</button>
+      </div>
+
+      <div id="findPane" hidden>
+        <form id="findForm" class="findform" autocomplete="off">
+          <input id="findQ" type="search" placeholder="Search Audius: artist, song, vibe" enterkeyhint="search">
+          <button class="primary" type="submit">Search</button>
+        </form>
+        <div class="findfilters">
+          <select id="findGenre" title="Genre"><option value="">All genres</option></select>
+          <select id="findTime" title="Trending over"><option value="week">Trending this week</option><option value="month">This month</option><option value="allTime">All time</option></select>
+          <label class="chk" title="Only songs within about 6% of the last song in your playlist"><input type="checkbox" id="findTempo"> Near my tempo</label>
+        </div>
+        <div class="findbar"><span id="findStatus" class="muted"></span><span class="spacer"></span><button id="findAddAll" hidden>Add top 5</button></div>
+        <div id="findList" class="liblist findlist"></div>
+        <p class="hint">Music from <a href="https://audius.co" target="_blank" rel="noopener">Audius</a>, an open platform where artists let apps play their tracks. Tap a title to open it there. <b>+ Add</b> downloads the song into this browser and puts it at the end of your playlist. <button id="findKey" class="linkish">Audius API key</button></p>
+      </div>
     </aside>
 
     <section class="work">
+      <div id="decks" class="decks" hidden></div>
       <div class="stripbar">
         <h2>Playlist</h2>
         <span id="mixState" class="muted"></span>

@@ -18,6 +18,48 @@ ahead, saved with the playlist and rendered live when it plays. Your audio files
 - **Shuffle** plays a new order using Auto transitions only. **⏭** skips to the next song (during a
   transition it jumps to just after it).
 
+## AI stems, live decks and loops
+
+**AI stems.** With **AI stems** on (in the library), every song in your playlist is split in the
+background into drums, bass, vocals and other by Meta's open-source
+[HTDemucs](https://github.com/facebookresearch/demucs) model (MIT licence), running in your browser with
+[ONNX Runtime Web](https://onnxruntime.ai) (WebGPU where the browser has it, otherwise WebAssembly). The
+ONNX export is [timcsy/demucs-web](https://github.com/timcsy/demucs-web) (MIT), whose code is vendored in
+`js/demucs-*.js`. The 172 MB model downloads once from Hugging Face and is kept in the browser; each
+song's split is stored in the browser too, so it happens once. Until a song's AI stems are ready, stem
+transitions and the stem preview use the quick built-in signal split. "Other" is always the song minus
+the AI's drums, bass and vocals, so the four stems add back up to the song exactly.
+
+How this compares with VirtualDJ: VirtualDJ's Stems 2.0 runs its own trained models (shipped as encrypted
+Core ML files, `model3.mlmodelc` and `model4.mlmodelc`), so they can't be reused. Seam uses the best
+open model instead and, like VirtualDJ, splits ahead of time so playback stays real-time.
+
+**Live decks.** While a mix or transition plays, two decks show scrolling waveforms around a fixed
+playhead: coloured by frequency (bass red, mids green, highs blue), or by stem once a song has AI stems
+(drums yellow, bass red, vocals green, other blue). Beat and bar lines scroll with each song, so
+beat-matched songs visibly lock together; the mix window, BPM (with any tempo change), key, time left
+and a beat counter are shown. Songs alternate between Deck 1 and Deck 2; the next song waits parked at
+the point it comes in from.
+
+**Live loops.** While a song plays on its own, tap **1, 2, 4, 8 or 16** to loop that many beats from
+the next beat (with Beat sync, at the synced tempo, key kept). Tap another size to resize it on the next
+beat; **Exit loop** carries on from the loop's end at the end of the current pass, and the rest of the
+mix follows on.
+
+## Find music
+
+The **Find music** tab picks songs from [Audius](https://audius.co), an open music platform whose public
+API lets apps stream artists' tracks (under Audius's Open Music License; artists can opt out). Search by
+artist, song or vibe, browse what's trending by genre, or tick **Near my tempo** to see only songs within
+about 6% of the last song in your playlist. **▶** listens first; **+ Add** downloads the song into this
+browser, analyses it like an upload and puts it at the end of the playlist; **Add top 5** does five at once.
+Each Audius song links back to its page so the artist is credited.
+
+SoundCloud, Spotify and Apple Music aren't options: none of them let a web app get at the audio to
+beat-match and mix it (SoundCloud's API rules rule out mixing its tracks outside its partner DJ apps).
+
+You can also add a whole folder of songs with **+ Folder**, or drop a folder anywhere on the page.
+
 ## AI DJ
 
 **✦ AI DJ** plans every transition in the playlist the way a club DJ would:
