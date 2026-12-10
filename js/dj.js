@@ -25,6 +25,9 @@ export const TECHNIQUES = {
   thaw: 'B fades in thin (high-passed) and fills out as A fades. For B starting airy or sparse.',
   wash: 'Reverb out: A dissolves into a reverb tail while B takes over. For key clashes, tempo jumps or A ending on a vocal.',
   trail: 'Echo out: A echoes away on the beat, B fades in. For key clashes, vocal endings and a clean reset.',
+  stemSwap: "Stem swap: both play, and the drums and bass hand over from A to B on the middle downbeat, so there's only ever one kick and one bassline. The clean default.",
+  stemVocal: "Vocal swap: A's vocal stem drops out halfway and B's comes in just after, bass swapped by EQ. For when both songs sing in the window.",
+  stemDrums: "B's drums first: B's drums come in under A, then its bass, vocals and the rest as A's drums leave. For mixing into A's breakdown.",
 };
 const MINE = 'Your style: copies the ingredients (volume, EQ, filter, effect, stems, loop, drawn curves) of one of the user\'s own transitions; say which with "example".';
 // With your style the DJ only uses your own ingredients; its built-in techniques are for when it has none.
@@ -204,6 +207,170 @@ export function candidates(A, B, { max = 6, style = null, radio = false } = {}) 
     if (picked.length >= max) break;
   }
   return picked;
+}
+
+// ---------- the AI DJ Mixing System research ----------
+// How github.com/kckDeepak/AI-DJ-Mixing-System (MIT) plans a set, rebuilt on Seam's analysis:
+// - Transition points are typed moments in A: a breakdown starting, a build before a drop, the end
+//   of a verse, the end of a chorus. The overlap STARTS there (B comes in at that point) and A has
+//   gone by its end.
+// - Each point is scored out of 100 (generate_mixing_plan.score_transition_candidate): base 50;
+//   vocals ±20 (A singing over B's opening vocals −20, both instrumental +15, A instrumental +10);
+//   energy ±15 (building +15, high into a B with a build +10, dropping −5); keys ±10 (same or
+//   neighbouring Camelot +10, clash −10); tempo ±5 (<5 BPM apart +5, >20 −5); type bonus
+//   (breakdown start +10, pre-drop +8, verse end +5, chorus end +3).
+// - Their hand-marked ground truth puts the mix 51–72% of the way into a song (end of the second
+//   verse, end of the first chorus, start of the bridge), so points there score higher.
+// - Overlap length (calculate_dynamic_overlap): 8 s, +2 s for tempos 10+ BPM apart, +2 s for
+//   matching keys, −2 s for clashing keys, 4–16 s; Seam rounds it to a 2-, 4-, 8- or 16-bar phrase.
+// - Clean: key clashes get their 3 s echo out; never two vocals or two basslines at once, which
+//   Seam does with stems (vocal swap, drum and bass swap, B's drums first), where they used a
+//   high-pass on B's intro.
+export const RESEARCH_TYPES = { breakdown_start: 10, pre_drop: 8, verse_end: 5, chorus_end: 3 };
+const TYPE_LABEL = { breakdown_start: "A's breakdown starts", pre_drop: "A builds to a drop", verse_end: "A's verse ends", chorus_end: "A's chorus ends" };
+const keyScore = d => (d <= 1 ? 1 : d >= 3 ? -1 : 0.5);
+
+export function overlapSeconds(A, B) {
+  let sec = 8;
+  const gap = Math.abs(A.bpm - B.bpm);
+  if (gap > 20) sec += 4; else if (gap > 10) sec += 2;
+  const ks = keyScore(camelotDistance(camelotOf(A), camelotOf(B)));
+  if (ks < 0) sec -= 2; else if (ks >= 1) sec += 2;
+  return Math.max(4, Math.min(16, sec));
+}
+
+// The research's typed points in A, on phrase boundaries.
+export function researchPoints(A) {
+  const SA = structure(A), n = A.bars?.energy?.length || 0;
+  if (!SA.length) return [];
+  const po = phraseOffset(A);
+  const snap = b => Math.round((b - po) / 4) * 4 + po;
+  const pts = new Map();
+  const add = (b, type) => {
+    b = snap(b);
+    if (b < 4 || b >= n - 2) return;
+    const had = pts.get(b);
+    if (!had || RESEARCH_TYPES[type] > RESEARCH_TYPES[had]) pts.set(b, type);
+  };
+  SA.forEach((x, i) => {
+    const prev = SA[i - 1], next = SA[i + 1];
+    if (x.label === 'break' && prev && prev.label !== 'break') add(x.start, 'breakdown_start');
+    if ((x.label === 'build' || x.rising) && next?.label === 'drop') add(x.start, 'pre_drop');
+    if (x.vocal && x.label !== 'drop' && next && (!next.vocal || next.label === 'drop')) add(x.end, 'verse_end');
+  });
+  for (const k of chorusEnds(A, SA, po)) add(k, 'chorus_end');
+  return [...pts].map(([p, type]) => ({ p, type })).sort((a, b) => a.p - b.p);
+}
+
+export function researchCandidates(A, B, { max = 6 } = {}) {
+  const m = beatMatchable(A, B);
+  if (!m.ok || !A.bars || !B.bars) return [];
+  // a song with no typed points (a loop, one long groove): the phrase-mixing candidates, made clean
+  if (!researchPoints(A).length) return candidates(A, B, { max }).map(c => ({ ...c, technique: c.dKey >= 3 ? 'trail' : c.notes.includes('vocals overlap') ? 'stemVocal' : ['lift', 'surge'].includes(c.technique) ? c.technique : 'stemSwap' }));
+  const SA = structure(A), SB = structure(B);
+  const nA = A.bars.energy.length, nB = B.bars.energy.length;
+  const barA = 240 / A.bpm, barB = 240 / B.bpm;
+  const dKey = camelotDistance(camelotOf(A), camelotOf(B)), ks = keyScore(dKey);
+  const bpmGap = Math.abs(A.bpm - B.bpm);
+  const bodyA = bodyEnergy(A), bodyB = bodyEnergy(B);
+  const mA = musicBars(A), mB = musicBars(B);
+  const maxEA = Math.max(...SA.map(x => x.e));
+  // the overlap, as a phrase: 2, 4, 8 or 16 bars nearest their dynamic overlap
+  const want = overlapSeconds(A, B) / barA;
+  let L = [2, 4, 8, 16].reduce((a, b) => (Math.abs(Math.log(b / want)) < Math.abs(Math.log(a / want)) ? b : a));
+  if (Math.abs(m.r - 1) > 0.06) L = Math.min(L, 4);
+  if (ks >= 0) L = Math.max(L, 4);
+  const lastExit = Math.min(nA, mA.last);
+  const bBuilds = SB.some(x => x.label === 'build' || (x.rising && x.label !== 'intro'));
+  const verse = firstVerse(B, SB, mB.first);
+  const loud = 0.85 * Math.max(...SB.map(x => x.e));
+  const hitsChorus = j => { for (let b = j; b < j + L; b++) { const x = sectionAt(SB, b); if (x.label === 'drop' || x.e >= loud) return true; } return false; };
+  const entries = [...new Set([mB.first, verse != null && verse - L >= mB.first ? verse - L : null].filter(x => x != null))]
+    .filter(j => j + L <= nB && !hitsChorus(j));
+  if (!entries.length) entries.push(mB.first);
+
+  const out = [];
+  for (const { p, type } of researchPoints(A)) {
+    const s = p, k = p + L;
+    if (k > lastExit || A.firstBeat + k * barA > A.duration) continue;
+    for (const j of entries) {
+      const notes = [TYPE_LABEL[type]];
+      let score = 50;
+      // vocals (±20)
+      const firstB = Math.max(1, Math.round(8 / barB));   // their "vocals in B's first 8 s"
+      const vocA = share(SA, s, k, x => x.vocal) > 0.3, vocB = share(SB, j, j + Math.min(L, firstB), x => x.vocal) > 0.3;
+      if (vocA && vocB) { score -= 20; notes.push('vocals overlap'); }
+      else if (!vocA && !vocB) { score += 15; notes.push('clean instrumental blend'); }
+      else if (!vocA) score += 10;
+      // energy (±15)
+      const eA = mean(A.bars.energy, s, k), before = mean(A.bars.energy, s - 2, s), into = mean(A.bars.energy, s, s + 2);
+      const building = type === 'pre_drop' || into - before > 0.1;
+      const high = eA >= 0.8 * maxEA, dropping = before - into > 0.1;
+      if (building) { score += 15; notes.push('energy building'); }
+      else if (high && bBuilds) score += 10;
+      else if (dropping) score -= 5;
+      // keys (±10) and tempo (±5)
+      if (ks >= 1) score += 10; else if (ks < 0) { score -= 10; notes.push(`keys clash (${camelotOf(A)}→${camelotOf(B)})`); }
+      if (bpmGap < 5) score += 5; else if (bpmGap > 20) score -= 5;
+      // type bonus
+      score += RESEARCH_TYPES[type];
+      // where their DJs mixed: 51–72% into the song
+      const pos = s / nA;
+      score += pos >= 0.5 && pos <= 0.75 ? 8 : -Math.min(15, 60 * (pos < 0.5 ? 0.5 - pos : pos - 0.75));
+      // clean: no mixing over A's fade-out or B's near-silence; similar windows; no drop on drop
+      const eB = mean(B.bars.energy, j, j + L);
+      if (eA < 0.4 * bodyA) score -= 10;
+      if (eB < 0.15 * bodyB) score -= 10;
+      score -= 10 * Math.abs(eA / bodyA - eB / bodyB) * 0.5;
+      const aDrop = share(SA, s, k, x => x.label === 'drop'), bDrop = share(SB, j, j + L, x => x.label === 'drop');
+      if (aDrop > 0.5 && bDrop > 0.5) { score -= 5; notes.push('drop over drop'); }
+      if (verse != null && j + L === verse) { score += 2; notes.push("B's first verse starts as A leaves"); } else if (j === mB.first) notes.push('B from its intro');
+      const nextB = SB.find(x => x.start >= j + L);
+      const c = {
+        s, k, j, L, type, notes, dKey, vocA, vocB, building,
+        aSec: sectionAt(SA, s).label, aSecEnd: sectionAt(SA, k - 1).label, bSec: sectionAt(SB, j).label, nextB: nextB?.label || null,
+        rise: r2(mean(B.bars.energy, j + L, j + L + 8) - mean(A.bars.energy, s - 4, s)), score: Math.round(Math.max(0, Math.min(100, score))), research: true, loop: false,
+      };
+      c.technique = cleanTechnique(c);
+      out.push(c);
+    }
+  }
+  out.sort((x, y) => y.score - x.score || Math.abs(x.s / nA - 0.62) - Math.abs(y.s / nA - 0.62));
+  const picked = [];
+  for (const c of out) {
+    if (picked.some(q => q.s === c.s && q.j === c.j)) continue;
+    picked.push(c);
+    if (picked.length >= max) break;
+  }
+  return picked;
+}
+
+// A clean move for a research candidate: one vocal and one bassline at a time, with stems.
+export function cleanTechnique(c) {
+  if (c.dKey >= 3) return 'trail';                          // their echo out
+  if (c.vocA && c.vocB) return 'stemVocal';                 // A's vocal hands over to B's
+  if (c.type === 'breakdown_start') return 'stemDrums';     // B's drums under A's breakdown, then the rest
+  if (c.building && (c.nextB === 'drop' || c.nextB === 'build')) return 'lift'; // filter build into B
+  return 'stemSwap';                                        // drums and bass swap on the middle downbeat
+}
+
+// Can't beat-match: their 3 s echo out from A's best point, B starting under it.
+function researchFade(A, B, by = 'rules', why = '') {
+  const tr = autoTransition(A, B);
+  tr.auto = false;
+  delete tr.bars;
+  tr.seconds = 3;
+  const n = A.bars?.energy?.length || 0;
+  if (n && A.bpm > 0) {
+    const pts = researchPoints(A).filter(x => x.p / n >= 0.3 && A.firstBeat + x.p * 240 / A.bpm <= A.duration - 3.5);
+    const best = pts.sort((a, b) => (RESEARCH_TYPES[b.type] + (b.p / n >= 0.5 && b.p / n <= 0.75 ? 8 : 0)) - (RESEARCH_TYPES[a.type] + (a.p / n >= 0.5 && a.p / n <= 0.75 ? 8 : 0)))[0];
+    if (best) tr.aOut = Math.max(0, A.firstBeat + best.p * 240 / A.bpm);
+  }
+  tr.aOut = Math.min(tr.aOut, Math.max(0, A.duration - 3.1));
+  if (B.bars?.energy?.length) tr.bIn = Math.max(0, B.firstBeat + musicBars(B).first * 240 / B.bpm);
+  tr.styles = { ...presetByKey('trail').styles, loop: 'none' };
+  tr.dj = { by, why: why || (beatMatchable(A, B).ok ? "No clear mix point in A, so it echoes out over 3 s while B starts." : "Tempos too far apart to beat-match: A echoes out over 3 s while B starts.") };
+  return tr;
 }
 
 // How much the sound changes at bar b (2 bars before vs 2 bars after).
@@ -433,6 +600,7 @@ function unmatched(A, B, technique = 'wash', why, by = 'rules', style = null, ch
 
 const short = n => n.split(' - ').pop().slice(0, 30);
 function ruleWhy(c, ex) {
+  if (c.research) return `${c.notes[0]}: ${c.L} bars into B's ${c.bSec} (score ${c.score}/100${c.notes.length > 1 ? '; ' + c.notes.slice(1).join(', ') : ''}). ${TECHNIQUES[c.technique].split(':')[0]}.`;
   const parts = [`Mix ${c.L} bars from A's ${c.aSec} into B's ${c.bSec}`];
   if (c.notes.length) parts.push(c.notes.join(', '));
   if (ex) return parts.join('; ') + `. Mixed like your ${short(ex.a)} → ${short(ex.b)} transition.`;
@@ -444,8 +612,9 @@ function ruleWhy(c, ex) {
 export function rulePlan(pairs, style = null, { radio = false } = {}) {
   style?.used?.clear(); // variety is counted per playlist
   return pairs.map(({ A, B }) => {
-    const cs = candidates(A, B, { max: 1, style, radio });
-    if (!cs.length) return unmatched(A, B, 'wash', '', 'rules', style);
+    const research = !style && !radio;
+    const cs = research ? researchCandidates(A, B, { max: 1 }) : candidates(A, B, { max: 1, style, radio });
+    if (!cs.length) return research ? researchFade(A, B) : unmatched(A, B, 'wash', '', 'rules', style);
     const c = cs[0];
     const ex = c.technique === 'mine' && style ? nearest(style, c, A.bars.energy.length, B.bars.energy.length, A, B) : null;
     return toTransition(A, B, c, c.technique, ruleWhy(c, ex), 'rules', style, ex);
@@ -459,12 +628,23 @@ function songCard(T) {
   };
 }
 
-export function buildPrompt(pairs, cands, style = null) {
+export function buildPrompt(pairs, cands, style = null, research = false) {
   const data = pairs.map(({ A, B }, i) => ({
     i, A: songCard(A), B: songCard(B),
     beatmatch: cands[i].length > 0,
-    options: cands[i].map((c, n) => ({ n, A_window_bars: `${c.s}-${c.k}`, B_entry_bar: c.j, length: c.L, A_section: c.aSec, B_section: c.bSec, B_next: c.nextB, key_distance: c.dKey, energy_change: c.rise, rule_score: c.score, ...(style ? { unlike_user: c.like } : {}), notes: c.notes, rule_technique: c.technique })),
+    options: cands[i].map((c, n) => ({ n, A_window_bars: `${c.s}-${c.k}`, B_entry_bar: c.j, length: c.L, A_section: c.aSec, B_section: c.bSec, B_next: c.nextB, key_distance: c.dKey, energy_change: c.rise, ...(c.research ? { point: c.type, score_of_100: c.score, a_vocals: c.vocA, b_vocals: c.vocB } : { rule_score: c.score }), ...(style ? { unlike_user: c.like } : {}), notes: c.notes, rule_technique: c.technique })),
   }));
+  if (research) return `You are a professional DJ planning every transition in a playlist, the way the AI DJ Mixing System research does it. Songs play in this order; each item joins song A into song B.
+How you mix: the transition starts at a typed point in A (a breakdown starting, a build before a drop, the end of a verse, the end of a chorus; their DJs mixed 51-72% of the way into a song), B comes in there, and A is gone by the end of the overlap (a 2-16 bar phrase). Every option is already scored out of 100 by their rules (vocals ±20, energy ±15, keys ±10, tempo ±5, point type +3 to +10); higher is better, but you decide. Keep it clean: never two vocals or two basslines at once (use the stem moves), echo A out on a key clash, and shape the set's energy so it flows. Vary techniques where it still sounds clean.
+Each song lists sections as "startBar-endBar label energy(0-1) [bass] [vocal]".
+Techniques (use these exact keys):
+${Object.entries(TECHNIQUES).map(([k, v]) => `- ${k}: ${v}`).join('\n')}
+For pairs with beatmatch false there are no options: use the technique "trail" (a 3 s echo out).
+
+Data:
+${JSON.stringify(data)}
+
+Reply with only a JSON array, one object per pair in order: {"i": pair index, "option": option n (or null when beatmatch is false), "technique": key, "why": one short sentence a DJ would say, max 20 words}.`;
   return `You are a professional club DJ planning every transition in a playlist. Songs play in this order; each item joins song A into song B.
 How you mix (phrase mixing): A leaves at the end of a chorus, on beat 1 of the next 16- or 32-beat phrase, and stops there; the overlap is exactly one phrase (16 or 32 beats), so it starts on beat 1 of a phrase too (every option already does this); B comes in at its intro, or so the mix ends just as B's first verse starts (every option already does one of these; never bring B in on its chorus or drop); pick the pair where the two overlapping windows sound most alike and energy carries smoothly across the join; never stack two vocals; swap bass rather than doubling it; on key clashes keep it short and echo or reverb A out; shape the set's energy so it flows, and vary techniques so the mix doesn't repeat the same move every time.
 Each song lists sections as "startBar-endBar label energy(0-1) [bass] [vocal]" ("drop" means the chorus or drop: the loudest part, with bass). Each pair lists candidate mix points already found on phrase boundaries (A_window_bars ends where A stops) (lower rule_score = better by simple rules, but you decide).
@@ -484,13 +664,14 @@ Reply with only a JSON array, one object per pair in order: {"i": pair index, "o
 
 // Ask Claude to choose. Falls back to the rules for any pair it gets wrong or if it isn't there.
 export async function planMix(pairs, { sample = null, signal, onStatus = () => {}, style = null, radio = false } = {}) {
-  const cands = pairs.map(({ A, B }) => candidates(A, B, { style, radio }));
+  const research = !style && !radio;
+  const cands = pairs.map(({ A, B }) => (research ? researchCandidates(A, B) : candidates(A, B, { style, radio })));
   const rules = rulePlan(pairs, style, { radio });
   if (!sample || !pairs.length) return { plan: rules, by: 'rules', note: sample ? '' : 'no-ai' };
   onStatus('thinking');
   let reply;
   try {
-    reply = await sample.json(buildPrompt(pairs, cands, style), { signal, modelTier: 'default' });
+    reply = await sample.json(buildPrompt(pairs, cands, style, research), { signal, modelTier: 'default' });
   } catch (e) {
     return { plan: rules, by: 'rules', note: e?.code || 'error', error: e };
   }
@@ -507,7 +688,7 @@ export async function planMix(pairs, { sample = null, signal, onStatus = () => {
     const cs = cands[i];
     if (!cs.length) {
       if (!(style ? ['mine'] : ['wash', 'trail', 'smooth']).includes(tech)) continue;
-      plan[i] = unmatched(A, B, tech, r.why, 'ai', style, exampleOf(r)); used++;
+      plan[i] = research && tech === 'trail' ? researchFade(A, B, 'ai', r.why) : unmatched(A, B, tech, r.why, 'ai', style, exampleOf(r)); used++;
       continue;
     }
     const c = cs[Number(r.option)];

@@ -904,16 +904,13 @@ $('#djBtn').addEventListener('click', async () => {
     if (A && B) pairs.push({ A, B, k: pairKey(ids[i], ids[i + 1]) });
   }
   if (!pairs.length) return;
-  // Learn from every transition you made by hand, in any mix, and keep those you made here.
-  const examples = collectExamples(S.mixes, S.tracks);
-  saveStyle(examples);
-  const style = learnStyle(examples);
-  let todo = pairs.filter(p => !isMine(S.mix.trans[p.k]));
-  const kept = pairs.length - todo.length;
-  if (!todo.length) {
-    if (!(await ask({ title: 'Replace your own transitions?', body: `Every transition in this playlist is one you made. The DJ can re-plan them in your style (learned from ${examples.length} transition${examples.length > 1 ? 's' : ''}). Undo DJ brings yours back.`, ok: 'Re-plan them' }))) return;
-    todo = pairs;
-  }
+  // The AI DJ plans every transition with the AI DJ Mixing System research (typed mix points
+  // scored out of 100, dynamic overlap, clean stem moves). Your own transitions are still
+  // remembered for Forget my style, and Undo DJ brings back anything it replaced.
+  saveStyle(collectExamples(S.mixes, S.tracks));
+  const style = null;
+  const todo = pairs;
+  const replaced = pairs.filter(p => isMine(S.mix.trans[p.k])).length;
   const ctl = new AbortController();
   S.djRun = ctl;
   $('#djStop').hidden = false;
@@ -936,7 +933,7 @@ $('#djBtn').addEventListener('click', async () => {
   closeEditor(true);
   saveMix(); renderStrip(); renderEditor();
   const n = todo.length, s = n > 1 ? 's' : '';
-  const extra = (style ? ` In your style, learned from ${style.n} transition${style.n > 1 ? 's' : ''} you made.` : '') + (kept && todo !== pairs ? ` Kept the ${kept} you made.` : '');
+  const extra = (S.mix.radio ? ' Radio edits are on, so songs leave after their first chorus.' : ' Clean moves: one vocal and one bassline at a time.') + (replaced ? ` Replaced ${replaced} you made; Undo DJ brings ${replaced > 1 ? 'them' : 'it'} back.` : '');
   toast((res.by === 'ai' ? `AI DJ planned ${n} transition${s}. Hover a ✦ chip to see why.`
     : res.note === 'no-ai' ? `Planned ${n} transition${s} with the DJ rules. (Claude's AI isn't available on this copy of Seam.)`
       : res.note === 'rate_limited' ? `Claude is busy or you're at your usage limit, so the DJ rules planned ${n} transition${s}.`
