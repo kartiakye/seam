@@ -5,6 +5,12 @@
 // so you can see two beat-matched songs lock together through a transition. The mix window,
 // any live loop and a bar.beat counter are drawn on top.
 //
+// The decks are also where you mix: with a transition open they show its two songs lined up at
+// the cursor. Drag a deck's yellow window to move where A leaves or where B comes in (snapped to
+// the beat), drag the window's right edge to make it longer or shorter, drag elsewhere to scrub,
+// and tap to play from that spot. The bar above the decks picks the transition, its length and
+// style, previews it, and saves.
+//
 // Each deck also has: SYNC (match this song's tempo to the other deck's, key kept), tempo nudge,
 // live loops, and four stem pads (tap to mute, drag across to set a level; Acapella and
 // Instrumental shortcuts). Stem levels can be set on the next song before it comes in.
@@ -15,7 +21,7 @@ const BAND_RGB = { low: [255, 58, 72], mid: [70, 255, 120], high: [80, 150, 255]
 const STEM_RGB = { bass: [255, 64, 84], drums: [255, 214, 92], vocals: [86, 255, 150], other: [96, 156, 255] };
 export const LOOP_SIZES = [1, 2, 4, 8, 16];
 const PADS = [['drums', 'Drums'], ['bass', 'Bass'], ['vocals', 'Vocals'], ['other', 'Other']];
-const ZOOMS = [6, 10, 16];       // seconds of mix shown across a deck
+const ZOOMS = [6, 10, 16, 24, 40, 64];   // seconds of mix shown across a deck
 
 const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const mmss = s => { s = Math.max(0, s); return `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`; };
@@ -38,6 +44,15 @@ export class Decks {
       <button data-zoom="-1" title="Zoom out" aria-label="Zoom out">−</button><button data-zoom="1" title="Zoom in" aria-label="Zoom in">+</button>`;
     root.appendChild(bar);
     this.bar = bar;
+    const mix = document.createElement('div');
+    mix.className = 'dmix';
+    root.insertBefore(mix, root.firstChild);
+    this.mix = mix;
+    mix.addEventListener('click', e => {
+      const b = e.target.closest('[data-m]');
+      if (b && !b.disabled) this.hooks.mixAction(b.dataset.m, b.dataset.v);
+    });
+    mix.addEventListener('change', e => { if (e.target.dataset.m) this.hooks.mixAction(e.target.dataset.m, e.target.value); });
     bar.querySelector('[data-autosync]').addEventListener('change', e => this.hooks.autoSync(e.target.checked, this.current));
     bar.addEventListener('click', e => {
       const v = e.target.closest('[data-view]')?.dataset.view;
@@ -68,6 +83,7 @@ export class Decks {
     this.root.appendChild(el);
     const d = { i, el, cv: el.querySelector('canvas'), title: el.querySelector('.dtitle'), info: el.querySelector('.dinfo'), beats: [...el.querySelectorAll('.dbeats i')], ctl: el.querySelector('.dctl'), msg: el.querySelector('.dmsg'), stems: el.querySelector('.dstems'), sq: el.querySelector('.sq'), v: null, dirtySize: true, img: null, other: null };
     this.wirePads(d);
+    this.wireWave(d);
     d.ctl.addEventListener('click', async e => {
       if (e.target.closest('[data-sync]') && d.v && d.other) { this.hooks.sync(d.v, d.other); return; }
       const nz = e.target.closest('[data-nudge]');
@@ -77,6 +93,70 @@ export class Decks {
       if (e.target.closest('[data-exit]')) this.hooks.onExit();
     });
     return d;
+  }
+
+  // Waveform: drag a window to move it, its right edge to resize it, elsewhere to scrub; tap to play.
+  wireWave(d) {
+    const cv = d.cv;
+    let g = null;
+    const devX = e => { const r = cv.getBoundingClientRect(); return (e.clientX - r.left) * (d.dpr || 1); };
+    const hitAt = x => {
+      if (!this.hooks.editing() || !d.bands) return null;
+      const grip = 12 * (d.dpr || 1);
+      for (const b of d.bands) if (Math.abs(x - b.xb) <= grip) return { ...b, kind: 'resize' };
+      for (const b of d.bands) if (x > b.xa && x < b.xb) return { ...b, kind: 'move' };
+      return null;
+    };
+    cv.addEventListener('pointermove', e => {
+      if (!g) { const h = hitAt(devX(e)); cv.style.cursor = h ? (h.kind === 'resize' ? 'ew-resize' : 'grab') : 'pointer'; return; }
+      const dx = devX(e) - g.x0;
+      if (!g.moved && Math.abs(dx) < 4 * (d.dpr || 1)) return;
+      if (!g.moved) { g.moved = true; if (g.hit) this.hooks.dragStart(g.hit.side); }
+      const V = g.view;
+      if (g.hit?.kind === 'move') this.hooks.dragCue(g.hit.side, g.hit.cue + dx * V.spp);
+      else if (g.hit?.kind === 'resize') this.hooks.dragLen(g.hit.side, Math.max(0.05, (g.hit.xb - g.hit.xa + dx) / (g.hit.xb - g.hit.xa)));
+      else this.hooks.scrub(V.now - dx * V.spp / V.rate);
+    });
+    cv.addEventListener('pointerdown', e => {
+      if (!d.v || !d.view) return;
+      cv.setPointerCapture?.(e.pointerId);
+      const x = devX(e);
+      g = { x0: x, hit: hitAt(x), view: { ...d.view }, moved: false };
+      if (g.hit?.kind === 'move') cv.style.cursor = 'grabbing';
+    });
+    const end = e => {
+      if (!g) return;
+      const G = g; g = null;
+      if (G.moved) { this.hooks.dragEnd(!!G.hit); return; }
+      const V = G.view;
+      this.hooks.tapAt(V.now + (G.x0 - V.W / 2) * V.spp / V.rate);
+    };
+    cv.addEventListener('pointerup', end);
+    cv.addEventListener('pointercancel', () => { g = null; });
+  }
+
+  renderMix() {
+    const st = this.hooks.mixState();
+    const sig = JSON.stringify(st);
+    if (sig === this.mixSig) return;
+    this.mixSig = sig;
+    this.mix.hidden = !st;
+    if (!st) { this.mix.innerHTML = ''; return; }
+    const opt = (v, l, on) => `<option value="${v}"${on ? ' selected' : ''}>${esc(l)}</option>`;
+    this.mix.innerHTML = `<div class="mrow">
+        <button data-m="prev" ${st.i > 0 ? '' : 'disabled'} title="Previous transition" aria-label="Previous transition">‹</button>
+        <span class="mname" title="${esc(st.label)}"><b>Transition ${st.i + 1} of ${st.n}</b> ${esc(st.label)}</span>
+        <button data-m="next" ${st.i < st.n - 1 ? '' : 'disabled'} title="Next transition" aria-label="Next transition">›</button>
+        <span class="spacer"></span>
+        <button data-m="preview" class="primary">${st.previewing ? '■ Stop' : '▶ Preview'}</button>
+      </div>
+      <div class="mrow">
+        ${st.barsOk ? `<label class="mlen">Length <select data-m="bars">${st.barOptions.map(n => opt(n, `${n} bar${n === 1 ? '' : 's'}`, n === st.bars)).join('')}${st.bars == null ? opt('', 'Short fade', true) : ''}</select></label>` : `<span class="muted mlen">${esc(st.why)}</span>`}
+        <span class="mstyles">${st.styles.map(x => `<button data-m="style" data-v="${x.key}" class="${x.on ? 'on' : ''} ${x.stems ? 'stem' : ''}" title="${esc(x.title || x.label)}">${esc(x.label)}</button>`).join('')}</span>
+        <button data-m="undo" title="Undo">Undo</button>
+        <button data-m="save" class="${st.dirty ? 'primary' : ''}" ${st.dirty ? '' : 'disabled'}>${st.dirty ? 'Save' : 'Saved'}</button>
+      </div>
+      <p class="mhint muted">Drag a yellow window to move it, its right edge to change its length. Drag elsewhere to scrub; tap to play from there.</p>`;
   }
 
   // Stem pads: tap toggles mute (back to the level it had), drag across sets the level.
@@ -115,6 +195,12 @@ export class Decks {
     });
   }
 
+  // Zoom out far enough to show `secs` of mix with some room either side.
+  fitTo(secs) {
+    const i = ZOOMS.findIndex(z => z >= secs * 1.3);
+    this.zoom = i < 0 ? ZOOMS.length - 1 : Math.max(1, i);
+  }
+
   refreshPeaks() { for (const [k, v] of this.stemPeaks) if (!v) this.stemPeaks.delete(k); }
 
   peaksFor(T) {
@@ -128,6 +214,7 @@ export class Decks {
 
   // Draw both decks at mix time `now` for the playing voices.
   frame(now, voices, { loopsAllowed = true } = {}) {
+    this.renderMix();
     // the song playing (the earliest still going) and the one after it
     let cur = voices.findIndex(v => now < v.end && now >= v.Ts - 0.01);
     if (cur < 0) cur = voices.findIndex(v => v.Ts > now);
@@ -217,14 +304,25 @@ export class Decks {
     const X = p => (p - p0) / spp;                     // device x of a song position
     const dpr = d.dpr || 1;
     g.save();
-    // mix windows
-    for (const [seg, label] of [[v.in, 'Mix in'], [v.out, 'Mix out']]) {
+    // mix windows (with grips to drag when editing)
+    const editing = this.hooks.editing();
+    d.view = { p0, spp, W, rate, now, dpr };
+    d.bands = [];
+    for (const [seg, label, side] of [[v.in, 'Mix in', 'b'], [v.out, 'Mix out', 'a']]) {
       if (!seg) continue;
-      const xa = X(posAt(v, seg.start)), xb = X(posAt(v, seg.start + seg.dur));
+      const cue = posAt(v, seg.start), xa = X(cue), xb = X(posAt(v, seg.start + seg.dur));
+      d.bands.push({ side, xa, xb, cue });
       if (xb < 0 || xa > W) continue;
-      g.fillStyle = 'rgba(255, 211, 110, 0.13)'; g.fillRect(xa, 0, xb - xa, H);
+      g.fillStyle = editing ? 'rgba(255, 211, 110, 0.18)' : 'rgba(255, 211, 110, 0.13)'; g.fillRect(xa, 0, xb - xa, H);
       g.fillStyle = '#ffd36e'; g.fillRect(xa, 0, 2 * dpr, H); g.fillRect(xb - 2 * dpr, 0, 2 * dpr, H);
       g.font = `${10 * dpr}px system-ui, sans-serif`; g.fillText(label, xa + 4 * dpr, H - 4 * dpr);
+      if (editing) {
+        g.fillStyle = '#ffd36e';
+        const gh = 22 * dpr, gy = (H - gh) / 2;
+        g.fillRect(xb - 5 * dpr, gy, 5 * dpr, gh);
+        g.fillStyle = '#1b1300';
+        for (let k = 0; k < 3; k++) g.fillRect(xb - 4 * dpr, gy + 6 * dpr + k * 4 * dpr, 3 * dpr, dpr);
+      }
     }
     // live loop
     if (L && L.v === v) {

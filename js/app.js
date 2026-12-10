@@ -80,6 +80,67 @@ const decks = new Decks(document.getElementById('decks'), {
     engine.setDeckStems(v.track.id, levels);
     if (engine.ai.enabled) engine.ai.want([v.track], x => engine.getBuffer(x), { front: true });
   },
+  // mixing on the decks (the open transition)
+  editing: () => !!(S.draft && editor.tr) && S.play?.kind !== 'mix' && S.play?.kind !== 'lib',
+  dragStart: () => { editor.pushUndo(); deckDrag = { bars: editor.tr.bars, seconds: editor.tr.seconds }; },
+  dragCue: (side, p) => { const T = side === 'a' ? editor.A : editor.B; editor.setCue(side, editor.snap(T, p)); },
+  dragLen: (side, ratio) => {
+    const tr = editor.tr;
+    if (deckDrag.bars != null) {
+      const want = deckDrag.bars * ratio;
+      const n = BAR_OPTIONS.reduce((a, b) => Math.abs(Math.log(b / want)) < Math.abs(Math.log(a / want)) ? b : a);
+      if (n === tr.bars) return;
+      tr.bars = n;
+    } else {
+      const sec = Math.max(1, Math.min(30, Math.round(deckDrag.seconds * ratio * 2) / 2));
+      if (sec === tr.seconds) return;
+      tr.seconds = sec;
+    }
+    tr.auto = false;
+    editor.changed();
+  },
+  dragEnd: hit => {
+    if (hit) { if (S.play?.kind === 'preview') startPreview(engine.now() - S.play.base); return; }
+    if (S.play?.kind === 'mix' && deckScrub != null) { const t = deckScrub; deckScrub = null; startMix(Math.max(0, t), S.play.voices); return; }
+    if (S.play?.kind === 'preview' && S.deckCursor != null) startPreview(S.deckCursor - S.play.base);
+  },
+  scrub: t => {
+    if (S.play?.kind === 'mix') { deckScrub = t; return; }
+    S.deckCursor = Math.max(-4, t);
+  },
+  tapAt: t => {
+    if (deckScrub != null) { t = deckScrub; deckScrub = null; }
+    if (S.play?.kind === 'mix') { startMix(Math.max(0, t), S.play.voices); return; }
+    if (!editor.tr) return;
+    const base = buildTimeline([editor.A, editor.B], [editor.tr])[1].Ts;
+    S.deckCursor = t;
+    startPreview(t - base);
+  },
+  mixState: () => {
+    if (!S.draft || !editor.tr || S.play?.kind === 'mix' || S.play?.kind === 'lib') return null;
+    const { A, B } = editor, tr = S.draft.tr, m = beatMatchable(A, B);
+    const cur = matchPreset(tr.styles);
+    return {
+      i: S.sel, n: Math.max(1, S.mix.trackIds.length - 1), label: `${A.name} → ${B.name}`,
+      previewing: S.play?.kind === 'preview', dirty: !!S.draft.dirty,
+      barsOk: m.ok, why: m.ok ? '' : `Short crossfade: ${m.why}`, bars: tr.bars ?? null, barOptions: BAR_OPTIONS,
+      styles: [{ key: 'auto', label: 'Auto', on: !!tr.auto, title: "Pick position, length and style from both songs' analysis" },
+        ...PRESETS.map(p => ({ key: p.key, label: p.label, stems: !!p.stems, on: !tr.auto && cur?.key === p.key }))],
+    };
+  },
+  mixAction: (a, val) => {
+    if (a === 'prev' || a === 'next') { openEditor(S.sel + (a === 'next' ? 1 : -1)); return; }
+    if (a === 'preview') { if (S.play?.kind === 'preview') stopPreview(); else startPreview(S.deckCursor != null ? S.deckCursor - buildTimeline([editor.A, editor.B], [editor.tr])[1].Ts : undefined); return; }
+    if (a === 'undo') { $('#edUndo').click(); return; }
+    if (a === 'save') { $('#edSave').click(); return; }
+    if (a === 'bars' && val) { $('#barsSel').value = val; $('#barsSel').dispatchEvent(new Event('change')); return; }
+    if (a === 'style') {
+      if (val === 'auto') { $('#presets [data-p="auto"]')?.click(); return; }
+      editor.pushUndo();
+      applyPreset(S.draft.tr, val);
+      editor.changed();
+    }
+  },
   stemQuality: v => {
     const st = engine.ai.status(v.track.id);
     if (st?.state === 'done') return 'AI stems';
@@ -87,6 +148,7 @@ const decks = new Decks(document.getElementById('decks'), {
     return engine.ai.enabled ? 'Quick split · AI queued' : 'Quick split';
   },
 });
+let deckDrag = null, deckScrub = null;
 // Tempo taps on the decks restart playback from the same spot; wait for a pause in the taps.
 let deckTempoTimer = 0;
 function deckTempoChanged() { renderStrip(); clearTimeout(deckTempoTimer); deckTempoTimer = setTimeout(tempoChanged, 350); }
@@ -1086,14 +1148,32 @@ $('#mixHereBtn').addEventListener('click', () => {
 $('#stopAll').addEventListener('click', stopAll);
 $('#master').addEventListener('input', e => engine.setMaster(+e.target.value));
 
+// The decks follow the open transition when nothing is playing: its two songs at the cursor.
+let decksSel = null;
+function idleDecks() {
+  const show = !!(S.draft && editor.tr) && !S.play;
+  if ($('#decks').hidden === show) { $('#decks').hidden = !show; if (show) decks.decks.forEach(d => (d.dirtySize = true)); }
+  if (!show) return;
+  const voices = buildTimeline([editor.A, editor.B], [editor.tr]);
+  if (decksSel !== S.draft.k || S.deckCursor == null) {
+    decksSel = S.draft.k;
+    const D = voices[1].in?.dur || 8;
+    S.deckCursor = voices[1].Ts + D / 2;          // the window in the middle, all of it in view
+    decks.fitTo(D);
+  }
+  decks.frame(S.deckCursor, voices, { loopsAllowed: false });
+}
 function frame() {
   requestAnimationFrame(frame);
   const now = engine.now();
+  if (!S.play && !document.hidden) { idleDecks(); return; }
   if (now == null || !S.play) return;
+  if (S.play.kind === 'preview') S.deckCursor = now;
   $('#clock').textContent = fmtClock(now);
   const showDecks = S.play.kind === 'mix' || S.play.kind === 'preview';
+  if (S.play.kind === 'mix') decksSel = null;
   if ($('#decks').hidden === showDecks) { $('#decks').hidden = !showDecks; if (showDecks) decks.decks.forEach(d => (d.dirtySize = true)); }
-  if (showDecks) decks.frame(now, S.play.voices, { loopsAllowed: S.play.kind === 'mix' });
+  if (showDecks) decks.frame(now, S.play.kind === 'preview' && editor.tr ? buildTimeline([editor.A, editor.B], [editor.tr]) : S.play.voices, { loopsAllowed: S.play.kind === 'mix' });
   if (S.play.kind === 'lib') {
     if (S.lib) {
       S.lib.pos = now;
@@ -1360,7 +1440,7 @@ async function boot() {
 }
 boot().catch(e => { console.error(e); toast('Storage error: ' + e.message); });
 
-window.__seam = { S, engine, editor, addFiles };
+window.__seam = { S, engine, editor, addFiles, decks };
 
 // ⋯ menus: close on a click outside, after choosing an action, or on Escape.
 document.addEventListener('click', e => {
