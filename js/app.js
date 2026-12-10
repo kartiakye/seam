@@ -11,6 +11,8 @@ import { autoTransition, smartReorder, camelotOf, PLACEMENT_V } from './auto.js'
 import { planMix } from './dj.js';
 import { collectExamples, learnStyle, save as saveStyle, forget as forgetStyle, isMine, exampleOf, pin as pinStyle } from './style.js';
 import { STEMS, STEM_LABELS } from './stems.js';
+import * as audius from './audius.js';
+import { Decks } from './decks.js';
 
 const $ = s => document.querySelector(s);
 const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -32,14 +34,37 @@ const S = {
   djRun: null,   // AbortController while the DJ is planning
   lib: null,     // library preview: { id, modes: {drums: 'on'|'mute'|'solo', ...} }
 };
+// Live decks (scrolling waveforms, beat grid, live loops) shown while a mix or transition plays.
+const decks = new Decks(document.getElementById('decks'), {
+  onLoop: async (v, beats) => {
+    if (S.play?.kind !== 'mix') return { ok: false, why: 'Loops work while the mix plays.' };
+    const r = await engine.liveLoop(v, beats);
+    if (!r.ok && r.why) toast(r.why);
+    return r;
+  },
+  onExit: () => engine.exitLoop(),
+  looping: () => engine.looping,
+  loopRange: () => engine.loopRange,
+  getStemPeaks: id => engine.ai.peaks(id),
+  keyOf: T => camelotOf(T) || '',
+});
+
+// Find music (Audius) state: results, per-track download status, and the listen-before-adding player.
+const F = { results: [], busy: new Map(), ctl: null, preview: null, previewId: null, lastQuery: null };
+const findAudio = new Audio();
+findAudio.preload = 'none';
+
 
 // ---------- persistence ----------
 let saveTimer = null;
 function saveMix() {
+  wantAi();
   clearTimeout(saveTimer);
   const mix = S.mix;
   saveTimer = setTimeout(() => db.put('mixes', mix).catch(e => toast('Could not save: ' + e.message)), 250);
 }
+// AI stems for every song in this playlist, split in the background in playlist order.
+function wantAi() { if (engine.ai.enabled) engine.ai.want(S.mix.trackIds.map(id => S.tracks.get(id)), id => engine.getBuffer(id)); }
 function saveTrack(T) { const { rho, ...rest } = T; db.put('tracks', rest).catch(e => toast('Could not save: ' + e.message)); }
 
 // ---------- tempo ----------
@@ -173,18 +198,21 @@ async function analyseBuffer(buf, keep = null) {
   return a;
 }
 
-async function addFiles(files) {
-  const list = [...files].filter(f => f.type.startsWith('audio/') || /\.(mp3|m4a|aac|wav|flac|ogg|opus|aiff?)$/i.test(f.name));
+// meta: optional per-file extras for the track (a name, and where it came from).
+async function addFiles(files, meta = null) {
+  const all = [...files];
+  const list = all.filter(f => f.type.startsWith('audio/') || /\.(mp3|m4a|aac|wav|flac|ogg|opus|aiff?)$/i.test(f.name));
   const added = [];
   if (!list.length) { toast('No audio files found in that drop.'); return added; }
   for (const f of list) {
-    const name = f.name.replace(/\.[^.]+$/, '');
+    const extra = meta?.[all.indexOf(f)] || {};
+    const name = extra.name || f.name.replace(/\.[^.]+$/, '');
     S.busy.push(name); renderLibrary();
     try {
       const buf = await engine.decodeBlob(f);
       const a = await analyseBuffer(buf);
       const id = uid();
-      const T = { id, name, addedAt: Date.now(), ...a };
+      const T = { id, name, addedAt: Date.now(), ...a, ...(extra.source ? { source: extra.source } : {}) };
       await db.put('files', f, id);
       await db.put('tracks', T);
       S.tracks.set(id, T);
@@ -226,6 +254,7 @@ async function deleteTrack(id) {
   if (!(await ask({ title: `Delete "${T.name}"?`, body: 'It is removed from the library and from every mix.', ok: 'Delete', danger: true }))) return;
   stopAll();
   await db.del('files', id); await db.del('tracks', id);
+  engine.ai.forget(id).catch(() => {});
   S.tracks.delete(id); engine.forget(id);
   for (const m of S.mixes) {
     if (m.trackIds.includes(id)) { m.trackIds = m.trackIds.filter(x => x !== id); await db.put('mixes', m); }
@@ -240,6 +269,34 @@ function keyBadge(T) {
 }
 const gridWarn = T => (gridOk(T) ? '' : '<span class="warn" title="No clear beat grid: transitions with this song are short crossfades">!</span>');
 
+function aiBadge(T) {
+  const st = engine.ai.status(T.id);
+  if (!st) return '';
+  if (st.state === 'done') return '<span class="aib done" title="AI stems ready (HTDemucs)">AI stems</span> ';
+  if (st.state === 'working') return `<span class="aib work" title="Splitting into AI stems in the background">AI ${Math.round(100 * (st.progress || 0))}%</span> `;
+  return '<span class="aib" title="Waiting its turn for AI stems">AI queued</span> ';
+}
+function renderAiStatus() {
+  const el = $('#aiStatus'), m = engine.ai.model, ai = engine.ai;
+  $('#aiOn').checked = ai.enabled;
+  let t = '';
+  if (!ai.enabled) t = 'Off: stems use the quick split.';
+  else if (m.state === 'downloading') t = `Downloading the AI stem model, once: ${(m.got / 1e6).toFixed(0)} of ${m.total ? (m.total / 1e6).toFixed(0) : '~172'} MB`;
+  else if (m.state === 'starting') t = 'Starting the AI stem model…';
+  else if (m.state === 'error') t = `AI stems couldn't start: ${m.error}`;
+  else if (ai.current) { const T = S.tracks.get(ai.current.id); t = `Splitting ${T ? T.name : 'a song'}: ${Math.round(100 * (ai.current.progress || 0))}%${m.backend ? ` (${m.backend === 'webgpu' ? 'GPU' : 'CPU'})` : ''}${ai.queue.length ? ` · ${ai.queue.length} more waiting` : ''}`; }
+  else t = ai.done.size ? `${ai.done.size} song${ai.done.size > 1 ? 's' : ''} with AI stems. Songs in your playlist are split automatically.` : 'Songs in your playlist are split automatically.';
+  el.textContent = t;
+  $('#aiRetry').hidden = m.state !== 'error';
+}
+let aiRender = 0;
+engine.ai.on(what => {
+  if (what === 'model' || what === 'state') { renderAiStatus(); return; }
+  const now = performance.now();
+  if (what === 'done' || what === 'failed' || !engine.ai.current || now - aiRender > 500) { aiRender = now; renderAiStatus(); if (!S.lib || S.play?.kind !== 'lib') renderLibrary(); }
+  if (what === 'done') decks?.refreshPeaks?.();
+});
+
 function renderLibrary() {
   const el = $('#libList');
   const tracks = [...S.tracks.values()].sort((a, b) => b.addedAt - a.addedAt);
@@ -251,7 +308,7 @@ function renderLibrary() {
       const playing = open && S.play?.kind === 'lib';
       return `<div class="song ${busy.has(T.name) ? 'busy' : ''} ${open ? 'open' : ''}" data-id="${T.id}">
       <span class="n" title="${esc(T.name)}">${esc(T.name)}</span>
-      <span class="m">${T.bpm.toFixed(1)} BPM${gridWarn(T)} · ${keyBadge(T)} · ${fmtDur(T.duration)}${busy.has(T.name) ? ' · analysing…' : ''}</span>
+      <span class="m">${aiBadge(T)}${T.source?.kind === 'audius' && T.source.url ? `<a href="${esc(T.source.url)}" target="_blank" rel="noopener" class="src">Audius</a> · ` : ''}${T.bpm.toFixed(1)} BPM${gridWarn(T)} · ${keyBadge(T)} · ${fmtDur(T.duration)}${busy.has(T.name) ? ' · analysing…' : ''}</span>
       <span class="acts"><button data-act="stems" class="${open ? 'on' : ''}" title="Listen with stems: mute or solo drums, bass, vocals and other">${playing ? '■' : '▶'} Stems</button><button data-act="add" title="Add to the end of this playlist">+ Add</button><button data-act="del" title="Delete">✕</button></span>
       ${open ? `<div class="stemrow">
         <div class="stemchips">${STEMS.map(k => `<button data-stem="${k}" class="st ${L.modes[k]}" title="Tap: mute, then solo, then back on">${STEM_LABELS[k]}${L.modes[k] === 'solo' ? ' · solo' : ''}</button>`).join('')}</div>
@@ -274,6 +331,7 @@ function stemLevels(modes) {
 async function startLibPreview(id, from) {
   const T = S.tracks.get(id);
   if (!T) return;
+  if (engine.ai.enabled) engine.ai.want([T], x => engine.getBuffer(x), { front: true });
   if (!S.lib || S.lib.id !== id) S.lib = { id, modes: Object.fromEntries(STEMS.map(k => [k, 'on'])), pos: 0 };
   S.lib.pos = from ?? S.lib.pos ?? 0;
   if (S.lib.pos >= T.duration - 1) S.lib.pos = 0;
@@ -914,7 +972,7 @@ $('#zoomOut').addEventListener('click', () => editor.zoom(1 / 1.5));
 
 // ---------- playback ----------
 // Preview loops the window (with a little pre-roll) until stopped.
-function leaveLibPreview() { if (S.play?.kind === 'lib') { engine.stop(); S.play = null; renderLibrary(); } }
+function leaveLibPreview() { stopFindPreview(); if (S.play?.kind === 'lib') { engine.stop(); S.play = null; renderLibrary(); } }
 async function startPreview(fromRel) {
   if (!editor.tr) return;
   leaveLibPreview();
@@ -944,12 +1002,14 @@ async function startMix(from = 0, voices = null) {
 function splitStatus(st) { $('#nowPlaying').textContent = st === 'stems' ? 'Splitting stems…' : ''; }
 function stopAll() {
   engine.stop();
+  if (F.previewId) { findAudio.pause(); F.previewId = null; renderFind(); }
   const wasLib = S.play?.kind === 'lib';
   S.play = null;
   if (wasLib) { if (S.lib) S.lib.status = ''; renderLibrary(); }
   $('#previewBtn').textContent = '▶ Play';
   $('#playMix').textContent = '▶ Play mix';
   $('#nowPlaying').textContent = '';
+  $('#decks').hidden = true;
   editor.setPlayhead(null);
 }
 // Skip: to the next song's start, or, during a transition, to just after the window.
@@ -988,6 +1048,9 @@ function frame() {
   const now = engine.now();
   if (now == null || !S.play) return;
   $('#clock').textContent = fmtClock(now);
+  const showDecks = S.play.kind === 'mix' || S.play.kind === 'preview';
+  if ($('#decks').hidden === showDecks) { $('#decks').hidden = !showDecks; if (showDecks) decks.decks.forEach(d => (d.dirtySize = true)); }
+  if (showDecks) decks.frame(now, S.play.voices, { loopsAllowed: S.play.kind === 'mix' });
   if (S.play.kind === 'lib') {
     if (S.lib) {
       S.lib.pos = now;
@@ -1024,8 +1087,27 @@ window.addEventListener('dragleave', () => { dragDepth = Math.max(0, dragDepth -
 window.addEventListener('dragover', e => e.preventDefault());
 window.addEventListener('drop', e => {
   e.preventDefault(); dragDepth = 0; document.body.classList.remove('dragging');
-  if (e.dataTransfer?.files?.length) addFiles(e.dataTransfer.files);
+  const entries = [...(e.dataTransfer?.items || [])].map(it => it.webkitGetAsEntry?.()).filter(Boolean);
+  if (entries.some(en => en.isDirectory)) filesFromEntries(entries).then(fs => addFiles(fs.sort((a, b) => a.name.localeCompare(b.name))));
+  else if (e.dataTransfer?.files?.length) addFiles(e.dataTransfer.files);
 });
+// Every file inside dropped folders (and loose files dropped with them).
+async function filesFromEntries(entries) {
+  const out = [];
+  const walk = async en => {
+    if (en.isFile) out.push(await new Promise((res, rej) => en.file(res, rej)));
+    else if (en.isDirectory) {
+      const rd = en.createReader();
+      for (;;) {
+        const batch = await new Promise((res, rej) => rd.readEntries(res, rej));
+        if (!batch.length) break;
+        for (const c of batch) await walk(c);
+      }
+    }
+  };
+  for (const en of entries) { try { await walk(en); } catch (err) { console.warn('skipped', en.name, err); } }
+  return out;
+}
 $('#demoBtn').addEventListener('click', async () => {
   const names = ['Demo loop A (124 BPM).wav', 'Demo loop B (128 BPM).wav'];
   try {
@@ -1041,7 +1123,162 @@ $('#demoBtn').addEventListener('click', async () => {
     toast("Couldn't load the demo loops.");
   }
 });
+$('#aiOn').addEventListener('change', e => { engine.ai.setEnabled(e.target.checked); if (e.target.checked) wantAi(); renderAiStatus(); renderLibrary(); });
+$('#aiRetry').addEventListener('click', () => { engine.ai.retry(); wantAi(); renderAiStatus(); });
 $('#fileInput').addEventListener('change', e => { addFiles(e.target.files); e.target.value = ''; });
+$('#folderInput').addEventListener('change', e => {
+  const files = [...e.target.files].sort((a, b) => (a.webkitRelativePath || a.name).localeCompare(b.webkitRelativePath || b.name));
+  e.target.value = '';
+  if (files.length) addFiles(files);
+});
+
+// ---------- find music (Audius) ----------
+findAudio.addEventListener('ended', () => { F.previewId = null; renderFind(); });
+findAudio.addEventListener('error', () => { if (F.previewId) { toast("Couldn't play that preview."); F.previewId = null; renderFind(); } });
+function stopFindPreview() { if (F.previewId) { findAudio.pause(); F.previewId = null; renderFind(); } }
+
+$('#findGenre').innerHTML += audius.GENRES.map(g => `<option>${esc(g)}</option>`).join('');
+function showTab(find) {
+  $('#tabLib').classList.toggle('on', !find); $('#tabLib').setAttribute('aria-selected', String(!find));
+  $('#tabFind').classList.toggle('on', find); $('#tabFind').setAttribute('aria-selected', String(find));
+  $('#libPane').hidden = find; $('#findPane').hidden = !find;
+  $('.library').classList.toggle('finding', find);
+  if (find && !F.results.length && !F.ctl) runFind();
+  if (!find) stopFindPreview();
+}
+$('#tabLib').addEventListener('click', () => showTab(false));
+$('#tabFind').addEventListener('click', () => showTab(true));
+
+// Tempo of the song the next one would follow: the last one in the playlist.
+function playlistTempo() {
+  const ids = S.mix.trackIds;
+  const T = ids.length ? S.tracks.get(ids[ids.length - 1]) : null;
+  return T && gridOk(T) ? T.bpm : null;
+}
+const nearTempo = (bpm, ref) => [1, 2, 0.5].some(m => Math.abs(bpm * m / ref - 1) <= 0.06);
+
+async function runFind() {
+  F.ctl?.abort();
+  const ctl = new AbortController();
+  F.ctl = ctl;
+  const query = $('#findQ').value.trim(), genre = $('#findGenre').value, time = $('#findTime').value;
+  const ref = $('#findTempo').checked ? playlistTempo() : null;
+  if ($('#findTempo').checked && !ref) toast('Add a song with a clear beat to the playlist first; showing everything for now.');
+  $('#findStatus').textContent = query ? `Searching for “${query}”…` : `Loading ${genre || 'all'} trending…`;
+  try {
+    let list = query
+      ? await audius.search({ query, genre, bpmMin: ref ? ref * 0.94 : null, bpmMax: ref ? ref * 1.06 : null, limit: 50 }, ctl.signal)
+      : await audius.trending({ genre, time, limit: 100 }, ctl.signal);
+    if (ref) list = list.filter(t => t.bpm == null || nearTempo(t.bpm, ref)); // Audius doesn't know every track's tempo
+    if (F.ctl !== ctl) return;
+    F.results = list;
+    $('#findStatus').textContent = list.length
+      ? `${list.length} song${list.length > 1 ? 's' : ''}${query ? '' : ` trending${genre ? ' in ' + genre : ''}`}${ref ? ` near ${ref.toFixed(0)} BPM` : ''}`
+      : 'Nothing found. Try another search or genre.';
+  } catch (e) {
+    if (e.name === 'AbortError') return;
+    F.results = [];
+    $('#findStatus').textContent = e.message;
+    if (e.kind === 'key') askAudiusKey();
+  } finally {
+    if (F.ctl === ctl) F.ctl = null;
+  }
+  renderFind();
+}
+$('#findForm').addEventListener('submit', e => { e.preventDefault(); $('#findQ').blur(); runFind(); });
+for (const id of ['#findGenre', '#findTime', '#findTempo']) $(id).addEventListener('change', runFind);
+
+async function askAudiusKey() {
+  const k = await ask({
+    title: 'Audius API key',
+    body: 'Seam works with Audius without a key. If Audius starts asking for one, make a free key in your Audius account settings (audius.co/settings, under Developer apps) and paste it here. It stays in this browser.',
+    input: audius.apiKey(), ok: 'Save',
+  });
+  if (k === null) return;
+  audius.setApiKey(k.trim());
+  runFind();
+}
+$('#findKey').addEventListener('click', askAudiusKey);
+
+const inLibrary = t => [...S.tracks.values()].find(T => T.source?.kind === 'audius' && String(T.source.id) === String(t.id));
+
+function renderFind() {
+  const el = $('#findList');
+  $('#findAddAll').hidden = !F.results.some(t => !inLibrary(t));
+  el.innerHTML = F.results.map(t => {
+    const have = inLibrary(t), busy = F.busy.get(String(t.id));
+    const inMix = have && S.mix.trackIds.includes(have.id);
+    const meta = [t.bpm ? `${Math.round(t.bpm)} BPM` : null, t.camelot, fmtDur(t.duration), t.genre].filter(Boolean).join(' · ');
+    return `<div class="song find" data-fid="${esc(t.id)}">
+      ${t.art ? `<img class="art" src="${esc(t.art)}" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.style.visibility='hidden'">` : '<span class="art"></span>'}
+      <span class="n"><a href="${esc(t.url || 'https://audius.co')}" target="_blank" rel="noopener" title="Open on Audius">${esc(t.title)}</a></span>
+      <span class="m">${esc(t.artist)}${meta ? ' · ' + esc(meta) : ''}</span>
+      <span class="acts">
+        <button data-f="play" title="Listen">${F.previewId === String(t.id) ? '■' : '▶'}</button>
+        ${busy ? `<span class="fbusy">${esc(busy)}</span>`
+          : inMix ? '<span class="fdone">In playlist</span>'
+            : `<button data-f="add" class="primary" title="Download into this browser and add to the end of the playlist">${have ? '+ Playlist' : '+ Add'}</button>`}
+      </span>
+    </div>`;
+  }).join('');
+}
+
+async function addFromAudius(t) {
+  const key = String(t.id);
+  if (F.busy.has(key)) return null;
+  const have = inLibrary(t);
+  if (have) {
+    if (!S.mix.trackIds.includes(have.id)) { S.mix.trackIds.push(have.id); saveMix(); renderStrip(); }
+    renderFind();
+    return have.id;
+  }
+  F.busy.set(key, 'Downloading…'); renderFind();
+  try {
+    const file = await audius.fetchTrack(t, (p, got) => {
+      F.busy.set(key, p != null ? `Downloading ${Math.round(p * 100)}%` : `Downloading ${(got / 1e6).toFixed(1)} MB`);
+      const b = document.querySelector(`[data-fid="${CSS.escape(key)}"] .fbusy`);
+      if (b) b.textContent = F.busy.get(key);
+    });
+    F.busy.set(key, 'Analysing…'); renderFind();
+    const name = `${t.artist} – ${t.title}`;
+    const [id] = await addFiles([file], [{ name, source: { kind: 'audius', id: key, url: t.url, artist: t.artist, title: t.title } }]);
+    if (id) {
+      S.mix.trackIds.push(id);
+      if (S.mix.trackIds.length === 2 && !S.draft) openEditor(0);
+      saveMix(); renderStrip();
+    }
+    return id || null;
+  } catch (e) {
+    toast(e.message || "Couldn't add that track.");
+    if (e.kind === 'key') askAudiusKey();
+    return null;
+  } finally {
+    F.busy.delete(key);
+    renderFind();
+  }
+}
+
+$('#findList').addEventListener('click', e => {
+  const row = e.target.closest('[data-fid]');
+  const act = e.target.closest('[data-f]')?.dataset.f;
+  if (!row || !act) return;
+  const t = F.results.find(x => String(x.id) === row.dataset.fid);
+  if (!t) return;
+  if (act === 'add') addFromAudius(t);
+  else if (act === 'play') {
+    if (F.previewId === String(t.id)) { stopFindPreview(); return; }
+    stopAll();
+    F.previewId = String(t.id);
+    findAudio.src = audius.streamUrl(t.id);
+    findAudio.currentTime = 0;
+    findAudio.play().catch(() => { toast("Couldn't play that preview."); F.previewId = null; renderFind(); });
+    renderFind();
+  }
+});
+$('#findAddAll').addEventListener('click', async () => {
+  const todo = F.results.filter(t => !inLibrary(t) && !F.busy.has(String(t.id))).slice(0, 5);
+  for (const t of todo) await addFromAudius(t); // one at a time: each is analysed as it lands
+});
 
 // ---------- boot ----------
 function renderAll() { renderMixSelect(); renderLibrary(); renderStrip(); renderEditor(); }
@@ -1069,9 +1306,12 @@ async function boot() {
   try { last = localStorage.getItem('seam.mix'); } catch (e) { /* private mode */ }
   S.mix = S.mixes.find(m => m.id === last) || S.mixes[0] || newMix('My mix');
   S.mix.trackIds = S.mix.trackIds.filter(id => S.tracks.has(id));
+  try { await engine.ai.init(); } catch (e) { console.warn('AI stems store unavailable', e); }
   renderAll();
+  renderAiStatus();
   if (S.mix.trackIds.length >= 2) openEditor(0);
   offerReplan();
+  wantAi();
   if (!db.persistent) toast('This browser is blocking storage, so songs and mixes last only until you close the page.');
   upgradeOldTracks();
 }
