@@ -73,6 +73,26 @@ export class Decks {
     over.className = 'dover';
     over.innerHTML = [0, 1].map(i => `<div class="orow o${i + 1}"><span class="onum">${i + 1}</span><canvas></canvas><span class="otime"></span></div>`).join('');
     root.insertBefore(over, root.firstChild);
+    // minimise: just the overview and the transition's name and Preview, so the playlist has room
+    const mini = document.createElement('button');
+    mini.className = 'dmini';
+    over.prepend(mini);
+    const setMini = on => {
+      root.classList.toggle('mini', on);
+      mini.textContent = on ? '▾ Show decks' : '▴ Minimise';
+      mini.title = on ? 'Show the decks, transition moves and stem pads' : 'Shrink the decks to the overview so the playlist has room';
+      try { localStorage.setItem('seam.decksMini', on ? '1' : ''); } catch (e) { /* private mode */ }
+      for (const d of this.decks || []) d.dirtySize = true;
+    };
+    let startMini = false;
+    try {
+      const saved = localStorage.getItem('seam.decksMini');
+      // phones start minimised so the playlist is on screen; after that, your choice is kept
+      startMini = saved == null ? window.matchMedia('(max-width: 760px)').matches : saved === '1';
+    } catch (e) { /* private mode */ }
+    mini.addEventListener('click', () => setMini(!root.classList.contains('mini')));
+    this.setMini = setMini;
+    queueMicrotask(() => setMini(startMini));
     this.over = [...over.querySelectorAll('.orow')].map(el => ({ el, cv: el.querySelector('canvas'), time: el.querySelector('.otime'), img: null, key: '' }));
     mix.addEventListener('click', e => {
       const b = e.target.closest('[data-m]');
