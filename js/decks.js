@@ -260,7 +260,7 @@ export class Decks {
     if (d.title.textContent !== name) d.title.textContent = name;
     const bpm = T.bpm * rate;
     const key = this.hooks.keyOf(T);
-    const info = `${bpm.toFixed(1)} BPM${Math.abs(rate - 1) > 0.002 ? ` (${rate > 1 ? '+' : ''}${((rate - 1) * 100).toFixed(1)}%)` : ''}${key ? ' · ' + key : ''} · ${live ? '−' + mmss((v.end - now)) : 'in ' + mmss(v.Ts - now)}`;
+    const info = `${this.hooks.gridOk(T) ? '' : 'no clear beat · '}${bpm.toFixed(1)} BPM${Math.abs(rate - 1) > 0.002 ? ` (${rate > 1 ? '+' : ''}${((rate - 1) * 100).toFixed(1)}%)` : ''}${key ? ' · ' + key : ''} · ${live ? '−' + mmss((v.end - now)) : 'in ' + mmss(v.Ts - now)}`;
     if (d.info.textContent !== info) d.info.textContent = info;
     const bi = beat > 0 ? Math.floor((pNow - T.firstBeat) / beat + 1e-6) : -1;
     d.beats.forEach((b, j) => { b.className = live && bi >= 0 && ((bi % 4) + 4) % 4 === j ? (j === 0 ? 'on one' : 'on') : ''; });
@@ -274,6 +274,10 @@ export class Decks {
     // sync + nudge
     const sb = d.ctl.querySelector('[data-sync]');
     sb.disabled = !d.other || !this.hooks.canSync(v, d.other);
+    const why = !d.other ? 'Nothing on the other deck to sync to.' : this.hooks.syncBlock(v, d.other);
+    sb.title = why || "Match this song's tempo to the other deck (half or double time where closer). Key unchanged.";
+    if (why && d.msg.dataset.auto !== why) { d.msg.textContent = d.other ? why : ''; d.msg.dataset.auto = why; }
+    else if (!why && d.msg.dataset.auto) { d.msg.textContent = ''; delete d.msg.dataset.auto; }
     sb.classList.toggle('on', !!d.other && this.hooks.isSynced(v, d.other));
     for (const b of d.ctl.querySelectorAll('[data-nudge]')) b.disabled = !this.hooks.canSync(v, v);
     // stem pads

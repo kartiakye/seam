@@ -48,7 +48,14 @@ const decks = new Decks(document.getElementById('decks'), {
   getStemPeaks: id => engine.ai.peaks(id),
   keyOf: T => camelotOf(T) || '',
   // tempo
-  canSync: (v, o) => gridOk(v.track) && gridOk(o.track),
+  canSync: (v, o) => gridOk(v.track) && gridOk(o.track) && Math.abs(pickRate(playBpm(o.track), v.track.bpm).r - 1) <= MAX_TEMPO + 1e-9,
+  gridOk: T => gridOk(T),
+  syncBlock: (v, o) => {
+    const bad = [v.track, o.track].filter(T => !gridOk(T));
+    if (bad.length) return `Can't sync: ${bad.map(T => T.name).join(' and ')} ${bad.length > 1 ? 'have' : 'has'} no clear beat to lock to.`;
+    if (Math.abs(pickRate(playBpm(o.track), v.track.bpm).r - 1) > MAX_TEMPO + 1e-9) return `Can't sync: more than ${Math.round(MAX_TEMPO * 100)}% away, even at half or double time.`;
+    return '';
+  },
   isSynced: (v, o) => { const q = playBpm(v.track) / playBpm(o.track); return [0.5, 1, 2].some(k => Math.abs(q / k - 1) < 0.001); },
   sync: (v, o) => {
     if (S.mix.sync?.on) S.mix.sync.bpm = Math.round(playBpm(o.track) * 10) / 10;
