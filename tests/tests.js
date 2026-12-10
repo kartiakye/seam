@@ -4,6 +4,9 @@ import { analyze, keyFromSamples, camelot, loudness, fft, GRID_OK } from '../js/
 import { renderOffline, loopBuffer, TARGET_LUFS, stemRegions } from '../js/engine.js';
 import { splitRegion, regionSlice, STEMS } from '../js/stems.js';
 import { AiStems, stemPeaks } from '../js/aistems.js';
+import { matchSet, splitRequest, energyArc, songEnergy } from '../js/setbuilder.js';
+import { alignBeats } from '../js/auto.js';
+import { radioTransition, vocalBarsFrom } from '../js/dj.js';
 import { buildTimeline, transitionTiming, posAt, rateAt, timeAtPos, syncRate } from '../js/timeline.js';
 import {
   evalCurve, applyPreset, setStyle, transitionLabel, validateTransition, migrateTransition, resolveCurves, PRESETS, setCurve, STEM_KEYS,
@@ -721,6 +724,47 @@ await test('Deck stems: a song played in stem chunks sounds the same as plain wi
   const bassDrop = dbp(goertzel(noBass, 55, 2, 12) / goertzel(plain, 55, 2, 12));
   const voxKeep = dbp(goertzel(noBass, 330, 2, 12) / goertzel(plain, 330, 2, 12));
   return { ok: db(Math.sqrt(e / s)) < -50 && bassDrop < -15 && voxKeep > -3, detail: `${spans.length} chunks: ${db(Math.sqrt(e / s)).toFixed(0)} dB from plain; bass muted ${bassDrop.toFixed(1)} dB, voice ${voxKeep.toFixed(1)} dB` };
+});
+
+
+// ---------- ideas from the AI DJ Mixing System (github.com/kckDeepak/AI-DJ-Mixing-System) ----------
+await test('Build a set: plain English picks songs from the library in order', async () => {
+  const lib = ['Why This Kolaveri Di - 3 Movie Song Lyrics', 'Bhaag D.K. Bose - Ram Sampath (Lyrics) 7clouds Hindi', 'Kajra Re Full Song Bunty Aur Babli', '@user – Taylor Swift - Cruel Summer (Official Audio) [ic8j13piAhQ]', 'Tems - Love Me JeJe (Lyrics)'].map((name, i) => ({ id: 'L' + i, name }));
+  const m = matchSet('start with love me jeje, then cruel sumer -> dk bose, kajra re and finally something by drake', lib);
+  const got = m.map(x => x.T ? x.T.id : null).join(',');
+  return { ok: got === 'L4,L3,L1,L2,' && splitRequest('tum hi ho, then levels and finally believer').length === 3, detail: m.map(x => `${x.q} → ${x.T ? x.T.name.slice(0, 22) : '(none)'}`).join('; ') };
+});
+
+await test('Energy arc: builds to the most energetic songs in the middle', async () => {
+  const ts = [70, 160, 100, 140, 120, 90, 150].map((bpm, i) => ({ id: 'E' + i, name: 'E' + i, bpm, lufs: -10, bars: { density: [0.5] } }));
+  const e = energyArc(ts).map(songEnergy);
+  const top = e.indexOf(Math.max(...e));
+  const up = e.slice(0, top + 1).every((x, i, a) => i === 0 || x >= a[i - 1]), down = e.slice(top).every((x, i, a) => i === 0 || x <= a[i - 1]);
+  return { ok: up && down && top > 0 && top < e.length - 1, detail: `BPMs in order: ${energyArc(ts).map(t => t.bpm).join(' ')}` };
+});
+
+await test('Phase alignment nudges B so its kicks land on A, and leaves aligned songs alone', async () => {
+  const mk = (bpm, off) => { const secs = 60, n = secs * 100, low = new Uint8Array(n); for (let t = off; t < secs; t += 60 / bpm) { const i = Math.round(t * 100); for (let k = 0; k < 8 && i + k < n; k++) low[i + k] = Math.max(low[i + k], 255 * Math.exp(-k / 2)); } return { id: 'p' + bpm + off, bpm, firstBeat: 0, duration: secs, gridConfidence: 1, peaks: { low }, bars: { energy: new Array(30).fill(0.8) } }; };
+  const res = [0, 0.03, -0.02].map(off => alignBeats(mk(120, 0), mk(120, off), { aOut: 20, bIn: 4, bars: 8, tempoMatch: true }).aligned || 0);
+  return { ok: res[0] === 0 && Math.abs(res[1] - 30) <= 5 && Math.abs(res[2] + 20) <= 5, detail: `grid off 0 / +30 / -20 ms → moved ${res.join(' / ')} ms` };
+});
+
+await test('Radio edit: A leaves after its first chorus, not near its end', async () => {
+  const A = clubSong('a', 124, '8A'), B = clubSong('b', 125, '8A');
+  const t = radioTransition(A, B), [n] = [A.bars.energy.length];
+  const endBar = Math.round((t.aOut - A.firstBeat) / (240 / A.bpm)) + (t.bars || 0);
+  return { ok: t.radio && t.auto && endBar < n * 0.6 && endBar >= 16 && validateTransition(t).length === 0, detail: `A leaves at bar ${endBar} of ${n} (${t.bars} bars, ${transitionLabel(t)}); "${t.dj?.why?.slice(0, 80)}"` };
+});
+
+await test('AI vocal stem tells the DJ where the singing is', async () => {
+  const A = clubSong('v', 120, '8A'), n = A.bars.energy.length, rate = 100, bar = 2;
+  const vocals = new Uint8Array(n * bar * rate);
+  for (let i = 0; i < vocals.length; i++) { const b = Math.floor(i / (bar * rate)); vocals[i] = b >= 16 && b < 32 ? 200 : 8; } // sings in bars 16-32 only
+  const vb = vocalBarsFrom(A, { vocals });
+  A.vocalBars = vb;
+  const S = structure(A);
+  const sung = S.filter(x => x.vocal).map(x => `${x.start}-${x.end}`);
+  return { ok: vb[20] > 0.9 && vb[5] < 0.1 && S.some(x => x.vocal && x.start <= 16 && x.end >= 32) && !S.some(x => x.vocal && (x.start >= 32 || x.end <= 16)), detail: `vocal sections: ${sung.join(', ') || 'none'}` };
 });
 
 const pass = results.filter(r => r.ok).length;
