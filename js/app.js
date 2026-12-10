@@ -6,7 +6,7 @@ import {
   PRESETS, INGREDIENTS, ING_KEYS, PARAMS, BAR_OPTIONS, matchPreset, transitionLabel, hasCustomCurves,
   applyPreset, setStyle, cloneTr, validateTransition, migrateTransition,
 } from './curves.js';
-import { buildTimeline, transitionTiming, beatMatchable, gridOk, RAMP_BEATS, MAX_TEMPO, syncRate, rhoOf, pickRate, posAt, timeAtPos } from './timeline.js';
+import { buildTimeline, transitionTiming, beatMatchable, gridOk, mixGridOk, MAX_TEMPO, syncRate, rhoOf, pickRate, posAt, timeAtPos } from './timeline.js';
 import { autoTransition, smartReorder, camelotOf, PLACEMENT_V } from './auto.js';
 import { planMix, radioTransition, vocalBarsFrom } from './dj.js';
 import { matchSet, energyArc } from './setbuilder.js';
@@ -49,10 +49,10 @@ const decks = new Decks(document.getElementById('decks'), {
   getStemPeaks: id => engine.ai.peaks(id),
   keyOf: T => camelotOf(T) || '',
   // tempo
-  canSync: (v, o) => gridOk(v.track) && gridOk(o.track) && Math.abs(pickRate(playBpm(o.track), v.track.bpm).r - 1) <= MAX_TEMPO + 1e-9,
-  gridOk: T => gridOk(T),
+  canSync: (v, o) => mixGridOk(v.track) && mixGridOk(o.track) && Math.abs(pickRate(playBpm(o.track), v.track.bpm).r - 1) <= MAX_TEMPO + 1e-9,
+  gridOk: T => mixGridOk(T),
   syncBlock: (v, o) => {
-    const bad = [v.track, o.track].filter(T => !gridOk(T));
+    const bad = [v.track, o.track].filter(T => !mixGridOk(T));
     if (bad.length) return `Can't sync: ${bad.map(T => T.name).join(' and ')} ${bad.length > 1 ? 'have' : 'has'} no clear beat to lock to.`;
     if (Math.abs(pickRate(playBpm(o.track), v.track.bpm).r - 1) > MAX_TEMPO + 1e-9) return `Can't sync: more than ${Math.round(MAX_TEMPO * 100)}% away, even at half or double time.`;
     return '';
@@ -325,7 +325,7 @@ async function addFiles(files, meta = null) {
       S.tracks.set(id, T);
       engine.cacheBuffer(id, buf);
       added.push(id);
-      toast(`${name}: ${a.bpm.toFixed(1)} BPM · ${a.key?.camelot || 'key ?'}${gridOk(a) ? '' : ' · no clear beat grid'}`);
+      toast(`${name}: ${a.bpm.toFixed(1)} BPM · ${a.key?.camelot || 'key ?'}${mixGridOk(a) ? '' : ' · no clear beat grid'}`);
     } catch (e) {
       console.error(e);
       toast(`Couldn't read ${f.name}. Is it an audio format this browser can play?`);
@@ -385,7 +385,7 @@ function keyBadge(T) {
   const c = camelotOf(T);
   return c ? `<span class="key k${c.slice(0, -1)}">${c}</span>` : '<span class="key">—</span>';
 }
-const gridWarn = T => (gridOk(T) ? '' : '<span class="warn" title="No clear beat grid: transitions with this song are short crossfades">!</span>');
+const gridWarn = T => (mixGridOk(T) ? '' : '<span class="warn" title="No clear beat grid: transitions with this song are short crossfades">!</span>');
 
 function aiBadge(T) {
   const st = engine.ai.status(T.id);
@@ -1110,7 +1110,7 @@ function renderControls() {
   else {
     const pct = (tm.r / rhoOf(B) - 1) * 100;
     el.textContent = Math.abs(pct) < 0.05 ? (rhoOf(A) !== 1 || rhoOf(B) !== 1 ? `Both at ${playBpm(B).toFixed(1)} BPM, no stretch needed` : 'Same tempo, no stretch needed')
-      : `B ${playBpm(B).toFixed(1)} → ${(B.bpm * tm.r).toFixed(1)} BPM in the window (${pct >= 0 ? '+' : ''}${pct.toFixed(1)}%), then eases back over ${RAMP_BEATS} beats. Key unchanged.`;
+      : `B ${playBpm(B).toFixed(1)} → ${(B.bpm * tm.r).toFixed(1)} BPM in the window (${pct >= 0 ? '+' : ''}${pct.toFixed(1)}%), then eases back to its own tempo over ${Math.round(tm.R / tm.beat)} beats. Key unchanged.`;
   }
   if (tm.matched && tr.aligned) el.textContent += ` B's entry nudged ${tr.aligned > 0 ? '+' : ''}${tr.aligned} ms so the kicks line up.`;
   $('#tempoWrap').title = el.textContent || "Stretch B to A's tempo during the window, without changing its key";

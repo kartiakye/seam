@@ -2,8 +2,13 @@
 import { resolveCurves, effectOf, loopOf } from './curves.js';
 import { GRID_OK } from './analysis.js';
 
-export const RAMP_BEATS = 16;      // after a beat-matched window, ease back to native tempo over 16 beats
-export const MAX_STRETCH = 0.10;   // never stretch more than 10%
+export const RAMP_BEATS = 16;      // after a beat-matched window, ease back to native tempo over at least 16 beats
+export const MAX_STRETCH = 0.33;   // B is sped up or slowed to A's tempo for the window by up to a third (half/double time where closer)
+export const MIX_GRID_OK = 0.25;   // a looser grid is still enough to line beats up for one window
+// How slowly B eases back to its own tempo after the window: the bigger the stretch, the longer
+// the ride back (16 beats for a nudge, up to 64 beats, about half a minute, for a 25%+ jump),
+// like a DJ riding the pitch fader back so nobody hears it.
+export const rampBeats = gap => Math.round(Math.max(RAMP_BEATS, Math.min(64, 16 + 180 * gap)) / 4) * 4;
 export const SHORT_FADE = 4;       // seconds, used when two songs can't be beat-matched
 export const MAX_TEMPO = 0.20;     // a song's own tempo can be set up to 20% either way
 
@@ -13,12 +18,13 @@ export const rhoOf = T => T?.rho ?? 1;
 // Speed that puts song T at `bpm` (or half/double of it, whichever is nearest), or 1 if that
 // would take it more than MAX_TEMPO from its own tempo or it has no beat grid.
 export function syncRate(T, bpm) {
-  if (!bpm || !gridOk(T)) return 1;
+  if (!bpm || !mixGridOk(T)) return 1;
   const { r } = pickRate(bpm, T.bpm);
   return Math.abs(r - 1) <= MAX_TEMPO + 1e-9 ? r : 1;
 }
 
 export const gridOk = T => (T.gridConfidence ?? 1) >= GRID_OK;
+export const mixGridOk = T => (T.gridConfidence ?? 1) >= MIX_GRID_OK;
 const smooth = u => u * u * (3 - 2 * u);
 
 // Playback rate for B so its beats land on A's beats (allows half/double time).
@@ -35,7 +41,7 @@ export function pickRate(bpmA, bpmB) {
 // Can these two songs share a beat-locked window at all?
 // rateA is A's speed when the window starts; B is stretched relative to the tempo it was set to.
 export function beatMatchable(A, B, rateA = rhoOf(A)) {
-  if (!gridOk(A) || !gridOk(B)) return { ok: false, why: !gridOk(A) ? `${A.name} has no clear beat grid` : `${B.name} has no clear beat grid` };
+  if (!mixGridOk(A) || !mixGridOk(B)) return { ok: false, why: !mixGridOk(A) ? `${A.name} has no clear beat grid` : `${B.name} has no clear beat grid` };
   const { r } = pickRate(A.bpm * rateA, B.bpm);
   const gap = Math.abs(r / rhoOf(B) - 1);
   if (gap > MAX_STRETCH || Math.abs(r - 1) > MAX_TEMPO + MAX_STRETCH) return { ok: false, why: `tempos are ${Math.round(gap * 100)}% apart` };
@@ -51,7 +57,7 @@ export function transitionTiming(A, B, tr, rateA = rhoOf(A)) {
   const D = tr.bars * 4 * beat;
   const rho = rhoOf(B);
   const r = tr.tempoMatch === false ? rho : m.r;
-  const R = Math.abs(r - rho) > 1e-4 ? RAMP_BEATS * beat : 0;
+  const R = Math.abs(r - rho) > 1e-4 ? rampBeats(Math.abs(r / rho - 1)) * beat : 0;
   return { D, r, R, beat, matched: true, why: null };
 }
 

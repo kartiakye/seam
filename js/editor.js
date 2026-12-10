@@ -1,7 +1,7 @@
 // The transition editor canvas: two stacked waveforms on a shared clock (A on top, B below),
 // bar grid with downbeats in green, the overlap window, every ingredient's curves in colour,
 // and curve editing for the ingredient being customised.
-import { posAt, timeAtPos, transitionTiming, gridOk, rhoOf } from './timeline.js';
+import { posAt, timeAtPos, transitionTiming, gridOk, mixGridOk, rhoOf } from './timeline.js';
 import { PEAK_RATE } from './analysis.js';
 import { PARAMS, INGREDIENTS, resolveCurves, setCurve, evalCurve, SEGS, BAR_OPTIONS, MAP, cloneTr } from './curves.js';
 import { camelotOf } from './auto.js';
@@ -207,7 +207,7 @@ export class Editor {
       const T = this.track(side);
       if (!T) continue;
       el.querySelector('.tname').textContent = T.name;
-      const warn = gridOk(T) ? '' : '<span class="warn" title="No clear beat grid: this song gets a short crossfade, not a beat-matched one">!</span>';
+      const warn = mixGridOk(T) ? '' : '<span class="warn" title="No clear beat grid: this song gets a short crossfade, not a beat-matched one">!</span>';
       el.querySelector('.tmeta').innerHTML = `${rhoOf(T) !== 1 ? `<span title="Its own tempo is ${T.bpm.toFixed(1)} BPM; the playlist plays it at ${(T.bpm * rhoOf(T)).toFixed(1)}">${T.bpm.toFixed(1)} → ${(T.bpm * rhoOf(T)).toFixed(1)}</span>` : T.bpm.toFixed(1)} BPM${warn} · ${camelotOf(T) || '—'}`;
       const inp = el.querySelector('.bpm');
       if (document.activeElement !== inp) inp.value = T.bpm.toFixed(2);
@@ -231,7 +231,7 @@ export class Editor {
   yV(side, y) { const top = this.laneTop(side); return 1 - (y - top - PAD) / (LANE - 2 * PAD); }
 
   snap(T, p) {
-    if (!gridOk(T)) return p;
+    if (!mixGridOk(T)) return p;
     const beat = 60 / T.bpm;
     return T.firstBeat + Math.round((p - T.firstBeat) / beat) * beat;
   }
@@ -444,7 +444,7 @@ export class Editor {
   drawGrid(side) {
     const g = this.g, W = this.cssW;
     const T = this.track(side);
-    if (!gridOk(T)) return;
+    if (!mixGridOk(T)) return;
     const beat = 60 / T.bpm;
     const top = this.laneTop(side);
     const pos = side === 'a' ? t => this.posA(t) : t => this.posB(t);
@@ -470,7 +470,7 @@ export class Editor {
     const y0 = RULER + LANE;
     for (const side of ['a', 'b']) {
       const T = this.track(side);
-      if (!gridOk(T)) continue;
+      if (!mixGridOk(T)) continue;
       const beat = 60 / T.bpm;
       const pos = side === 'a' ? t => this.posA(t) : t => this.posB(t);
       const toT = side === 'a' ? q => (q - this.tr.aOut) / this.ra : q => this.tOfB(q);

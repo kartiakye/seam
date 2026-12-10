@@ -1,6 +1,6 @@
 // Auto transitions and Smart Reorder, from each song's analysis.
 import { DEFAULT_STYLES, presetByKey } from './curves.js';
-import { beatMatchable, pickRate, SHORT_FADE, gridOk, transitionTiming, rhoOf } from './timeline.js';
+import { beatMatchable, pickRate, SHORT_FADE, gridOk, mixGridOk, transitionTiming, rhoOf } from './timeline.js';
 import { PEAK_RATE } from './analysis.js';
 
 // ---------- keys ----------
@@ -144,7 +144,7 @@ export function autoTransition(A, B) {
 // Only moves it when the match is clearly better, so tight grids stay as they are.
 export const ALIGN_MAX = 0.06;
 export function alignBeats(A, B, tr) {
-  if (!tr || tr.bars == null || !A.peaks?.low || !B.peaks?.low || !gridOk(A) || !gridOk(B)) return tr;
+  if (!tr || tr.bars == null || !A.peaks?.low || !B.peaks?.low || !mixGridOk(A) || !mixGridOk(B)) return tr;
   const tm = transitionTiming(A, B, tr);
   if (!tm?.matched) return tr;
   const ra = rhoOf(A), r = tm.r, D = Math.min(tm.D, 16);
