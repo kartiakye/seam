@@ -411,3 +411,23 @@ button.psep:hover { color: #7fefe0; }
 /* the editor below keeps only its header: the decks show the songs */
 .editor.ondecks .presets, .editor.ondecks .ed-toolbar, .editor.ondecks .deckhead, .editor.ondecks > details.help { display: none; }
 @media (max-width: 640px) { .dover .otime { min-width: 0; font-size: 9.5px; } .dtools .ing { flex-basis: 30%; } }
+/* page layout: the decks never crowd out the playlist */
+.dover { position: relative; }
+.dmini { justify-self: end; font-size: 11px; padding: 2px 9px; min-height: 0; margin-bottom: 2px; }
+.decks.mini > .deck, .decks.mini > .dbar, .decks.mini > .dtools, .decks.mini .dmix .mrow + .mrow, .decks.mini .dmix .mhint { display: none !important; }
+@media (min-width: 761px) {
+  /* the decks scroll inside themselves past about half the screen; the playlist keeps the rest */
+  .decks { max-height: 56vh; overflow-y: auto; overscroll-behavior: contain; }
+  main { min-height: 38vh; }
+}
+@media (max-width: 760px) {
+  /* on a phone the whole page scrolls: decks first, then the library and the playlist */
+  html, body { height: auto; min-height: 100%; }
+  main { flex: none; min-height: auto; }
+  .work { overflow: visible; }
+}
+@media (max-width: 760px) {
+  /* playlist and transition first, the library under it */
+  main > .work { order: -1; }
+  .library { border-top: 1px solid var(--line); border-bottom: none; }
+}
