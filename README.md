@@ -92,7 +92,24 @@ You can also add a whole folder of songs with **+ Folder**, or drop a folder any
 
 ## AI DJ
 
-**✦ AI DJ** plans every transition in the playlist the way a club DJ would:
+**✦ AI DJ** plans every transition in the playlist with the research from
+[AI-DJ-Mixing-System](https://github.com/kckDeepak/AI-DJ-Mixing-System) (MIT), on Seam's own analysis:
+
+- **Mix points are typed moments in A**: a breakdown starting, a build before a drop, the end of a
+  verse, the end of a chorus, on a phrase boundary. B comes in there and A is gone by the end of the
+  overlap.
+- **Each point is scored out of 100** with their rules: vocals ±20 (A singing over B's opening
+  vocals −20, both instrumental +15), energy ±15 (building +15), keys ±10, tempo ±5, and a bonus for
+  the point type (breakdown +10, pre-drop +8, verse end +5, chorus end +3). Their hand-marked mixes sit
+  51–72% of the way into a song, so points there score higher.
+- **Overlap length** follows their dynamic overlap: 8 s, longer for matching keys or a tempo gap,
+  shorter for clashing keys, 4–16 s, rounded to a 2-, 4-, 8- or 16-bar phrase.
+- **Clean moves with stems**: drums and bass swap on the middle downbeat (Stem swap) by default, a
+  vocal swap when both songs sing, B's drums first under A's breakdown, a filter build into a drop,
+  and their 3 s echo out on key clashes or tempos too far apart. Vocals come from the AI vocal stem.
+- It re-plans every transition, including ones you made; **Undo DJ** brings them back.
+
+How the earlier rules-based DJ worked (still used for Radio edits):
 
 1. **It reads each song's structure.** Using the per-bar energy, bass, mids and onset density, it splits the
    song at 8-bar phrase boundaries where the sound changes, and labels the parts: intro, build, drop,
