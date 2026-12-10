@@ -355,3 +355,28 @@ button.psep:hover { color: #7fefe0; }
 .decks { flex: none; margin: 10px 16px 0; }
 .decks:not([hidden]) + main { border-top: 1px solid var(--line); margin-top: 10px; }
 @media (max-width: 760px) { .decks { margin: 8px 8px 0; padding: 6px; } .dwave { height: 70px; } }
+/* mixing on the decks */
+.dmix { display: grid; gap: 6px; padding: 2px 2px 6px; border-bottom: 1px solid var(--line); margin-bottom: 2px; }
+.dmix[hidden] { display: none; }
+.dmix .mrow { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; font-size: 12.5px; }
+.dmix .mrow .spacer { flex: 1; }
+.dmix .mname { min-width: 0; flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); }
+.dmix .mname b { color: var(--text); margin-right: 4px; }
+.dmix button { min-height: 32px; }
+.dmix .mlen select { margin-left: 4px; min-height: 32px; border-radius: 7px; background: var(--panel); color: var(--text); border: 1px solid var(--line); padding: 2px 6px; }
+.dmix .mstyles { display: flex; gap: 4px; overflow-x: auto; flex: 1 1 260px; min-width: 0; scrollbar-width: thin; }
+.dmix .mstyles button { flex: none; padding: 4px 10px; }
+.dmix .mstyles button.on { background: #ffd36e; color: #1b1300; border-color: #ffd36e; font-weight: 600; }
+.dmix .mstyles button.stem { border-color: #2f6f68; }
+.dmix .mstyles button.stem.on { background: #36d6c3; color: #062320; border-color: #36d6c3; }
+.dmix .mhint { margin: 0; font-size: 11px; }
+.dwave canvas { touch-action: pan-y; cursor: pointer; }
+@media (max-width: 760px) { .dmix .mhint { display: none; } }
+.dmix .mrow:first-child { flex-wrap: nowrap; }
+.dmix .mname { flex: 1 1 0; }
+.dmix .mrow:first-child .spacer { display: none; }
+@media (max-width: 760px) {
+  .dmix .mstyles { flex: 1 1 100%; order: -1; }
+  .dmix .mlen { margin-right: auto; }
+  .dmix .mname { font-size: 11.5px; }
+}
