@@ -42,8 +42,10 @@ export function pickRate(bpmA, bpmB) {
 // rateA is A's speed when the window starts; B is stretched relative to the tempo it was set to.
 export function beatMatchable(A, B, rateA = rhoOf(A)) {
   if (!mixGridOk(A) || !mixGridOk(B)) return { ok: false, why: !mixGridOk(A) ? `${A.name} has no clear beat grid` : `${B.name} has no clear beat grid` };
-  const { r } = pickRate(A.bpm * rateA, B.bpm);
-  const gap = Math.abs(r / rhoOf(B) - 1);
+  // from the tempo B is set to (its Beat sync or tempo control speed) to A's, half/double where closer
+  const rel = pickRate(A.bpm * rateA, B.bpm * rhoOf(B)).r;
+  const r = rel * rhoOf(B);
+  const gap = Math.abs(rel - 1);
   if (gap > MAX_STRETCH || Math.abs(r - 1) > MAX_TEMPO + MAX_STRETCH) return { ok: false, why: `tempos are ${Math.round(gap * 100)}% apart` };
   return { ok: true, r };
 }

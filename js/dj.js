@@ -335,6 +335,8 @@ export function researchCandidates(A, B, { max = 6 } = {}) {
       out.push(c);
     }
   }
+  // every typed point fell outside the playable part of A: use the phrase-mixing candidates
+  if (!out.length) return candidates(A, B, { max }).map(c => ({ ...c, technique: c.dKey >= 3 ? 'trail' : c.notes.includes('vocals overlap') ? 'stemVocal' : ['lift', 'surge'].includes(c.technique) ? c.technique : 'stemSwap' }));
   out.sort((x, y) => y.score - x.score || Math.abs(x.s / nA - 0.62) - Math.abs(y.s / nA - 0.62));
   const picked = [];
   for (const c of out) {
