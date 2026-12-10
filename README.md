@@ -41,6 +41,14 @@ beat-matched songs visibly lock together; the mix window, BPM (with any tempo ch
 and a beat counter are shown. Songs alternate between Deck 1 and Deck 2; the next song waits parked at
 the point it comes in from.
 
+**Mixing on the decks.** Open a transition (tap its chip in the playlist) and the decks show its two
+songs lined up, beat grids and all, with the transition window marked on both. Drag Deck 1's yellow
+window to move where A leaves, Deck 2's to move where B comes in (both snap to the beat), and drag a
+window's right edge to make it longer or shorter (1 to 16 bars). Drag anywhere else to scrub, tap to
+play from that spot. The bar above the decks steps between transitions, sets the length and style
+(including the stem moves), previews, undoes and saves. While the mix plays, tap or drag a deck to
+jump through the mix.
+
 **Deck controls.** The decks sit at the top of the page while a mix plays. **SYNC** on a deck
 matches that song's tempo to the other deck (half or double time where that's closer, key unchanged);
 **Auto sync** on the decks bar makes every next song follow the tempo of the one playing; **− / +**
