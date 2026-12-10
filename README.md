@@ -107,6 +107,13 @@ You can also add a whole folder of songs with **+ Folder**, or drop a folder any
 - **Clean moves with stems**: drums and bass swap on the middle downbeat (Stem swap) by default, a
   vocal swap when both songs sing, B's drums first under A's breakdown, a filter build into a drop,
   and their 3 s echo out on key clashes or tempos too far apart. Vocals come from the AI vocal stem.
+- **Songs that can't be beat-matched** (no steady beat, or tempos too far apart) get a **stem
+  handover** over the same dynamic overlap: A's drums and bass leave before B's arrive, so two beats
+  never play over each other, then the vocals swap; on a key clash A echoes out.
+- **Better tempo detection**: Seam tries the strongest tempo candidates and their half, double, 2/3
+  and 3/2 relatives and keeps the one the song holds to best, so songs with busy percussion (tabla,
+  dhol, shakers) get a real grid and can be beat-matched. Songs are re-checked once automatically;
+  a grid you fixed by hand is kept.
 - It re-plans every transition, including ones you made; **Undo DJ** brings them back.
 
 How the earlier rules-based DJ worked (still used for Radio edits):
