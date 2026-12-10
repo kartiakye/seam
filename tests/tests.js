@@ -498,10 +498,16 @@ await test('DJ: clashing keys get a short echo or reverb exit', async () => {
   return { ok, detail: `${t.bars} bars, effect ${t.styles.effect}` };
 });
 
-await test('DJ: tempos too far apart get the research\'s 3 s echo out', async () => {
+await test('DJ: tempos too far apart get a clean stem handover, never two beats at once', async () => {
   const A = clubSong('a', 124), B = clubSong('b', 90);
   const [t] = rulePlan([{ A, B }]);
-  return { ok: t.bars == null && t.seconds === 3 && t.styles.effect === 'echoThreeQOut' && validateTransition(t).length === 0, detail: `${t.seconds} s, effect ${t.styles.effect}, A out at ${t.aOut.toFixed(1)} s` };
+  const c = resolveCurves(t), at = (k, side, x) => evalCurve(c[k][side], x);
+  // at every moment, at most one song's drums are up
+  let clash = 0;
+  for (let x = 0; x <= 1; x += 0.01) if (at('sDrums', 'a', x) > 0.05 && at('sDrums', 'b', x) > 0.05) clash++;
+  const pos = (t.aOut - A.firstBeat) / (240 / A.bpm) / A.bars.energy.length;
+  return { ok: t.bars == null && t.seconds >= 6 && t.seconds <= 16 && t.styles.stems === 'handover' && clash === 0 && pos > 0.3 && pos < 0.85 && validateTransition(t).length === 0,
+    detail: `${t.seconds} s ${t.styles.stems}, drums overlap at ${clash} of 100 points, mix starts ${Math.round(pos * 100)}% into A; "${t.dj.why}"` };
 });
 
 await test('DJ brings B in at its intro or just before its first verse, never on its chorus or drop', async () => {
