@@ -181,11 +181,14 @@ await test('4. 126 → 120 BPM: B on A\'s grid (±5 ms), back at 126 BPM after 1
   };
 });
 
-await test('5. ΔBPM > 10%: no stretch, no bar lengths, short crossfade', async () => {
-  const A = gridded(makeBuf(30, () => 0), 120), B = gridded(makeBuf(30, () => 0), 140);
-  const tm = transitionTiming(A, B, tr());
-  const auto = autoTransition(A, B);
-  return { ok: !tm.matched && tm.r === 1 && tm.D >= 3 && tm.D <= 6 && auto.bars == null, detail: `matched=${tm.matched}, rate=${tm.r}, ${tm.D} s, auto bars=${auto.bars}, reason: ${tm.why}` };
+await test('5. Big tempo gaps: B is beat-matched to A in the window, then eases back slowly; only very far tempos fade', async () => {
+  const A = gridded(makeBuf(30, () => 0), 120), B = gridded(makeBuf(30, () => 0), 140), C = gridded(makeBuf(30, () => 0), 120), F = gridded(makeBuf(30, () => 0), 88);
+  const tm = transitionTiming(A, B, { ...tr(), tempoMatch: true });
+  const small = transitionTiming(A, gridded(makeBuf(30, () => 0), 123), { ...tr(), tempoMatch: true });
+  const far = transitionTiming(C, F, tr());
+  const beats = x => Math.round(x.R / x.beat);
+  return { ok: tm.matched && Math.abs(tm.r - 120 / 140) < 1e-9 && beats(tm) >= 40 && beats(small) === 20 && !far.matched && far.r === 1,
+    detail: `140 → 120 BPM: B at ${(tm.r * 100).toFixed(1)}%, eases back over ${beats(tm)} beats; a 2.5% nudge eases back over ${beats(small)}; 120 vs 88 (36%): ${far.matched ? 'matched' : 'fade'}` };
 });
 
 await test('6. Dragging snaps to beats, a nudge moves exactly 10 ms, drags stop at the bounds', async () => {
