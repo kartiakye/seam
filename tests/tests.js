@@ -683,6 +683,46 @@ await test('AI stems: a stored split resamples to the playing rate, and its peak
   return { ok, detail: `48 kHz region error ${err.toFixed(4)}; peaks: vocals ${mean(peaks.vocals).toFixed(0)}, other ${mean(peaks.other).toFixed(0)}, drums ${mean(peaks.drums)}` };
 });
 
+
+await test('Deck stems: a song played in stem chunks sounds the same as plain with every stem up, and a muted stem is gone', async () => {
+  // A: kick + 55 Hz bass + voice; B at another tempo; transition with a 4-beat loop. A plays in ~8 s chunks.
+  const bA = makeBuf(40, t => SRC.kick(t) + SRC.bass(t) + SRC.vox(t)), bB = makeBuf(40, t => SRC.pad(t) + SRC.kick(t * 128 / 120));
+  const A = { id: 'ca', name: 'A', bpm: 120, firstBeat: 0, duration: 40, gridConfidence: 1, lufs: null };
+  const B = { id: 'cb', name: 'B', bpm: 128, firstBeat: 0, duration: 40, gridConfidence: 1, lufs: null };
+  const voices = buildTimeline([A, B], [tr({ aOut: 20, bIn: 1, styles: { loop: 'l4' } })]);
+  const map = new Map([[A.id, bA], [B.id, bB]]);
+  const vA = voices[0];
+  const spansFor = () => {
+    const out = [], ends = [];
+    for (let a = 4; a < vA.end - 1e-6;) {
+      let b = Math.min(vA.end, a + 8);
+      if (vA.out && vA.out.start < b && vA.out.start + vA.out.dur > b) b = vA.out.start + vA.out.dur;  // never split a window
+      ends.push([a, b]); a = b;
+    }
+    for (const [a, b] of ends) {
+      let lo = posAt(vA, a), hi = posAt(vA, b);
+      if (vA.out?.loop && vA.out.start < b && vA.out.start + vA.out.dur > a) { const pl = posAt(vA, vA.out.start); lo = Math.min(lo, pl); hi = Math.max(hi, pl + vA.out.dur + 0.5); }
+      const s0 = Math.max(0, Math.floor((lo - 0.2) * SR)), s1 = Math.min(bA.length, Math.ceil((hi + 0.3) * SR));
+      const sl = regionSlice([bA.getChannelData(0), bA.getChannelData(1)], SR, s0, s1);
+      const st = splitRegion(sl.L, sl.R, SR, sl.offset, s0, s1);
+      const bufs = {};
+      for (const k of STEMS) { const x = new AudioBuffer({ length: s1 - s0, sampleRate: SR, numberOfChannels: 2 }); x.copyToChannel(st[k].L, 0); x.copyToChannel(st[k].R, 1); bufs[k] = x; }
+      out.push({ a, b, s0, s1, bufs });
+    }
+    return out;
+  };
+  const spans = spansFor();
+  const plain = (await renderOffline(voices, map, { from: 4, dur: 26, sampleRate: SR })).getChannelData(0);
+  const up = (await renderOffline(voices, map, { from: 4, dur: 26, sampleRate: SR, chunks: new Map([[vA, { spans, levels: {} }]]) })).getChannelData(0);
+  const noBass = (await renderOffline(voices, map, { from: 4, dur: 26, sampleRate: SR, chunks: new Map([[vA, { spans, levels: { bass: 0 } }]]) })).getChannelData(0);
+  let e = 0, s = 0;
+  for (let i = 0; i < plain.length; i++) { e += (plain[i] - up[i]) ** 2; s += plain[i] ** 2; }
+  const dbp = v => 10 * Math.log10(v + 1e-20);
+  const bassDrop = dbp(goertzel(noBass, 55, 2, 12) / goertzel(plain, 55, 2, 12));
+  const voxKeep = dbp(goertzel(noBass, 330, 2, 12) / goertzel(plain, 330, 2, 12));
+  return { ok: db(Math.sqrt(e / s)) < -50 && bassDrop < -15 && voxKeep > -3, detail: `${spans.length} chunks: ${db(Math.sqrt(e / s)).toFixed(0)} dB from plain; bass muted ${bassDrop.toFixed(1)} dB, voice ${voxKeep.toFixed(1)} dB` };
+});
+
 const pass = results.filter(r => r.ok).length;
 document.getElementById('sum').textContent = `${pass} of ${results.length} passed`;
 window.__results = results;
