@@ -23,10 +23,9 @@ export const TECHNIQUES = {
   drop: 'Cut on the one: A plays to the phrase end, B hits at full power. For drop to drop, same energy.',
   bloom: 'B opens up out of a low-pass under A, bass swapped in the middle. For a gentle hand-over into a calmer part.',
   thaw: 'B fades in thin (high-passed) and fills out as A fades. For B starting airy or sparse.',
-  wash: 'Reverb out: A dissolves into a reverb tail while B takes over. For key clashes, tempo jumps or A ending on a vocal.',
-  trail: 'Echo out: A echoes away on the beat, B fades in. For key clashes, vocal endings and a clean reset.',
   stemSwap: "Stem swap: both play, and the drums and bass hand over from A to B on the middle downbeat, so there's only ever one kick and one bassline. The clean default.",
   stemVocal: "Vocal swap: A's vocal stem drops out halfway and B's comes in just after, bass swapped by EQ. For when both songs sing in the window.",
+  stemKeySafe: "Key-safe swap: the drums carry the mix while A's bass, vocals and other leave by the middle and B's arrive after, so two keys never sound together. For clashing keys.",
   stemDrums: "B's drums first: B's drums come in under A, then its bass, vocals and the rest as A's drums leave. For mixing into A's breakdown.",
 };
 const MINE = 'Your style: copies the ingredients (volume, EQ, filter, effect, stems, loop, drawn curves) of one of the user\'s own transitions; say which with "example".';
@@ -266,7 +265,7 @@ export function researchCandidates(A, B, { max = 6 } = {}) {
   const m = beatMatchable(A, B);
   if (!m.ok || !A.bars || !B.bars) return [];
   // a song with no typed points (a loop, one long groove): the phrase-mixing candidates, made clean
-  if (!researchPoints(A).length) return candidates(A, B, { max }).map(c => ({ ...c, technique: c.dKey >= 3 ? 'trail' : c.notes.includes('vocals overlap') ? 'stemVocal' : ['lift', 'surge'].includes(c.technique) ? c.technique : 'stemSwap' }));
+  if (!researchPoints(A).length) return candidates(A, B, { max }).map(c => ({ ...c, technique: c.dKey >= 3 ? 'stemKeySafe' : c.notes.includes('vocals overlap') ? 'stemVocal' : ['lift', 'surge'].includes(c.technique) ? c.technique : 'stemSwap' }));
   const SA = structure(A), SB = structure(B);
   const nA = A.bars.energy.length, nB = B.bars.energy.length;
   const barA = 240 / A.bpm, barB = 240 / B.bpm;
@@ -336,7 +335,7 @@ export function researchCandidates(A, B, { max = 6 } = {}) {
     }
   }
   // every typed point fell outside the playable part of A: use the phrase-mixing candidates
-  if (!out.length) return candidates(A, B, { max }).map(c => ({ ...c, technique: c.dKey >= 3 ? 'trail' : c.notes.includes('vocals overlap') ? 'stemVocal' : ['lift', 'surge'].includes(c.technique) ? c.technique : 'stemSwap' }));
+  if (!out.length) return candidates(A, B, { max }).map(c => ({ ...c, technique: c.dKey >= 3 ? 'stemKeySafe' : c.notes.includes('vocals overlap') ? 'stemVocal' : ['lift', 'surge'].includes(c.technique) ? c.technique : 'stemSwap' }));
   out.sort((x, y) => y.score - x.score || Math.abs(x.s / nA - 0.62) - Math.abs(y.s / nA - 0.62));
   const picked = [];
   for (const c of out) {
@@ -349,7 +348,7 @@ export function researchCandidates(A, B, { max = 6 } = {}) {
 
 // A clean move for a research candidate: one vocal and one bassline at a time, with stems.
 export function cleanTechnique(c) {
-  if (c.dKey >= 3) return 'trail';                          // their echo out
+  if (c.dKey >= 3) return 'stemKeySafe';                    // no two keys at once (their echo out, without the echo)
   if (c.vocA && c.vocB) return 'stemVocal';                 // A's vocal hands over to B's
   if (c.type === 'breakdown_start') return 'stemDrums';     // B's drums under A's breakdown, then the rest
   if (c.building && (c.nextB === 'drop' || c.nextB === 'build')) return 'lift'; // filter build into B
@@ -363,7 +362,6 @@ function researchFade(A, B, by = 'rules', why = '') {
   const tr = autoTransition(A, B);
   tr.auto = false;
   delete tr.bars;
-  const clash = keyScore(camelotDistance(camelotOf(A), camelotOf(B))) < 0;
   tr.seconds = Math.round(overlapSeconds(A, B) * 2) / 2;
   const n = A.bars?.energy?.length || 0;
   if (n && A.bpm > 0) {
@@ -376,11 +374,11 @@ function researchFade(A, B, by = 'rules', why = '') {
   }
   tr.aOut = Math.min(tr.aOut, Math.max(0, A.duration - tr.seconds - 0.1));
   if (B.bars?.energy?.length) tr.bIn = Math.max(0, B.firstBeat + musicBars(B).first * 240 / B.bpm);
-  tr.styles = { ...presetByKey('stemHandover').styles, effect: clash ? 'echoThreeQOut' : 'none', loop: 'none' };
+  tr.styles = { ...presetByKey('stemHandover').styles, loop: 'none' };
   tr.curves = {};
   const m = beatMatchable(A, B);
   const reason = m.ok ? 'No clear mix point in A' : `Can't beat-match (${m.why})`;
-  tr.dj = { by, why: why || `${reason}: a ${tr.seconds} s stem handover. A's drums and bass leave before B's come in, then the vocals swap${clash ? ', and A echoes out on the key clash' : ''}.` };
+  tr.dj = { by, why: why || `${reason}: a ${tr.seconds} s stem handover. A's drums and bass leave before B's come in, then the vocals swap.` };
   return tr;
 }
 
@@ -509,8 +507,8 @@ export function firstVerse(B, SB = structure(B), first = 0) {
 
 // The technique a DJ would reach for in this situation.
 export function ruleTechnique(c) {
-  if (c.dKey >= 3) return c.notes.includes('vocals overlap') ? 'wash' : 'trail';
-  if (c.notes.includes('vocals overlap')) return 'trail';
+  if (c.dKey >= 3) return 'stemKeySafe';
+  if (c.notes.includes('vocals overlap')) return 'stemVocal';
   if (c.aSec === 'drop' && c.bSec === 'drop') return 'drop';
   if ((c.nextB === 'drop' || c.nextB === 'build') && c.rise > 0.2) return 'surge';
   if (c.rise > 0.12) return 'lift';
@@ -536,7 +534,7 @@ export function radioTransition(A, B) {
   let tr;
   if (cs.length) {
     const c = cs[0];
-    const tech = c.dKey >= 3 || c.notes.includes('vocals overlap') ? 'trail' : c.technique;
+    const tech = c.dKey >= 3 ? 'stemKeySafe' : c.notes.includes('vocals overlap') ? 'stemVocal' : c.technique;
     tr = toTransition(A, B, c, tech, `Radio edit: leave after A's first chorus. ${ruleWhy(c, null)}`, 'rules');
   } else {
     tr = autoTransition(A, B);
@@ -546,7 +544,7 @@ export function radioTransition(A, B) {
       tr.seconds = 3; // their echo-out is 3 s
       tr.aOut = Math.max(0, Math.min(A.duration - 3.1, A.firstBeat + k * 240 / A.bpm - 3));
     }
-    tr.styles = { ...presetByKey('trail').styles, loop: 'none' };
+    tr.styles = { ...presetByKey('stemHandover').styles, loop: 'none' };
     tr.dj = { by: 'rules', why: "Radio edit: A echoes out after its first chorus and B starts." };
   }
   tr.auto = true;
@@ -591,7 +589,7 @@ function placeFade(A, B, tr, secs, style, ex) {
 }
 
 // Pairs that can't be beat-matched: a short fade, washed or echoed out.
-function unmatched(A, B, technique = 'wash', why, by = 'rules', style = null, chosen = null) {
+function unmatched(A, B, technique = 'stemHandover', why, by = 'rules', style = null, chosen = null) {
   const tr = autoTransition(A, B); // short fade from the audible ends
   tr.auto = false;
   const ex = style ? chosen || pickExample(style, { matched: false, dKey: camelotDistance(camelotOf(A), camelotOf(B)), bpmGap: Math.abs(A.bpm - B.bpm) / A.bpm }) : null;
@@ -603,9 +601,9 @@ function unmatched(A, B, technique = 'wash', why, by = 'rules', style = null, ch
     tr.dj = { by, why: why || `Can't beat-match, so a fade like your ${short(ex.a)} → ${short(ex.b)} transition.`, like: `${ex.a} → ${ex.b}`.slice(0, 120) };
     return tr;
   }
-  const p = presetByKey(technique === 'trail' ? 'trail' : technique === 'smooth' ? 'smooth' : 'wash');
+  const p = presetByKey('stemHandover');
   tr.styles = { ...p.styles, loop: 'none' };
-  tr.dj = { by, why: why || 'Tempos too far apart to beat-match, so A washes out and B fades in.' };
+  tr.dj = { by, why: why || 'Tempos too far apart to beat-match, so a stem handover: A\'s drums and bass leave before B\'s arrive.' };
   return tr;
 }
 
@@ -625,7 +623,7 @@ export function rulePlan(pairs, style = null, { radio = false } = {}) {
   return pairs.map(({ A, B }) => {
     const research = !style && !radio;
     const cs = research ? researchCandidates(A, B, { max: 1 }) : candidates(A, B, { max: 1, style, radio });
-    if (!cs.length) return research ? researchFade(A, B) : unmatched(A, B, 'wash', '', 'rules', style);
+    if (!cs.length) return research ? researchFade(A, B) : unmatched(A, B, 'stemHandover', '', 'rules', style);
     const c = cs[0];
     const ex = c.technique === 'mine' && style ? nearest(style, c, A.bars.energy.length, B.bars.energy.length, A, B) : null;
     return toTransition(A, B, c, c.technique, ruleWhy(c, ex), 'rules', style, ex);
@@ -646,18 +644,18 @@ export function buildPrompt(pairs, cands, style = null, research = false) {
     options: cands[i].map((c, n) => ({ n, A_window_bars: `${c.s}-${c.k}`, B_entry_bar: c.j, length: c.L, A_section: c.aSec, B_section: c.bSec, B_next: c.nextB, key_distance: c.dKey, energy_change: c.rise, ...(c.research ? { point: c.type, score_of_100: c.score, a_vocals: c.vocA, b_vocals: c.vocB } : { rule_score: c.score }), ...(style ? { unlike_user: c.like } : {}), notes: c.notes, rule_technique: c.technique })),
   }));
   if (research) return `You are a professional DJ planning every transition in a playlist, the way the AI DJ Mixing System research does it. Songs play in this order; each item joins song A into song B.
-How you mix: the transition starts at a typed point in A (a breakdown starting, a build before a drop, the end of a verse, the end of a chorus; their DJs mixed 51-72% of the way into a song), B comes in there, and A is gone by the end of the overlap (a 2-16 bar phrase). Every option is already scored out of 100 by their rules (vocals ±20, energy ±15, keys ±10, tempo ±5, point type +3 to +10); higher is better, but you decide. Keep it clean: never two vocals or two basslines at once (use the stem moves), echo A out on a key clash, and shape the set's energy so it flows. Vary techniques where it still sounds clean.
+How you mix: the transition starts at a typed point in A (a breakdown starting, a build before a drop, the end of a verse, the end of a chorus; their DJs mixed 51-72% of the way into a song), B comes in there, and A is gone by the end of the overlap (a 2-16 bar phrase). Every option is already scored out of 100 by their rules (vocals ±20, energy ±15, keys ±10, tempo ±5, point type +3 to +10); higher is better, but you decide. Keep it clean: never two vocals or two basslines at once (use the stem moves), use the key-safe stem swap on a key clash (never echo or reverb), and shape the set's energy so it flows. Vary techniques where it still sounds clean.
 Each song lists sections as "startBar-endBar label energy(0-1) [bass] [vocal]".
 Techniques (use these exact keys):
 ${Object.entries(TECHNIQUES).map(([k, v]) => `- ${k}: ${v}`).join('\n')}
-For pairs with beatmatch false there are no options: use the technique "trail" (Seam makes it a stem handover over their dynamic overlap: drums and bass leave before B's arrive, vocals swap, echo on a key clash).
+Never use echo or reverb exits. For pairs with beatmatch false there are no options: use the technique "stemSwap" (Seam makes it a stem handover over their dynamic overlap: drums and bass leave before B's arrive, then the vocals swap).
 
 Data:
 ${JSON.stringify(data)}
 
 Reply with only a JSON array, one object per pair in order: {"i": pair index, "option": option n (or null when beatmatch is false), "technique": key, "why": one short sentence a DJ would say, max 20 words}.`;
   return `You are a professional club DJ planning every transition in a playlist. Songs play in this order; each item joins song A into song B.
-How you mix (phrase mixing): A leaves at the end of a chorus, on beat 1 of the next 16- or 32-beat phrase, and stops there; the overlap is exactly one phrase (16 or 32 beats), so it starts on beat 1 of a phrase too (every option already does this); B comes in at its intro, or so the mix ends just as B's first verse starts (every option already does one of these; never bring B in on its chorus or drop); pick the pair where the two overlapping windows sound most alike and energy carries smoothly across the join; never stack two vocals; swap bass rather than doubling it; on key clashes keep it short and echo or reverb A out; shape the set's energy so it flows, and vary techniques so the mix doesn't repeat the same move every time.
+How you mix (phrase mixing): A leaves at the end of a chorus, on beat 1 of the next 16- or 32-beat phrase, and stops there; the overlap is exactly one phrase (16 or 32 beats), so it starts on beat 1 of a phrase too (every option already does this); B comes in at its intro, or so the mix ends just as B's first verse starts (every option already does one of these; never bring B in on its chorus or drop); pick the pair where the two overlapping windows sound most alike and energy carries smoothly across the join; never stack two vocals; swap bass rather than doubling it; on key clashes use the key-safe stem swap (never echo or reverb); shape the set's energy so it flows, and vary techniques so the mix doesn't repeat the same move every time.
 Each song lists sections as "startBar-endBar label energy(0-1) [bass] [vocal]" ("drop" means the chorus or drop: the loudest part, with bass). Each pair lists candidate mix points already found on phrase boundaries (A_window_bars ends where A stops) (lower rule_score = better by simple rules, but you decide).
 ${style ? `
 MOST IMPORTANT: the user mixed these transitions by hand. Mix every pair the way they would, using the technique "mine" with one of their transitions as "example" (its number). Pick, for each pair, the example made for the most similar situation: beat-matched or not, energy going up or down across the join, key distance, the sections A leaves and B enters. Use DIFFERENT examples across the playlist where they fit, so the set doesn't repeat one move; their favourite is a good default when it fits. Options with a lower unlike_user mix closer to where they mix.
@@ -665,7 +663,7 @@ The user's transitions:
 ${describeStyle(style)}
 ` : ''}Techniques (use these exact keys):
 ${Object.entries(techniquesFor(style)).map(([k, v]) => `- ${k}: ${v}`).join('\n')}
-For pairs with beatmatch false there are no options: ${style ? 'use the technique "mine"' : 'pick only a technique from wash, trail or smooth'}.
+For pairs with beatmatch false there are no options: ${style ? 'use the technique "mine"' : 'use the technique "stemSwap" (a stem handover)'}.
 
 Data:
 ${JSON.stringify(data)}
@@ -698,8 +696,8 @@ export async function planMix(pairs, { sample = null, signal, onStatus = () => {
     const { A, B } = pairs[i];
     const cs = cands[i];
     if (!cs.length) {
-      if (!(style ? ['mine'] : ['wash', 'trail', 'smooth']).includes(tech)) continue;
-      plan[i] = research && tech === 'trail' ? researchFade(A, B, 'ai', r.why) : unmatched(A, B, tech, r.why, 'ai', style, exampleOf(r)); used++;
+      if (style && tech !== 'mine') continue;
+      plan[i] = research ? researchFade(A, B, 'ai', r.why) : unmatched(A, B, tech, r.why, 'ai', style, exampleOf(r)); used++;
       continue;
     }
     const c = cs[Number(r.option)];

@@ -196,6 +196,16 @@ export const INGREDIENTS = {
       bassSwap: { label: 'Bass swap', curves: c => ({ sBass: swap(0.5, SW(c)) }) }, // A's bass stem out, B's in, on the middle downbeat
       rhythmSwap: { label: 'Drum & bass swap', curves: c => ({ sDrums: swap(0.5, SW(c)), sBass: swap(0.5, SW(c)) }) },
       drumsOut: { label: "A's drums out", curves: () => ({ sDrums: { a: [P(0, 1, 'eased'), P(0.5, 0), P(1, 0)] } }) },
+      // Clashing keys, beat-matched: the drums carry the mix while the harmony hands over with no
+      // overlap. A's bass, vocals and other leave by the middle, B's drums come in early, and
+      // B's bass, vocals and other only arrive once A's are gone.
+      keySafe: {
+        label: 'Key-safe swap', curves: () => {
+          const aOut = [P(0, 1, 'eased'), P(0.45, 0), P(1, 0)], bIn = [P(0, 0), P(0.5, 0, 'eased'), P(0.7, 1), P(1, 1)];
+          return { sBass: { a: aOut, b: bIn }, sVox: { a: aOut, b: bIn }, sOther: { a: aOut, b: bIn },
+            sDrums: { a: [P(0, 1), P(0.6, 1, 'eased'), P(0.85, 0), P(1, 0)], b: [P(0, 0, 'eased'), P(0.3, 1), P(1, 1)] } };
+        },
+      },
       // For songs that can't be beat-matched: A's drums and bass leave before B's arrive, so two
       // beats never play over each other; A's vocal hands over to B's at the end.
       handover: {
@@ -229,6 +239,7 @@ export const PRESETS = [
   { key: 'stemVocal', stems: true, label: 'Vocal swap', styles: { volume: 'overlap', eq: 'centerSwap', filter: 'none', effect: 'none', stems: 'vocalSwap' } },
   { key: 'stemAcapella', stems: true, label: 'Acapella', styles: { volume: 'overlap', eq: 'none', filter: 'none', effect: 'none', stems: 'acapellaOut' } },
   { key: 'stemSwap', stems: true, label: 'Stem swap', styles: { volume: 'overlap', eq: 'none', filter: 'none', effect: 'none', stems: 'rhythmSwap' } },
+  { key: 'stemKeySafe', stems: true, label: 'Key-safe', styles: { volume: 'overlap', eq: 'none', filter: 'none', effect: 'none', stems: 'keySafe' } },
   { key: 'stemHandover', stems: true, label: 'Handover', styles: { volume: 'overlap', eq: 'none', filter: 'none', effect: 'none', stems: 'handover' } },
   { key: 'stemInst', stems: true, label: 'Instrumental in', styles: { volume: 'smooth', eq: 'centerSwap', filter: 'none', effect: 'none', stems: 'instrumentalIn' } },
 ];
