@@ -362,14 +362,18 @@ function researchFade(A, B, by = 'rules', why = '') {
   tr.seconds = 3;
   const n = A.bars?.energy?.length || 0;
   if (n && A.bpm > 0) {
-    const pts = researchPoints(A).filter(x => x.p / n >= 0.3 && A.firstBeat + x.p * 240 / A.bpm <= A.duration - 3.5);
-    const best = pts.sort((a, b) => (RESEARCH_TYPES[b.type] + (b.p / n >= 0.5 && b.p / n <= 0.75 ? 8 : 0)) - (RESEARCH_TYPES[a.type] + (a.p / n >= 0.5 && a.p / n <= 0.75 ? 8 : 0)))[0];
-    if (best) tr.aOut = Math.max(0, A.firstBeat + best.p * 240 / A.bpm);
+    const fit = x => { const pos = x.p / n; return RESEARCH_TYPES[x.type] + (pos >= 0.5 && pos <= 0.75 ? 8 : -Math.min(15, 60 * (pos < 0.5 ? 0.5 - pos : pos - 0.75))); };
+    const pts = researchPoints(A).filter(x => x.p / n >= 0.3 && x.p / n <= 0.88 && A.firstBeat + x.p * 240 / A.bpm <= A.duration - 3.5);
+    const best = pts.sort((a, b) => fit(b) - fit(a))[0];
+    // no typed point: the phrase nearest 62% of the way in, the middle of their 51-72%
+    const p = best ? best.p : Math.round((0.62 * n - phraseOffset(A)) / 4) * 4 + phraseOffset(A);
+    tr.aOut = Math.max(0, A.firstBeat + p * 240 / A.bpm);
   }
   tr.aOut = Math.min(tr.aOut, Math.max(0, A.duration - 3.1));
   if (B.bars?.energy?.length) tr.bIn = Math.max(0, B.firstBeat + musicBars(B).first * 240 / B.bpm);
-  tr.styles = { ...presetByKey('trail').styles, loop: 'none' };
-  tr.dj = { by, why: why || (beatMatchable(A, B).ok ? "No clear mix point in A, so it echoes out over 3 s while B starts." : "Tempos too far apart to beat-match: A echoes out over 3 s while B starts.") };
+  // clean: B's vocal stem waits until A's echo has gone, so two vocals never overlap
+  tr.styles = { ...presetByKey('trail').styles, stems: 'instrumentalIn', loop: 'none' };
+  tr.dj = { by, why: why || (beatMatchable(A, B).ok ? "No clear mix point in A, so it echoes out over 3 s while B starts, B's vocals held until it's gone." : "Can't beat-match these two, so A echoes out over 3 s while B starts, B's vocals held until it's gone.") };
   return tr;
 }
 
