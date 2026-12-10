@@ -345,9 +345,20 @@ async function upgradeOldTracks() {
       const blob = await db.get('files', T.id);
       if (blob) {
         const buf = await engine.decodeBlob(blob);
-        const a = await analyseBuffer(buf, { bpm: T.bpm, firstBeat: T.firstBeat });
+        // A grid you fixed by hand is kept. Otherwise the new tempo detection wins if the song
+        // keeps to its grid better than to the old one.
+        const kept = await analyseBuffer(buf, { bpm: T.bpm, firstBeat: T.firstBeat });
+        let a = kept;
+        if (!T.gridFixed) {
+          const fresh = analyze(buf);
+          if (fresh.gridConfidence > kept.gridConfidence + 0.02) a = { ...fresh, key: kept.key };
+        }
         Object.assign(T, a);
+        delete T.vocalBars;       // per-bar, so redo it on the new grid
+        applyTempo();             // Beat sync can only stretch songs with a usable grid
         saveTrack(T);
+        refreshAutos(T.id);
+        if (engine.ai.has(T.id)) learnVocals(T.id);
       }
     } catch (e) { console.warn('re-analysis failed for', T.name, e); }
     S.busy.splice(S.busy.indexOf(T.name), 1);

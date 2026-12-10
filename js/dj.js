@@ -354,26 +354,31 @@ export function cleanTechnique(c) {
   return 'stemSwap';                                        // drums and bass swap on the middle downbeat
 }
 
-// Can't beat-match: their 3 s echo out from A's best point, B starting under it.
+// Can't beat-match: a stem handover over their dynamic overlap (8 s or so) from A's best point.
+// A's drums and bass leave before B's arrive, so two beats never clash; vocals hand over at the
+// end. On a key clash A's last notes echo away (their echo out) so the clash never sustains.
 function researchFade(A, B, by = 'rules', why = '') {
   const tr = autoTransition(A, B);
   tr.auto = false;
   delete tr.bars;
-  tr.seconds = 3;
+  const clash = keyScore(camelotDistance(camelotOf(A), camelotOf(B))) < 0;
+  tr.seconds = Math.round(overlapSeconds(A, B) * 2) / 2;
   const n = A.bars?.energy?.length || 0;
   if (n && A.bpm > 0) {
     const fit = x => { const pos = x.p / n; return RESEARCH_TYPES[x.type] + (pos >= 0.5 && pos <= 0.75 ? 8 : -Math.min(15, 60 * (pos < 0.5 ? 0.5 - pos : pos - 0.75))); };
-    const pts = researchPoints(A).filter(x => x.p / n >= 0.3 && x.p / n <= 0.88 && A.firstBeat + x.p * 240 / A.bpm <= A.duration - 3.5);
+    const pts = researchPoints(A).filter(x => x.p / n >= 0.3 && x.p / n <= 0.88 && A.firstBeat + x.p * 240 / A.bpm <= A.duration - tr.seconds - 0.5);
     const best = pts.sort((a, b) => fit(b) - fit(a))[0];
     // no typed point: the phrase nearest 62% of the way in, the middle of their 51-72%
     const p = best ? best.p : Math.round((0.62 * n - phraseOffset(A)) / 4) * 4 + phraseOffset(A);
     tr.aOut = Math.max(0, A.firstBeat + p * 240 / A.bpm);
   }
-  tr.aOut = Math.min(tr.aOut, Math.max(0, A.duration - 3.1));
+  tr.aOut = Math.min(tr.aOut, Math.max(0, A.duration - tr.seconds - 0.1));
   if (B.bars?.energy?.length) tr.bIn = Math.max(0, B.firstBeat + musicBars(B).first * 240 / B.bpm);
-  // clean: B's vocal stem waits until A's echo has gone, so two vocals never overlap
-  tr.styles = { ...presetByKey('trail').styles, stems: 'instrumentalIn', loop: 'none' };
-  tr.dj = { by, why: why || (beatMatchable(A, B).ok ? "No clear mix point in A, so it echoes out over 3 s while B starts, B's vocals held until it's gone." : "Can't beat-match these two, so A echoes out over 3 s while B starts, B's vocals held until it's gone.") };
+  tr.styles = { ...presetByKey('stemHandover').styles, effect: clash ? 'echoThreeQOut' : 'none', loop: 'none' };
+  tr.curves = {};
+  const m = beatMatchable(A, B);
+  const reason = m.ok ? 'No clear mix point in A' : `Can't beat-match (${m.why})`;
+  tr.dj = { by, why: why || `${reason}: a ${tr.seconds} s stem handover. A's drums and bass leave before B's come in, then the vocals swap${clash ? ', and A echoes out on the key clash' : ''}.` };
   return tr;
 }
 
@@ -643,7 +648,7 @@ How you mix: the transition starts at a typed point in A (a breakdown starting, 
 Each song lists sections as "startBar-endBar label energy(0-1) [bass] [vocal]".
 Techniques (use these exact keys):
 ${Object.entries(TECHNIQUES).map(([k, v]) => `- ${k}: ${v}`).join('\n')}
-For pairs with beatmatch false there are no options: use the technique "trail" (a 3 s echo out).
+For pairs with beatmatch false there are no options: use the technique "trail" (Seam makes it a stem handover over their dynamic overlap: drums and bass leave before B's arrive, vocals swap, echo on a key clash).
 
 Data:
 ${JSON.stringify(data)}
