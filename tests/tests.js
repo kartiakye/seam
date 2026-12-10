@@ -3,6 +3,7 @@
 import { analyze, keyFromSamples, camelot, loudness, fft, GRID_OK } from '../js/analysis.js';
 import { renderOffline, loopBuffer, TARGET_LUFS, stemRegions } from '../js/engine.js';
 import { splitRegion, regionSlice, STEMS } from '../js/stems.js';
+import { AiStems, stemPeaks } from '../js/aistems.js';
 import { buildTimeline, transitionTiming, posAt, rateAt, timeAtPos, syncRate } from '../js/timeline.js';
 import {
   evalCurve, applyPreset, setStyle, transitionLabel, validateTransition, migrateTransition, resolveCurves, PRESETS, setCurve, STEM_KEYS,
@@ -662,6 +663,24 @@ await test('Stems: Acapella takes A\'s beat away and keeps its voice; Instrument
     ok: dk < -12 && dv > -6 && dbv < -12 && validateTransition(t1).length === 0 && transitionLabel(t1) === 'Acapella',
     detail: `A's kick ${dk.toFixed(1)} dB, A's voice ${dv.toFixed(1)} dB mid-window; B's voice mid-window vs after: ${dbv.toFixed(1)} dB`,
   };
+});
+
+
+await test('AI stems: a stored split resamples to the playing rate, and its peaks show each stem', async () => {
+  const len = 44100 * 2, L = new Float32Array(len), R = new Float32Array(len);
+  for (let i = 0; i < len; i++) { L[i] = R[i] = 0.5 * Math.sin(2 * Math.PI * 220 * i / 44100); }
+  const z = () => ({ L: new Float32Array(len), R: new Float32Array(len) });
+  const st = { drums: z(), bass: z(), vocals: { L: L.map(x => x * 0.6), R: R.map(x => x * 0.6) } };
+  const peaks = stemPeaks(L, R, st, len);
+  const ai = new AiStems();
+  const toI = a => Int16Array.from(a, x => Math.round(x * 32767));
+  ai.done.add('t'); ai.remember('t', Promise.resolve({ len, data: { drums: [toI(st.drums.L), toI(st.drums.R)], bass: [toI(st.bass.L), toI(st.bass.R)], vocals: [toI(st.vocals.L), toI(st.vocals.R)] } }));
+  const r = await ai.region('t', 48000, 48000 + 4800, 48000);  // 1.0-1.1 s at 48 kHz
+  let err = 0;
+  for (let t = 0; t < 4800; t++) err = Math.max(err, Math.abs(r.vocals.L[t] - 0.3 * Math.sin(2 * Math.PI * 220 * (48000 + t) / 48000)));
+  const mean = a => a.reduce((x, y) => x + y, 0) / a.length;
+  const ok = err < 0.01 && mean(peaks.drums) === 0 && mean(peaks.vocals) > 120 && mean(peaks.other) > 100 && peaks.vocals.length === 200;
+  return { ok, detail: `48 kHz region error ${err.toFixed(4)}; peaks: vocals ${mean(peaks.vocals).toFixed(0)}, other ${mean(peaks.other).toFixed(0)}, drums ${mean(peaks.drums)}` };
 });
 
 const pass = results.filter(r => r.ok).length;
