@@ -14,7 +14,7 @@ import {
 import { PRESETS as LEGACY } from '../js/legacy-presets.js';
 import { autoTransition, smartReorder, camelotDistance, pathCost } from '../js/auto.js';
 import { Editor, NUDGE } from '../js/editor.js';
-import { structure, candidates, rulePlan, planMix, TECHNIQUES, firstVerse, chorusEnds, phraseOffset } from '../js/dj.js';
+import { structure, candidates, rulePlan, planMix, TECHNIQUES, firstVerse, chorusEnds, phraseOffset, researchCandidates, researchPoints, RESEARCH_TYPES, overlapSeconds } from '../js/dj.js';
 import { exampleOf, collectExamples, learnStyle, isMine } from '../js/style.js';
 
 const SR = 44100;
@@ -424,16 +424,31 @@ await test('DJ: finds intro, drops, breakdown and outro', async () => {
   return { ok, detail: labels };
 });
 
-await test('DJ phrase-mixes A out at the end of a chorus, on beat 1 of a 16- or 32-beat phrase', async () => {
+await test('AI DJ (research): mixes from a typed point in A, scored out of 100, with a clean stem move', async () => {
   const A = clubSong('a', 124, '8A'), B = clubSong('b', 125, '8A');
   const nA = A.bars.energy.length;
-  const ends = chorusEnds(A);
-  const cs = candidates(A, B), c = cs[0];
+  const pts = researchPoints(A), cs = researchCandidates(A, B, { max: 20 });
   const [t] = rulePlan([{ A, B }]);
   const s0 = Math.round((t.aOut - A.firstBeat) * A.bpm / 240), k = s0 + t.bars;
-  const ok = ends.join() === '48,96' && cs.every(x => ends.includes(x.k) && (x.L === 4 || x.L === 8) && x.s % 4 === 0)
-    && k === 96 && [4, 8].includes(t.bars) && validateTransition(t).length === 0 && t.dj?.by === 'rules';
-  return { ok, detail: `chorus ends at bars ${ends.join(', ')} of ${nA}; plan: A ${s0}-${k} (${t.bars * 4} beats) → B bar ${c.j}; "${t.dj.why}"` };
+  const clean = ['stemSwap', 'stemVocal', 'stemDrums', 'lift', 'trail'];
+  const ok = pts.some(x => x.type === 'breakdown_start' && x.p === 48) && cs.length > 0
+    && cs.every(c => RESEARCH_TYPES[c.type] != null && c.score >= 0 && c.score <= 100 && [2, 4, 8, 16].includes(c.L) && c.s % 4 === 0 && clean.includes(c.technique))
+    && cs[0].score >= cs[cs.length - 1].score && pts.some(x => x.p === s0) && k <= nA && t.styles.stems !== 'none' && validateTransition(t).length === 0 && t.dj?.by === 'rules';
+  return { ok, detail: `points: ${pts.map(x => `${x.type}@${x.p}`).join(', ')}; plan: A ${s0}-${k} (${t.bars} bars) stems ${t.styles.stems}; "${t.dj.why}"` };
+});
+
+await test('AI DJ (research): overlap length follows tempo and key (8 s, ±2 s, 4–16 s)', async () => {
+  const a = clubSong('a', 124, '8A');
+  const same = overlapSeconds(a, clubSong('b', 124, '8A')), clash = overlapSeconds(a, clubSong('c', 124, '2B')), far = overlapSeconds(a, clubSong('d', 136, '8A'));
+  return { ok: same === 10 && clash === 6 && far === 12, detail: `matching keys ${same} s, clashing ${clash} s, 12 BPM apart ${far} s` };
+});
+
+await test('AI DJ (research): two singing windows get a vocal swap, never two vocals at once', async () => {
+  const A = clubSong('a', 124, '8A'), B = clubSong('b', 124, '8A');
+  A.vocalBars = A.bars.energy.map(() => 1); B.vocalBars = B.bars.energy.map(() => 1);
+  const cs = researchCandidates(A, B, { max: 20 });
+  const [t] = rulePlan([{ A, B }]);
+  return { ok: cs.length > 0 && cs.every(c => !(c.vocA && c.vocB) || c.technique === 'stemVocal') && t.styles.stems === 'vocalSwap', detail: `${cs.filter(c => c.vocA && c.vocB).length} options with both singing; plan stems ${t.styles.stems}` };
 });
 
 await test('DJ finds the phrase grid when a song has a pickup before its first phrase', async () => {
@@ -442,8 +457,9 @@ await test('DJ finds the phrase grid when a song has a pickup before its first p
   const po = phraseOffset(A), ends = chorusEnds(A);
   const [t] = rulePlan([{ A, B }]);
   const k = Math.round((t.aOut - A.firstBeat) * A.bpm / 240) + t.bars;
-  const ok = po === 2 && ends.join() === '50,98' && k === 98;
-  return { ok, detail: `phrases start on bar ${po}; chorus ends ${ends.join(', ')}; A leaves at bar ${k}` };
+  const s0 = Math.round((t.aOut - A.firstBeat) * A.bpm / 240);
+  const ok = po === 2 && ends.join() === '50,98' && (s0 - po) % 4 === 0 && researchPoints(A).every(x => (x.p - po) % 4 === 0);
+  return { ok, detail: `phrases start on bar ${po}; chorus ends ${ends.join(', ')}; the mix starts at bar ${s0} and A leaves at bar ${k}` };
 });
 
 await test('DJ and Auto never mix over trailing silence or an empty lead-in', async () => {
@@ -471,7 +487,7 @@ await test('DJ and Auto: songs at full energy to the last bar still don\'t mix e
   const n = A.bars.energy.length, bar = 240 / A.bpm, barB = 240 / B.bpm;
   const [d] = rulePlan([{ A, B }]), au = autoTransition(A, B);
   const endBar = x => Math.round((x.aOut - A.firstBeat) / bar) + x.bars, inBar = x => Math.round((x.bIn - B.firstBeat) / barB);
-  const ok = [d, au].every(x => endBar(x) <= n - 8 && endBar(x) >= n * 0.75) && inBar(au) >= 4 && inBar(au) <= n * 0.25 && inBar(d) <= n * 0.25;
+  const ok = [d, au].every(x => endBar(x) <= n - 8) && endBar(au) >= n * 0.75 && endBar(d) >= n * 0.35 && inBar(au) >= 4 && inBar(au) <= n * 0.25 && inBar(d) <= n * 0.25;
   return { ok, detail: `DJ: A out at bar ${endBar(d)} of ${n}, B in at ${inBar(d)}; Auto: A out at ${endBar(au)}, B in at ${inBar(au)}` };
 });
 
@@ -482,10 +498,10 @@ await test('DJ: clashing keys get a short echo or reverb exit', async () => {
   return { ok, detail: `${t.bars} bars, effect ${t.styles.effect}` };
 });
 
-await test('DJ: tempos too far apart get a washed-out short fade', async () => {
+await test('DJ: tempos too far apart get the research\'s 3 s echo out', async () => {
   const A = clubSong('a', 124), B = clubSong('b', 90);
   const [t] = rulePlan([{ A, B }]);
-  return { ok: t.bars == null && t.seconds > 0 && t.styles.effect === 'reverbOutEnd' && validateTransition(t).length === 0, detail: `${t.seconds} s, effect ${t.styles.effect}` };
+  return { ok: t.bars == null && t.seconds === 3 && t.styles.effect === 'echoThreeQOut' && validateTransition(t).length === 0, detail: `${t.seconds} s, effect ${t.styles.effect}, A out at ${t.aOut.toFixed(1)} s` };
 });
 
 await test('DJ brings B in at its intro or just before its first verse, never on its chorus or drop', async () => {
@@ -525,7 +541,7 @@ await test('DJ learns your style: copies where you leave A, where you enter B, l
   const r = await planMix([{ A: C, B: D }], { style, sample: { json: async p => { prompt = p; return [{ i: 0, option: 0, technique: 'mine', why: 'Like your cut.' }]; } } });
   const ok = ex.length === 1 && isMine(mine) && !isMine({ ...mine, dj: {} }) && Math.abs(ex[0].exit - 40 / nA) < 0.01
     && t.bars === 4 && t.styles.volume === 'linear' && t.styles.filter === 'lpOut' && t.styles.stems === 'drumsOut' && t.dj.like && Math.round(end) === 48 && inBar <= 4
-    && Math.round(endPlain) === 96 && validateTransition(t).length === 0
+    && validateTransition(t).length === 0
     && prompt.includes('lpOut') && prompt.includes('- mine:') && r.used === 1 && r.plan[0].styles.filter === 'lpOut';
   return { ok, detail: `learned exit ${Math.round(ex[0].exit * 100)}%; DJ now leaves at the nearest chorus end, bar ${end.toFixed(0)} of ${nA} (without style: ${endPlain.toFixed(0)}), enters B at ${inBar}, ${t.bars} bars, volume ${t.styles.volume}, filter ${t.styles.filter}, stems ${t.styles.stems}; "${t.dj.why}"` };
 });
@@ -568,7 +584,7 @@ await test('DJ: uses Claude\'s choices, ignores bad ones, falls back to rules wh
   let prompt = '';
   const fake = { json: async p => { prompt = p; return [{ i: 0, option: 1, technique: 'lift', why: 'Filter B up out of the outro.' }, { i: 1, option: 99, technique: 'nonsense', why: 'x' }]; } };
   const r = await planMix(pairs, { sample: fake });
-  const cs = candidates(A, B);
+  const cs = researchCandidates(A, B);
   const off = await planMix(pairs, { sample: { json: async () => { throw { code: 'not_granted' }; } } });
   const none = await planMix(pairs, { sample: null });
   const ok = r.by === 'ai' && r.used === 1 && r.plan[0].dj.by === 'ai' && r.plan[0].styles.filter === 'lpInHpOut' && Math.abs(r.plan[0].bIn - cs[1].j * 240 / B.bpm) < 1e-9
