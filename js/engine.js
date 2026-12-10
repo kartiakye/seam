@@ -207,7 +207,8 @@ export function freeverb(ctx, { room = 0.8, damp = 0.5 } = {}) {
 // Schedules one voice into `out`. toCtx maps mix time -> context time. Returns stoppable nodes.
 // stems: regions from stemRegions() with their split ({..., s0, bufs}); inside those windows the
 // song plays as four stems, each through its own automated volume.
-export function scheduleVoice(ctx, out, v, buf, { toCtx, startT, stopT, stems = [] }) {
+// live: optional { levels: {stem: 0..1}, nodes: {stem: [GainNode]} } for a deck's live stem levels.
+export function scheduleVoice(ctx, out, v, buf, { toCtx, startT, stopT, stems = [], live = null }) {
   if (stopT <= startT) return [];
   const nodes = [];
   // q is linear. Web Audio reads lowpass/highpass Q in dB, so convert (Butterworth 0.707 = -3 dB).
@@ -230,7 +231,11 @@ export function scheduleVoice(ctx, out, v, buf, { toCtx, startT, stopT, stems = 
 
   // Per-stem volumes, only built when a window uses stems.
   const gStem = {};
-  if (stems.length) for (const k of STEMS) { gStem[k] = gain(); gStem[k].connect(input); }
+  if (stems.length) for (const k of STEMS) {
+    gStem[k] = gain();
+    if (live) { const g = gain(live.levels[k] ?? 1); gStem[k].connect(g).connect(input); (live.nodes[k] ||= []).push(g); }
+    else gStem[k].connect(input);
+  }
 
   // Resonant HP then LP.
   const hp = bq('highpass', 20, 1.1), lp = bq('lowpass', 20000, 1.1);
@@ -390,6 +395,7 @@ export class Engine {
     this.cache = new Map();
     this.session = null;
     this.masterLevel = 0.9;
+    this.deckStems = new Map();   // track id -> live stem levels set on its deck
     this.ai = new AiStems();
     this.stems = new StemService(this.ai);
     this.ai.on((what, id) => { if (what === 'done') this.stems.drop(id); });
@@ -649,22 +655,122 @@ export class Engine {
     for (const v of sess.voices) {
       if (sess.started.has(v) || sess.loading.has(v)) continue;
       if (v.end <= now || (sess.until != null && v.Ts >= sess.until)) { sess.started.add(v); continue; }
+      if (this.deckStemsOn(v.track.id) && v.Ts - now < 40) { sess.started.add(v); this.startChunks(sess, v, Math.max(sess.s, v.Ts)); continue; }
       if (v.Ts - now < 40) {  // pre-buffer well ahead of the window
         sess.loading.add(v);
         this.getBuffer(v.track.id).then(async buf => {
           const stems = sess.stemsFor.get(v) || await this.prepareStems(v, buf);
           if (this.session !== sess) return;
           sess.loading.delete(v); sess.started.add(v);
+          if (sess.chunks?.has(v)) return;      // switched to live stems while loading
           const startT = Math.max(sess.s, v.Ts, this.now() + 0.05);
           const stopT = sess.until != null ? Math.min(v.end, sess.until) : v.end;
           const toCtx = t => sess.t0 + (t - sess.s);
-          sess.nodes.push(...scheduleVoice(this.ctx, sess.bus, v, buf, { toCtx, startT, stopT, stems }));
+          const vbus = this.ctx.createGain(); vbus.connect(sess.bus);
+          const nodes = scheduleVoice(this.ctx, vbus, v, buf, { toCtx, startT, stopT, stems });
+          (sess.vbus ||= new Map()).set(v, { bus: vbus, nodes });
+          sess.nodes.push(...nodes);
         }).catch(err => {
           console.error(err);
           sess.loading.delete(v); sess.started.add(v);
         });
       }
     }
+    for (const [v, c] of sess.chunks || []) this.chunkTick(sess, v, c, now);
+  }
+
+  // ---------- live deck stems ----------
+  // A deck's stem levels (tap a stem pad to mute it). A song with levels set plays as four stems
+  // the whole way through, split a few seconds ahead in chunks that join seamlessly, each stem
+  // through a live volume, on top of any stem moves in its transitions.
+  deckStemsOn(id) { const l = this.deckStems.get(id); return !!l && Object.values(l).some(x => Math.abs(x - 1) > 1e-6); }
+  deckLevels(id) { return { drums: 1, bass: 1, vocals: 1, other: 1, ...(this.deckStems.get(id) || {}) }; }
+  clearDeckStems() { this.deckStems.clear(); }
+
+  setDeckStems(id, levels) {
+    this.deckStems.set(id, { ...this.deckLevels(id), ...levels });
+    const sess = this.session;
+    if (!sess || sess.preview) return;
+    const L = this.deckLevels(id), t = this.ctx.currentTime;
+    for (const v of sess.voices) {
+      if (v.track.id !== id) continue;
+      const c = sess.chunks?.get(v);
+      if (c) { Object.assign(c.live.levels, L); for (const k of STEMS) for (const g of c.live.nodes[k] || []) g.gain.setTargetAtTime(L[k], t, 0.012); continue; }
+      const now = this.now();
+      if (!this.deckStemsOn(id) || v.end <= now) continue;
+      if (sess.vbus?.has(v) && !sess.switching?.has(v)) this.switchToChunks(sess, v);
+    }
+  }
+
+  // A deck already playing as one piece: hand over to stems a moment from now.
+  async switchToChunks(sess, v) {
+    (sess.switching ||= new Set()).add(v);
+    try {
+      const buf = await this.getBuffer(v.track.id);
+      let tc = Math.max(v.Ts, this.now() + 0.25);
+      let span = await this.chunkSpan(v, buf, tc, this.chunkEnd(sess, v, tc));
+      if (this.session !== sess || sess.loop) return;
+      if (this.now() + 0.06 > tc) {                 // the split took longer than the lead: go again
+        tc = Math.max(v.Ts, this.now() + 0.15);
+        span = await this.chunkSpan(v, buf, tc, this.chunkEnd(sess, v, tc));
+        if (this.session !== sess || sess.loop || this.now() + 0.04 > tc) return;
+      }
+      const old = sess.vbus.get(v), at = sess.t0 + (tc - sess.s);
+      old.bus.gain.setValueAtTime(1, at); old.bus.gain.linearRampToValueAtTime(0, at + 0.012);
+      for (const n of old.nodes) { try { n.stop(at + 0.03); } catch (e) { /* not started */ } }
+      sess.vbus.delete(v);
+      const c = this.startChunks(sess, v, tc);
+      this.scheduleChunk(sess, v, c, buf, span, { fadeIn: at });
+    } finally { sess.switching.delete(v); }
+  }
+
+  startChunks(sess, v, from) {
+    const vbus = this.ctx.createGain(); vbus.connect(sess.bus);
+    const c = { next: from, loading: false, vbus, live: { levels: this.deckLevels(v.track.id), nodes: {} } };
+    (sess.chunks ||= new Map()).set(v, c);
+    return c;
+  }
+
+  // Chunks are ~8 s, but never end inside a transition window (so its effects stay whole).
+  chunkEnd(sess, v, a) {
+    const stop = sess.until != null ? Math.min(v.end, sess.until) : v.end;
+    let b = Math.min(stop, a + 8);
+    for (const seg of [v.in, v.out]) if (seg && seg.start < b && seg.start + seg.dur > b) b = Math.min(stop, seg.start + seg.dur);
+    return b;
+  }
+
+  async chunkSpan(v, buf, a, b) {
+    const sr = buf.sampleRate;
+    let lo = posAt(v, a), hi = posAt(v, b);
+    const seg = v.out;
+    if (seg?.loop && seg.start < b && seg.start + seg.dur > a) {
+      const pl = posAt(v, seg.start);
+      lo = Math.min(lo, pl); hi = Math.max(hi, pl + seg.dur * Math.max(1, rateAt(v, seg.start)) + 0.5);
+    }
+    const s0 = Math.max(0, Math.floor((Math.min(lo, hi) - 0.2) * sr)), s1 = Math.min(buf.length, Math.ceil((Math.max(lo, hi) + 0.3) * sr));
+    const st = await this.stems.get(this.ctx, v.track.id, buf, s0, s1);
+    return { a, b, s0: st.s0, s1: st.s1, bufs: st.bufs };
+  }
+
+  chunkTick(sess, v, c, now) {
+    const stop = sess.until != null ? Math.min(v.end, sess.until) : v.end;
+    if (c.loading || c.next >= stop - 0.01 || c.next - now > 15) return;
+    c.loading = true;
+    const a = c.next, b = this.chunkEnd(sess, v, a);
+    this.getBuffer(v.track.id).then(async buf => {
+      const span = await this.chunkSpan(v, buf, a, b);
+      if (this.session !== sess || sess.chunks?.get(v) !== c) return;
+      this.scheduleChunk(sess, v, c, buf, span);
+    }).catch(err => { console.error('Deck stems chunk failed', err); c.loading = false; c.next = b; });
+  }
+
+  scheduleChunk(sess, v, c, buf, span, { fadeIn = null } = {}) {
+    const toCtx = t => sess.t0 + (t - sess.s);
+    const startT = Math.max(span.a, this.now() + 0.03);      // a late chunk joins mid-way
+    if (fadeIn != null) { c.vbus.gain.setValueAtTime(0, fadeIn); c.vbus.gain.linearRampToValueAtTime(1, fadeIn + 0.012); }
+    const nodes = scheduleVoice(this.ctx, c.vbus, v, buf, { toCtx, startT, stopT: span.b, stems: [span], live: c.live });
+    sess.nodes.push(...nodes);
+    c.next = span.b; c.loading = false;
   }
 }
 
@@ -756,13 +862,24 @@ export function limiter(ctx) {
 
 // Render mix time [from, from + dur) offline. buffers: Map(trackId -> AudioBuffer).
 // stems: optional Map(voice -> regions with their split), as Engine.prepareStems gives.
-export async function renderOffline(voices, buffers, { from = 0, dur, sampleRate = 44100, useLimiter = false, stems = null } = {}) {
+// chunks: optional Map(voice -> { spans: [{a, b, s0, bufs}], levels }) to render a voice the way a
+// deck with live stem levels plays: one scheduleVoice per chunk, through live stem volumes.
+export async function renderOffline(voices, buffers, { from = 0, dur, sampleRate = 44100, useLimiter = false, stems = null, chunks = null } = {}) {
   const ctx = new OfflineAudioContext(2, Math.ceil(dur * sampleRate), sampleRate);
   const out = ctx.createGain();
   if (useLimiter) out.connect(limiter(ctx)).connect(ctx.destination); else out.connect(ctx.destination);
   const toCtx = t => t - from;
   for (const v of voices) {
     if (v.end <= from || v.Ts >= from + dur) continue;
+    const ch = chunks?.get(v);
+    if (ch) {
+      const live = { levels: { drums: 1, bass: 1, vocals: 1, other: 1, ...ch.levels }, nodes: {} };
+      for (const sp of ch.spans) {
+        const a = Math.max(from, sp.a), b = Math.min(from + dur, sp.b);
+        if (b > a) scheduleVoice(ctx, out, v, buffers.get(v.track.id), { toCtx, startT: a, stopT: b, stems: [sp], live });
+      }
+      continue;
+    }
     scheduleVoice(ctx, out, v, buffers.get(v.track.id), { toCtx, startT: Math.max(from, v.Ts), stopT: Math.min(v.end, from + dur), stems: stems?.get(v) || [] });
   }
   return ctx.startRendering();

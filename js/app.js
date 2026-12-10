@@ -47,7 +47,42 @@ const decks = new Decks(document.getElementById('decks'), {
   loopRange: () => engine.loopRange,
   getStemPeaks: id => engine.ai.peaks(id),
   keyOf: T => camelotOf(T) || '',
+  // tempo
+  canSync: (v, o) => gridOk(v.track) && gridOk(o.track),
+  isSynced: (v, o) => { const q = playBpm(v.track) / playBpm(o.track); return [0.5, 1, 2].some(k => Math.abs(q / k - 1) < 0.001); },
+  sync: (v, o) => {
+    if (S.mix.sync?.on) S.mix.sync.bpm = Math.round(playBpm(o.track) * 10) / 10;
+    else { S.mix.tempo = S.mix.tempo || {}; S.mix.tempo[v.track.id] = Math.round(v.track.bpm * clampRho(pickRate(playBpm(o.track), v.track.bpm).r) * 100) / 100; }
+    applyTempo(); deckTempoChanged();
+    toast(`${v.track.name} now plays at ${playBpm(v.track).toFixed(1)} BPM, in time with ${o.track.name}.`);
+  },
+  nudge: (v, d) => {
+    if (S.mix.sync?.on) S.mix.sync.bpm = Math.round((syncBpm() + d) * 10) / 10;
+    else { S.mix.tempo = S.mix.tempo || {}; S.mix.tempo[v.track.id] = Math.round(v.track.bpm * clampRho((playBpm(v.track) + d) / v.track.bpm) * 100) / 100; }
+    applyTempo(); deckTempoChanged();
+  },
+  autoSyncOn: () => !!S.mix.sync?.on,
+  autoSync: (on, cur) => {
+    S.mix.sync = { on, bpm: on && cur ? Math.round(playBpm(cur.track) * 10) / 10 : (S.mix.sync?.bpm || syncBpm()) };
+    applyTempo(); deckTempoChanged();
+    if (on) toast(`Auto sync on: every song follows ${syncBpm().toFixed(1)} BPM, key unchanged.`);
+  },
+  // stems
+  stemLevels: v => engine.deckLevels(v.track.id),
+  setStems: (v, levels) => {
+    engine.setDeckStems(v.track.id, levels);
+    if (engine.ai.enabled) engine.ai.want([v.track], x => engine.getBuffer(x), { front: true });
+  },
+  stemQuality: v => {
+    const st = engine.ai.status(v.track.id);
+    if (st?.state === 'done') return 'AI stems';
+    if (st?.state === 'working') return `Quick split · AI ${Math.round(100 * (st.progress || 0))}%`;
+    return engine.ai.enabled ? 'Quick split · AI queued' : 'Quick split';
+  },
 });
+// Tempo taps on the decks restart playback from the same spot; wait for a pause in the taps.
+let deckTempoTimer = 0;
+function deckTempoChanged() { renderStrip(); clearTimeout(deckTempoTimer); deckTempoTimer = setTimeout(tempoChanged, 350); }
 
 // Find music (Audius) state: results, per-track download status, and the listen-before-adding player.
 const F = { results: [], busy: new Map(), ctl: null, preview: null, previewId: null, lastQuery: null };
@@ -1002,6 +1037,7 @@ async function startMix(from = 0, voices = null) {
 function splitStatus(st) { $('#nowPlaying').textContent = st === 'stems' ? 'Splitting stems…' : ''; }
 function stopAll() {
   engine.stop();
+  engine.clearDeckStems();
   if (F.previewId) { findAudio.pause(); F.previewId = null; renderFind(); }
   const wasLib = S.play?.kind === 'lib';
   S.play = null;

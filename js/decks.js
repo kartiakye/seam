@@ -4,12 +4,17 @@
 // or, once a song has AI stems, by stem. Beat and bar lines from each song's grid scroll with it,
 // so you can see two beat-matched songs lock together through a transition. The mix window,
 // any live loop and a bar.beat counter are drawn on top.
+//
+// Each deck also has: SYNC (match this song's tempo to the other deck's, key kept), tempo nudge,
+// live loops, and four stem pads (tap to mute, drag across to set a level; Acapella and
+// Instrumental shortcuts). Stem levels can be set on the next song before it comes in.
 import { PEAK_RATE } from './analysis.js';
 import { posAt, rateAt } from './timeline.js';
 
 const BAND_RGB = { low: [255, 58, 72], mid: [70, 255, 120], high: [80, 150, 255] };
 const STEM_RGB = { bass: [255, 64, 84], drums: [255, 214, 92], vocals: [86, 255, 150], other: [96, 156, 255] };
 export const LOOP_SIZES = [1, 2, 4, 8, 16];
+const PADS = [['drums', 'Drums'], ['bass', 'Bass'], ['vocals', 'Vocals'], ['other', 'Other']];
 const ZOOMS = [6, 10, 16];       // seconds of mix shown across a deck
 
 const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -29,8 +34,11 @@ export class Decks {
     bar.innerHTML = `<span class="muted">Decks</span>
       <span class="seg" role="group" aria-label="Waveform colours"><button data-view="colour" class="on" title="Colour by frequency: bass red, mids green, highs blue">Frequency</button><button data-view="stems" title="Colour by stem once a song has AI stems: drums yellow, bass red, vocals green, other blue">Stems</button></span>
       <span class="spacer"></span>
+      <label class="switch autosync" title="Every next song follows the tempo of the song playing now (half or double time where closer). Key unchanged."><input type="checkbox" data-autosync><span></span>Auto sync</label>
       <button data-zoom="-1" title="Zoom out" aria-label="Zoom out">−</button><button data-zoom="1" title="Zoom in" aria-label="Zoom in">+</button>`;
     root.appendChild(bar);
+    this.bar = bar;
+    bar.querySelector('[data-autosync]').addEventListener('change', e => this.hooks.autoSync(e.target.checked, this.current));
     bar.addEventListener('click', e => {
       const v = e.target.closest('[data-view]')?.dataset.view;
       if (v) { this.view = v; for (const b of bar.querySelectorAll('[data-view]')) b.classList.toggle('on', b.dataset.view === v); }
@@ -46,15 +54,65 @@ export class Decks {
     el.className = `deck d${i + 1}`;
     el.innerHTML = `<div class="dhead"><span class="dnum">${i + 1}</span><span class="dtitle"></span><span class="dbeats" aria-hidden="true"><i></i><i></i><i></i><i></i></span><span class="dinfo"></span></div>
       <div class="dwave"><canvas></canvas></div>
-      <div class="dctl"><span class="muted">Loop</span>${LOOP_SIZES.map(b => `<button data-loop="${b}" title="Loop ${b} beat${b > 1 ? 's' : ''} from the next beat">${b}</button>`).join('')}<button data-exit title="Leave the loop at the end of this pass and carry on" hidden>Exit loop</button><span class="dmsg muted"></span></div>`;
+      <div class="dctl">
+        <button data-sync class="sync" title="Match this song's tempo to the other deck (half or double time where closer). Key unchanged.">SYNC</button>
+        <span class="nudge"><button data-nudge="-0.5" title="Slow this song down 0.5 BPM" aria-label="Slower">−</button><button data-nudge="0.5" title="Speed this song up 0.5 BPM" aria-label="Faster">+</button></span>
+        <span class="sep"></span>
+        <span class="muted">Loop</span>${LOOP_SIZES.map(b => `<button data-loop="${b}" title="Loop ${b} beat${b > 1 ? 's' : ''} from the next beat">${b}</button>`).join('')}<button data-exit title="Leave the loop at the end of this pass and carry on" hidden>Exit loop</button><span class="dmsg muted"></span>
+      </div>
+      <div class="dstems">
+        ${PADS.map(([k, l]) => `<button class="pad p-${k}" data-pad="${k}" title="${l}: tap to mute or unmute, drag across to set its level"><span class="lvl"></span><b>${l}</b><i></i></button>`).join('')}
+        <span class="quick"><button data-q="acapella" title="Vocals only">Acapella</button><button data-q="instr" title="Everything but the vocals">Instr.</button><button data-q="all" title="All stems back up">All</button></span>
+        <span class="sq muted"></span>
+      </div>`;
     this.root.appendChild(el);
-    const d = { i, el, cv: el.querySelector('canvas'), title: el.querySelector('.dtitle'), info: el.querySelector('.dinfo'), beats: [...el.querySelectorAll('.dbeats i')], ctl: el.querySelector('.dctl'), msg: el.querySelector('.dmsg'), v: null, dirtySize: true, img: null };
+    const d = { i, el, cv: el.querySelector('canvas'), title: el.querySelector('.dtitle'), info: el.querySelector('.dinfo'), beats: [...el.querySelectorAll('.dbeats i')], ctl: el.querySelector('.dctl'), msg: el.querySelector('.dmsg'), stems: el.querySelector('.dstems'), sq: el.querySelector('.sq'), v: null, dirtySize: true, img: null, other: null };
+    this.wirePads(d);
     d.ctl.addEventListener('click', async e => {
+      if (e.target.closest('[data-sync]') && d.v && d.other) { this.hooks.sync(d.v, d.other); return; }
+      const nz = e.target.closest('[data-nudge]');
+      if (nz && d.v) { this.hooks.nudge(d.v, Number(nz.dataset.nudge)); return; }
       const b = e.target.closest('[data-loop]');
       if (b && d.v) { const r = await this.hooks.onLoop(d.v, Number(b.dataset.loop)); d.msg.textContent = r?.ok ? '' : (r?.why || ''); }
       if (e.target.closest('[data-exit]')) this.hooks.onExit();
     });
     return d;
+  }
+
+  // Stem pads: tap toggles mute (back to the level it had), drag across sets the level.
+  wirePads(d) {
+    let drag = null;
+    const levelAt = (pad, x) => { const r = pad.getBoundingClientRect(); return Math.max(0, Math.min(1, (x - r.left) / r.width)); };
+    d.stems.addEventListener('pointerdown', e => {
+      const pad = e.target.closest('[data-pad]');
+      if (!pad || !d.v) return;
+      drag = { pad, k: pad.dataset.pad, x: e.clientX, moved: false };
+      pad.setPointerCapture?.(e.pointerId);
+    });
+    d.stems.addEventListener('pointermove', e => {
+      if (!drag || !d.v) return;
+      if (!drag.moved && Math.abs(e.clientX - drag.x) < 8) return;
+      drag.moved = true;
+      this.hooks.setStems(d.v, { [drag.k]: levelAt(drag.pad, e.clientX) });
+    });
+    const end = () => {
+      if (!drag || !d.v) { drag = null; return; }
+      if (!drag.moved) {
+        const L = this.hooks.stemLevels(d.v), k = drag.k;
+        d.keep = d.keep || {};
+        if (L[k] > 0.02) { d.keep[k] = L[k]; this.hooks.setStems(d.v, { [k]: 0 }); }
+        else this.hooks.setStems(d.v, { [k]: d.keep[k] || 1 });
+      }
+      drag = null;
+    };
+    d.stems.addEventListener('pointerup', end);
+    d.stems.addEventListener('pointercancel', () => { drag = null; });
+    d.stems.addEventListener('click', e => {
+      const q = e.target.closest('[data-q]')?.dataset.q;
+      if (!q || !d.v) return;
+      const set = q === 'acapella' ? { drums: 0, bass: 0, vocals: 1, other: 0 } : q === 'instr' ? { drums: 1, bass: 1, vocals: 0, other: 1 } : { drums: 1, bass: 1, vocals: 1, other: 1 };
+      this.hooks.setStems(d.v, set);
+    });
   }
 
   refreshPeaks() { for (const [k, v] of this.stemPeaks) if (!v) this.stemPeaks.delete(k); }
@@ -77,6 +135,10 @@ export class Decks {
     const L = this.hooks.looping();
     for (const d of this.decks) d.v = null;
     for (const v of show) this.decks[voices.indexOf(v) % 2].v = v;
+    for (const d of this.decks) d.other = this.decks[1 - d.i].v;
+    this.current = show[0] || null;
+    const as = this.bar.querySelector('[data-autosync]');
+    if (as.checked !== this.hooks.autoSyncOn()) as.checked = this.hooks.autoSyncOn();
     for (const d of this.decks) this.drawDeck(d, now, voices, L, loopsAllowed);
   }
 
@@ -94,7 +156,8 @@ export class Decks {
     if (!v) {
       g.clearRect(0, 0, W, H);
       d.title.textContent = 'Empty'; d.info.textContent = ''; d.beats.forEach(b => b.className = '');
-      for (const b of d.ctl.querySelectorAll('button')) b.disabled = true;
+      for (const b of d.el.querySelectorAll('.dctl button, .dstems button')) b.disabled = true;
+      d.sq.textContent = '';
       return;
     }
     const T = v.track;
@@ -208,6 +271,31 @@ export class Decks {
       b.disabled = !loopsAllowed || !(alone || mine) || (L && !mine);
       b.classList.toggle('on', !!(mine && Number(b.dataset.loop) === L.beats));
     }
+    // sync + nudge
+    const sb = d.ctl.querySelector('[data-sync]');
+    sb.disabled = !d.other || !this.hooks.canSync(v, d.other);
+    sb.classList.toggle('on', !!d.other && this.hooks.isSynced(v, d.other));
+    for (const b of d.ctl.querySelectorAll('[data-nudge]')) b.disabled = !this.hooks.canSync(v, v);
+    // stem pads
+    const SL = this.hooks.stemLevels(v);
+    for (const b of d.stems.querySelectorAll('[data-pad]')) {
+      const lv = SL[b.dataset.pad];
+      b.disabled = false;
+      b.classList.toggle('off', lv <= 0.02);
+      const w = `${Math.round(lv * 100)}%`;
+      const bar = b.querySelector('.lvl');
+      if (bar.style.width !== w) bar.style.width = w;
+      const t = lv <= 0.02 ? 'off' : lv >= 0.98 ? '' : `${Math.round(lv * 100)}%`;
+      const ii = b.querySelector('i');
+      if (ii.textContent !== t) ii.textContent = t;
+    }
+    for (const b of d.stems.querySelectorAll('[data-q]')) b.disabled = false;
+    const qa = Object.values(SL).every(x => x > 0.98);
+    d.stems.querySelector('[data-q="all"]').classList.toggle('on', qa);
+    d.stems.querySelector('[data-q="acapella"]').classList.toggle('on', SL.vocals > 0.98 && SL.drums < 0.02 && SL.bass < 0.02 && SL.other < 0.02);
+    d.stems.querySelector('[data-q="instr"]').classList.toggle('on', SL.vocals < 0.02 && SL.drums > 0.98 && SL.bass > 0.98 && SL.other > 0.98);
+    const sq = this.hooks.stemQuality(v);
+    if (d.sq.textContent !== sq) d.sq.textContent = sq;
     const ex = d.ctl.querySelector('[data-exit]');
     ex.hidden = !mine; ex.disabled = !!L?.exiting; ex.textContent = L?.exiting && mine ? 'Leaving…' : 'Exit loop';
   }
