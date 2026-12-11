@@ -407,6 +407,80 @@ export function phraseOffset(T) {
   return best;
 }
 
+// ---------- 32-bar phrases ----------
+// Pop and dance music is built in 32-bar phrases (made of 8- and 16-bar halves). Which bar they
+// start on is the 4-bar phrase offset plus whichever multiple of 4 makes the phrase starts line
+// up with the biggest changes in sound (a new section), with the 16-bar halves counting a bit.
+const p32Cache = new WeakMap();
+export function phrase32(T) {
+  const hit = p32Cache.get(T);
+  if (hit && hit.bars === T.bars) return hit.o;
+  const n = T.bars?.energy?.length || 0, po = phraseOffset(T);
+  let best = po, bs = -Infinity;
+  for (let o = po; o < po + 32; o += 4) {
+    let sc = 0, c = 0;
+    for (let b = o; b < n - 2; b += 16) { if (b >= 2) { sc += soundChange(T, b) * ((b - o) % 32 === 0 ? 1 : 0.5); c++; } }
+    sc = c ? sc / c : 0;
+    if (sc > bs + 1e-9) { bs = sc; best = o; }
+  }
+  best = best % 32;
+  p32Cache.set(T, { bars: T.bars, o: best });
+  return best;
+}
+
+// The AI DJ's mix points: A's window is the last bars of one of its 32-bar phrases, B comes in
+// on beat 1 of its first phrase, so when A's phrase ends, B's second phrase begins. The window is
+// 16 bars (32 when both sides are instrumental and B's intro is long). Each option is scored with
+// the AI DJ Mixing System research factors (vocals, energy, key, tempo, where in the song).
+export function phraseCandidates(A, B, { max = 6 } = {}) {
+  const m = beatMatchable(A, B);
+  if (!m.ok || !A.bars || !B.bars) return [];
+  const SA = structure(A), SB = structure(B);
+  const nA = A.bars.energy.length, nB = B.bars.energy.length;
+  const oA = phrase32(A), oB = phrase32(B);
+  const mA = musicBars(A), mB = musicBars(B);
+  const lastExit = Math.min(nA, mA.last + 2);
+  const dKey = camelotDistance(camelotOf(A), camelotOf(B)), ks = keyScore(dKey);
+  const bpmGap = Math.abs(A.bpm - B.bpm);
+  const bodyA = bodyEnergy(A), bodyB = bodyEnergy(B);
+  // B's first phrase: the first phrase start (on its 16-bar grid) at or just before the music starts
+  let j = oB % 16;
+  while (j + 16 <= mB.first) j += 16;
+  if (j > mB.first + 2) j = Math.max(0, j - 16);
+  const barB = 240 / B.bpm;
+  const firstB = Math.max(1, Math.round(8 / barB));
+  const out = [];
+  for (let k = oA + 32; k <= lastExit; k += 32) {
+    for (const L of [16, 32]) {
+      const s = k - L;
+      if (s < 8 || j + L > nB || A.firstBeat + k * 240 / A.bpm > A.duration + 0.5) continue;
+      const vocA = share(SA, s, k, x => x.vocal) > 0.3, vocB = share(SB, j, j + Math.min(L, firstB * 2), x => x.vocal) > 0.3;
+      const notes = [`A's 32-bar phrase ends at bar ${k}`, `B's first phrase from bar ${j}`];
+      let score = 50;
+      if (vocA && vocB) { score -= 20; notes.push('vocals overlap'); } else if (!vocA && !vocB) { score += 15; notes.push('clean instrumental blend'); } else if (!vocA) score += 10;
+      if (ks >= 1) score += 10; else if (ks < 0) { score -= 10; notes.push(`keys clash (${camelotOf(A)}→${camelotOf(B)})`); }
+      if (bpmGap < 5) score += 5; else if (bpmGap > 20) score -= 5;
+      const eA = mean(A.bars.energy, s, k), eB = mean(B.bars.energy, j, j + L);
+      if (eA < 0.4 * bodyA) score -= 8;
+      if (eB < 0.15 * bodyB) score -= 10;
+      // a 32-bar window only when it stays clean all the way: both instrumental, B's intro long and calm
+      if (L === 32) { if (vocA || vocB || share(SB, j, j + 32, x => x.label === 'drop') > 0.2) continue; score += 3; }
+      // where DJs leave a song: well into it, in its second half (their 51-72%, up to the outro)
+      const pos = k / nA;
+      score += pos >= 0.55 && pos <= 0.9 ? 8 : -Math.min(15, 50 * (pos < 0.55 ? 0.55 - pos : pos - 0.9));
+      // the phrase after k in A is a new part (a chorus ending into something else): better
+      score += Math.min(6, 12 * soundChange(A, k));
+      const nextB = SB.find(x => x.start >= j + L);
+      const c = { s, k, j, L, dKey, vocA, vocB, building: false, type: 'phrase', notes, aSec: sectionAt(SA, s).label, bSec: sectionAt(SB, j).label, nextB: nextB?.label || null,
+        rise: r2(mean(B.bars.energy, j + L, j + L + 8) - mean(A.bars.energy, s - 4, s)), score: Math.round(Math.max(0, Math.min(100, score))), research: true, phrase: true, loop: false };
+      c.technique = cleanTechnique(c);
+      out.push(c);
+    }
+  }
+  out.sort((x, y) => y.score - x.score || y.L - x.L);
+  return out.slice(0, max);
+}
+
 // Bars where a chorus ends (the loud part of the song, with its bass in), each moved onto the
 // phrase boundary nearby where the sound changes most. That bar is beat 1 of the next phrase.
 export function chorusEnds(T, S = structure(T), po = phraseOffset(T)) {
@@ -557,7 +631,7 @@ export function toTransition(A, B, c, technique, why, by, style = null, chosen =
   const ex = technique === 'mine' && style ? chosen || nearest(style, c, A.bars.energy.length, B.bars.energy.length, A, B) : null;
   markUsed(style, ex);
   const p = presetByKey(technique) || presetByKey('smooth');
-  const L = ex ? c.L : c.dKey >= 3 || technique === 'drop' ? Math.min(c.L, technique === 'drop' ? 8 : 4) : c.L;
+  const L = ex || c.phrase ? c.L : c.dKey >= 3 || technique === 'drop' ? Math.min(c.L, technique === 'drop' ? 8 : 4) : c.L;
   const s = c.k - L;
   const dj = { by, why: String(why || '').slice(0, 200) };
   if (ex) dj.like = `${ex.a} → ${ex.b}`.slice(0, 120);
@@ -609,6 +683,7 @@ function unmatched(A, B, technique = 'stemHandover', why, by = 'rules', style = 
 
 const short = n => n.split(' - ').pop().slice(0, 30);
 function ruleWhy(c, ex) {
+  if (c.phrase) return `${c.notes[0]}; ${c.notes[1]}: ${c.L} bars (score ${c.score}/100${c.notes.length > 2 ? '; ' + c.notes.slice(2).join(', ') : ''}). ${TECHNIQUES[c.technique].split(':')[0]}.`;
   if (c.research) return `${c.notes[0]}: ${c.L} bars into B's ${c.bSec} (score ${c.score}/100${c.notes.length > 1 ? '; ' + c.notes.slice(1).join(', ') : ''}). ${TECHNIQUES[c.technique].split(':')[0]}.`;
   const parts = [`Mix ${c.L} bars from A's ${c.aSec} into B's ${c.bSec}`];
   if (c.notes.length) parts.push(c.notes.join(', '));
@@ -622,7 +697,8 @@ export function rulePlan(pairs, style = null, { radio = false } = {}) {
   style?.used?.clear(); // variety is counted per playlist
   return pairs.map(({ A, B }) => {
     const research = !style && !radio;
-    const cs = research ? researchCandidates(A, B, { max: 1 }) : candidates(A, B, { max: 1, style, radio });
+    let cs = research ? phraseCandidates(A, B, { max: 1 }) : candidates(A, B, { max: 1, style, radio });
+    if (research && !cs.length) cs = researchCandidates(A, B, { max: 1 });
     if (!cs.length) return research ? researchFade(A, B) : unmatched(A, B, 'stemHandover', '', 'rules', style);
     const c = cs[0];
     const ex = c.technique === 'mine' && style ? nearest(style, c, A.bars.energy.length, B.bars.energy.length, A, B) : null;
@@ -674,7 +750,7 @@ Reply with only a JSON array, one object per pair in order: {"i": pair index, "o
 // Ask Claude to choose. Falls back to the rules for any pair it gets wrong or if it isn't there.
 export async function planMix(pairs, { sample = null, signal, onStatus = () => {}, style = null, radio = false } = {}) {
   const research = !style && !radio;
-  const cands = pairs.map(({ A, B }) => (research ? researchCandidates(A, B) : candidates(A, B, { style, radio })));
+  const cands = pairs.map(({ A, B }) => (research ? (phraseCandidates(A, B).length ? phraseCandidates(A, B) : researchCandidates(A, B)) : candidates(A, B, { style, radio })));
   const rules = rulePlan(pairs, style, { radio });
   if (!sample || !pairs.length) return { plan: rules, by: 'rules', note: sample ? '' : 'no-ai' };
   onStatus('thinking');
