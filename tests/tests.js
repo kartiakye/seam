@@ -4,7 +4,7 @@ import { analyze, keyFromSamples, camelot, loudness, fft, GRID_OK } from '../js/
 import { renderOffline, loopBuffer, TARGET_LUFS, stemRegions } from '../js/engine.js';
 import { splitRegion, regionSlice, STEMS } from '../js/stems.js';
 import { AiStems, stemPeaks } from '../js/aistems.js';
-import { matchSet, splitRequest, energyArc, songEnergy } from '../js/setbuilder.js';
+import { matchSet, splitRequest, energyArc, songEnergy, pairMode } from '../js/setbuilder.js';
 import { parseLrc, sectionsFromLines, queriesFor } from '../js/lyricsmap.js';
 import { alignBeats } from '../js/auto.js';
 import { radioTransition, vocalBarsFrom } from '../js/dj.js';
@@ -759,7 +759,8 @@ await test('Build a set: plain English picks songs from the library in order', a
   const lib = ['Why This Kolaveri Di - 3 Movie Song Lyrics', 'Bhaag D.K. Bose - Ram Sampath (Lyrics) 7clouds Hindi', 'Kajra Re Full Song Bunty Aur Babli', '@user – Taylor Swift - Cruel Summer (Official Audio) [ic8j13piAhQ]', 'Tems - Love Me JeJe (Lyrics)'].map((name, i) => ({ id: 'L' + i, name }));
   const m = matchSet('start with love me jeje, then cruel sumer -> dk bose, kajra re and finally something by drake', lib);
   const got = m.map(x => x.T ? x.T.id : null).join(',');
-  return { ok: got === 'L4,L3,L1,L2,' && splitRequest('tum hi ho, then levels and finally believer').length === 3, detail: m.map(x => `${x.q} → ${x.T ? x.T.name.slice(0, 22) : '(none)'}`).join('; ') };
+  const px = matchSet('kajra re x dk bose', lib).map(x => x.T?.id).join(','), pm = pairMode('kajra re x dk bose'), pi = pairMode('love story into kolaveri');
+  return { ok: got === 'L4,L3,L1,L2,' && splitRequest('tum hi ho, then levels and finally believer').length === 3 && px === 'L2,L1' && pm && !pm.fixed && pi?.fixed && !pairMode('kolaveri'), detail: m.map(x => `${x.q} → ${x.T ? x.T.name.slice(0, 22) : '(none)'}`).join('; ') };
 });
 
 await test('Energy arc: builds to the most energetic songs in the middle', async () => {
