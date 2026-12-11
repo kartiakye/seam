@@ -559,6 +559,69 @@ export function cuePoints(T) {
   return out;
 }
 
+// ---------- song map: numbered sections with start and end cues ----------
+// The parts from cuePoints(), numbered (Verse 1, Chorus 2, ...), each with its end, and each
+// boundary pulled onto the song's 8-bar grid (from its 32-bar phrases) when a change in sound is
+// nearly as strong there, since songs are written in 8-bar blocks. Re-found when the vocal bars
+// from the AI vocal stem arrive. Markers: a start cue for every part, and an end cue for the
+// intro and each chorus (where DJs mix in and out).
+const SEC_ABBR = { Intro: 'Intro', Verse: 'Verse', Chorus: 'Chorus', Drop: 'Drop', Bridge: 'Bridge', Instrumental: 'Break', Outro: 'Outro' };
+const mapCache = new WeakMap();
+export function songMap(T) {
+  if (!T?.bars?.energy?.length || !(T.bpm > 0)) return { sections: [], markers: [] };
+  const key = `${T.bpm}|${T.firstBeat}|${T.vocalBars ? T.vocalBars.length + ':' + T.vocalBars[0] : ''}|${T.lyricMap ? T.lyricMap.source?.id + ':' + T.lyricMap.source?.offset : ''}`;
+  const hit = mapCache.get(T);
+  if (hit && hit.key === key && hit.bars === T.bars) return hit.out;
+  const n = T.bars.energy.length, bar = 240 / T.bpm, o32 = phrase32(T);
+  const cues = cuePoints(T);
+  const snap = b => {
+    if (b <= 0) return 0;
+    const g = Math.round((b - o32) / 8) * 8 + o32;
+    if (g === b || Math.abs(g - b) > 2 || g <= 0 || g >= n) return b;
+    return soundChange(T, g) >= 0.75 * soundChange(T, b) ? g : b;
+  };
+  let starts;
+  if (T.lyricMap?.sections?.length) {
+    // sections from the synced lyrics (when each line is sung, which lines repeat), each start
+    // moved onto the downbeat nearby where the band changes most (lyrics start on a pickup or
+    // just after the bar line)
+    const near = t => {
+      const b0 = Math.round((t - T.firstBeat) / bar);
+      let best = b0, bd = -Infinity;
+      for (let b = b0 - 2; b <= b0 + 1; b++) {
+        if (b < 0 || b >= n) continue;
+        const d = soundChange(T, b) + ((b - o32) % 8 === 0 ? 0.04 : (b - o32) % 4 === 0 ? 0.02 : 0) - 0.015 * Math.abs(b - b0);
+        if (d > bd) { bd = d; best = b; }
+      }
+      return Math.max(0, best);
+    };
+    starts = T.lyricMap.sections.map((x, i) => ({ label: x.type, bar: i === 0 ? 0 : near(x.start) }))
+      .filter((x, i, a) => i === 0 || x.bar > a[i - 1].bar);
+  } else starts = cues.map(c => ({ label: c.label, bar: snap(c.bar) }));
+  if (starts.length && starts[0].bar > 0 && starts[0].label !== 'Intro') starts.unshift({ label: 'Intro', bar: 0 });
+  const count = {};
+  const sections = [];
+  starts.forEach((c, i) => {
+    const end = i + 1 < starts.length ? starts[i + 1].bar : n;
+    if (end <= c.bar) return;
+    const base = SEC_ABBR[c.label] || c.label;
+    count[base] = (count[base] || 0) + 1;
+    sections.push({ type: c.label, label: base, n: count[base], startBar: c.bar, endBar: end,
+      start: Math.max(0, T.firstBeat + c.bar * bar), end: Math.min(T.duration, T.firstBeat + end * bar), color: CUE_COLORS[c.label] || '#ccc' });
+  });
+  // numbers only where a part comes back (Verse 1, Verse 2); a single Intro/Outro/Bridge stays plain
+  for (const x of sections) if (count[x.label] > 1) x.name = `${x.label} ${x.n}`; else x.name = x.label;
+  const markers = [];
+  for (const x of sections) {
+    markers.push({ time: x.start, bar: x.startBar, label: x.name, color: x.color, kind: 'start' });
+    if (x.type === 'Intro' || x.type === 'Chorus' || x.type === 'Drop')
+      markers.push({ time: x.end, bar: x.endBar, label: `${x.name} end`, color: x.color, kind: 'end' });
+  }
+  const out = { sections, markers };
+  mapCache.set(T, { key, bars: T.bars, out });
+  return out;
+}
+
 // Bar where B's first verse starts: the first vocal section after the opening one, snapped to the
 // bar nearby where the sound changes most. Falls back to the end of the intro.
 export function firstVerse(B, SB = structure(B), first = 0) {

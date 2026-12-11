@@ -213,6 +213,13 @@ export class Decks {
       if (t != null) this.hooks.tapAt(t);
     });
     o.cv.addEventListener('pointercancel', () => { g = null; });
+    o.cv.addEventListener('mousemove', e => {
+      const v = d.v, r = o.cv.getBoundingClientRect();
+      if (!v || !r.width) return;
+      const t = (e.clientX - r.left) / r.width * v.track.duration;
+      const x = this.hooks.songMap?.(v.track)?.sections?.find(s => t >= s.start && t < s.end);
+      o.cv.title = x ? `${x.name}: ${mmss(x.start)}–${mmss(x.end)} (bars ${x.startBar + 1}–${x.endBar})` : '';
+    });
   }
 
   drawOverview(o, d, now) {
@@ -256,6 +263,35 @@ export class Decks {
       const xa = X(posAt(v, seg.start)), xb = X(posAt(v, seg.start + seg.dur));
       g.fillStyle = 'rgba(255, 211, 110, 0.25)'; g.fillRect(xa, 0, Math.max(2, xb - xa), H);
       g.fillStyle = '#ffd36e'; g.fillRect(xa, 0, dpr, H); g.fillRect(xb - dpr, 0, dpr, H);
+    }
+    // the song map: a coloured band per part along the bottom, a line and a name at each part's
+    // start, a tick at the end of the intro and of each chorus
+    const map = this.hooks.songMap?.(T);
+    if (map?.sections?.length) {
+      const bh = Math.max(3, Math.round(4 * dpr));
+      g.font = `700 ${Math.max(9, Math.round(H * 0.34))}px system-ui, sans-serif`;
+      g.textBaseline = 'top';
+      map.sections.forEach((x, i) => {
+        const xa = X(x.start), xb = X(x.end);
+        g.fillStyle = x.color; g.globalAlpha = 0.9;
+        g.fillRect(xa, H - bh, Math.max(1, xb - xa - dpr), bh);
+        g.globalAlpha = 1;
+        g.fillRect(Math.round(xa), 0, Math.max(1, dpr), H);
+        // the name, if it fits before the next part
+        const label = x.name, tw = g.measureText(label).width;
+        if (xb - xa > tw + 6 * dpr) {
+          g.fillStyle = 'rgba(11,12,16,0.65)'; g.fillRect(xa + dpr, dpr, tw + 4 * dpr, Math.round(H * 0.42));
+          g.fillStyle = x.color; g.fillText(label, xa + 3 * dpr, 2 * dpr);
+        } else if (xb - xa > 10 * dpr) {
+          const short = label.replace(/^(Verse|Chorus|Bridge|Break|Intro|Outro|Drop)\s?/, (m0, w) => w[0]).replace(/\s/g, '');
+          g.fillStyle = x.color; g.fillText(short, xa + 2 * dpr, 2 * dpr);
+        }
+      });
+      for (const m of map.markers) if (m.kind === 'end') {
+        const xe = X(m.time); g.fillStyle = m.color;
+        g.beginPath(); g.moveTo(xe, H - bh); g.lineTo(xe - 4 * dpr, H - bh - 5 * dpr); g.lineTo(xe, H - bh - 5 * dpr); g.fill();
+      }
+      g.textBaseline = 'alphabetic';
     }
     const pNow = posAt(v, Math.max(v.Ts, Math.min(v.end, now)));
     g.fillStyle = '#fff'; g.fillRect(Math.round(X(pNow)) - dpr, 0, 2 * dpr, H);
@@ -476,6 +512,24 @@ export class Decks {
         const hh = bar ? H : H * 0.22;
         g.fillRect(x, 0, Math.max(1, dpr * (bar ? 1.5 : 1)), hh * (bar ? 1 : 1)); if (!bar) g.fillRect(x, H - hh, Math.max(1, dpr), hh);
         if (bar && k >= 0) { g.fillStyle = 'rgba(255,255,255,0.7)'; g.fillText(String(k / 4 + 1), x + 3 * dpr, 10 * dpr); }
+      }
+    }
+    // song-map cue points: a coloured flag at each part's start (and the intro's/choruses' ends)
+    const map = this.hooks.songMap?.(T);
+    if (map?.markers?.length) {
+      g.font = `600 ${10 * dpr}px system-ui, sans-serif`;
+      for (const m of map.markers) {
+        const x = Math.round(X(m.time));
+        if (x < -200 * dpr || x > W + 2) continue;
+        g.fillStyle = m.color;
+        g.globalAlpha = m.kind === 'end' ? 0.7 : 1;
+        g.fillRect(x - (m.kind === 'end' ? dpr : 0), 0, 2 * dpr, H);
+        const tw = g.measureText(m.label).width + 8 * dpr, y = m.kind === 'end' ? H - 15 * dpr : 13 * dpr;
+        const tx = m.kind === 'end' ? x - tw - 1 * dpr : x + 2 * dpr;
+        g.fillRect(tx, y, tw, 14 * dpr);
+        g.globalAlpha = 1;
+        g.fillStyle = '#0b0c10';
+        g.fillText(m.label, tx + 4 * dpr, y + 10.5 * dpr);
       }
     }
     // playhead

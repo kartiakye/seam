@@ -8,7 +8,8 @@ import {
 } from './curves.js';
 import { buildTimeline, transitionTiming, beatMatchable, gridOk, mixGridOk, MAX_TEMPO, syncRate, rhoOf, pickRate, posAt, timeAtPos } from './timeline.js';
 import { autoTransition, smartReorder, camelotOf, PLACEMENT_V } from './auto.js';
-import { planMix, radioTransition, vocalBarsFrom } from './dj.js';
+import { planMix, radioTransition, vocalBarsFrom, songMap } from './dj.js';
+import { lyricSections } from './lyricsmap.js';
 import { matchSet, energyArc } from './setbuilder.js';
 import { collectExamples, learnStyle, save as saveStyle, forget as forgetStyle, isMine, exampleOf, pin as pinStyle } from './style.js';
 import { STEMS, STEM_LABELS } from './stems.js';
@@ -51,6 +52,7 @@ const decks = new Decks(document.getElementById('decks'), {
   // tempo
   canSync: (v, o) => mixGridOk(v.track) && mixGridOk(o.track) && Math.abs(pickRate(playBpm(o.track), v.track.bpm).r - 1) <= MAX_TEMPO + 1e-9,
   gridOk: T => mixGridOk(T),
+  songMap: T => songMap(T),
   syncBlock: (v, o) => {
     const bad = [v.track, o.track].filter(T => !mixGridOk(T));
     if (bad.length) return `Can't sync: ${bad.map(T => T.name).join(' and ')} ${bad.length > 1 ? 'have' : 'has'} no clear beat to lock to.`;
@@ -325,7 +327,8 @@ async function addFiles(files, meta = null) {
       S.tracks.set(id, T);
       engine.cacheBuffer(id, buf);
       added.push(id);
-      toast(`${name}: ${a.bpm.toFixed(1)} BPM · ${a.key?.camelot || 'key ?'}${mixGridOk(a) ? '' : ' · no clear beat grid'}`);
+      toast(`${name}: ${a.bpm.toFixed(1)} BPM · ${a.key?.camelot || 'key ?'}${mixGridOk(a) ? '' : ' · no clear beat grid'}. Finding its verses and choruses while the stems split…`);
+      findLyricMap(T);
     } catch (e) {
       console.error(e);
       toast(`Couldn't read ${f.name}. Is it an audio format this browser can play?`);
@@ -417,9 +420,48 @@ async function learnVocals(id) {
   if (!vb) return;
   T.vocalBars = vb;
   saveTrack(T); refreshAutos(id);
+  decks?.refreshPeaks?.();
+  // line the synced lyrics up with the real vocal stem now that it's here
+  if (T.lyricMap && !T.lyricMap.vocalAligned) findLyricMap(T, { force: true, vocal: pk.vocals });
   if (S.draft && editor.tr) renderControls();
   renderStrip();
 }
+// Song structure from the internet: synced lyrics from LRCLIB give when each line is sung and
+// which lines repeat (the chorus), so the cue points name real verses, choruses and the bridge.
+// Runs right after a song is analysed, while its stems are still splitting.
+const lyricQueue = [];
+let lyricBusy = false;
+function findLyricMap(T, opts = {}) {
+  if (!T || (!opts.force && T.lyricTried)) return;
+  lyricQueue.push([T, opts]);
+  pumpLyrics();
+}
+async function pumpLyrics() {
+  if (lyricBusy) return;
+  lyricBusy = true;
+  while (lyricQueue.length) {
+    const [T, { vocal: v0, quiet, force } = {}] = lyricQueue.shift();
+    if (!force && T.lyricTried) continue;
+    let vocal = v0 || null;
+    try {
+      if (!vocal && engine.ai.has(T.id)) vocal = (await engine.ai.peaks(T.id))?.vocals || null;
+      const r = await lyricSections(T, { vocal });
+      T.lyricTried = Date.now();
+      if (r) {
+        T.lyricMap = { ...r, vocalAligned: !!vocal };
+        if (!quiet) {
+          const parts = songMap(T).sections.map(x => x.name);
+          toast(`${T.name.slice(0, 40)}: cue points from synced lyrics (LRCLIB${r.source.offset ? `, lined up ${r.source.offset > 0 ? '+' : ''}${r.source.offset} s` : ''}): ${parts.slice(0, 8).join(', ')}${parts.length > 8 ? '…' : ''}`);
+        }
+      }
+      saveTrack(T);
+      decks?.refreshPeaks?.();
+    } catch (e) { console.warn('lyrics lookup failed', e); }
+    await new Promise(r => setTimeout(r, 400));   // be gentle with the free API
+  }
+  lyricBusy = false;
+}
+
 let aiRender = 0;
 engine.ai.on((what, id) => {
   if (what === 'model' || what === 'state') { renderAiStatus(); return; }
@@ -1576,6 +1618,9 @@ async function boot() {
   renderAll();
   renderAiStatus();
   for (const T of S.tracks.values()) if (!T.vocalBars && engine.ai.has(T.id)) learnVocals(T.id);
+  // songs added before cue points came from the lyrics: look them up quietly, playlist first
+  for (const id of S.mix.trackIds) findLyricMap(S.tracks.get(id), { quiet: true });
+  for (const T of S.tracks.values()) findLyricMap(T, { quiet: true });
   if (S.mix.trackIds.length >= 2) openEditor(0);
   offerReplan();
   wantAi();
