@@ -407,6 +407,17 @@ export function phraseOffset(T) {
   return best;
 }
 
+// How well A mixes into B, 0..100: the best phrase option's score (a stem handover when they
+// can't be beat-matched scores lower).
+export function pairScore(A, B) {
+  const ph = phraseCandidates(A, B, { max: 1 });
+  if (ph.length) return { score: ph[0].score, c: ph[0] };
+  const rc = researchCandidates(A, B, { max: 1 });
+  const clamp = x => Math.round(Math.max(0, Math.min(100, x)));
+  if (rc.length) return { score: clamp(rc[0].research ? rc[0].score - 5 : 40 + 5 * rc[0].score), c: rc[0] };
+  return { score: 20, c: null };
+}
+
 // ---------- 32-bar phrases ----------
 // Pop and dance music is built in 32-bar phrases (made of 8- and 16-bar halves). Which bar they
 // start on is the 4-bar phrase offset plus whichever multiple of 4 makes the phrase starts line

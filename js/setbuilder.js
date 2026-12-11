@@ -6,9 +6,20 @@
 // Also: an energy arc for the order (warm up, peak in the middle, wind down), from the same project.
 
 // "start with A, then B and finally C" -> ["A", "B", "C"]
+// "A x B", "A vs B", "A into B": two songs to mix together
+const PAIR = /\s+(?:x|vs\.?|versus|into|mixed with|mix with)\s+/i;
+export function pairMode(text) {
+  const t = String(text || '');
+  if (!PAIR.test(t)) return null;
+  const parts = splitRequest(t);
+  if (parts.length !== 2) return null;
+  return { fixed: /\s+into\s+/i.test(t) };     // "into" keeps the order; x/vs lets Seam pick it
+}
+
 export function splitRequest(text) {
   return String(text || '')
     .replace(/→|->|=>/g, ',')
+    .replace(new RegExp(PAIR.source, 'gi'), ',')
     .split(/[\n,;]+|\b(?:and then|followed by|after that|then|next|and finally|finally|and end with|end with|close with)\b/i)
     .map(s => s.replace(/^\s*(?:and\s+)?(?:start(?:ing)? with|open(?:ing)? with|begin(?:ning)? with|kick off with|play|put on|add|followed by|then|and|finally|last(?:ly)?|end(?:ing)? with|close with|the song|the track)\s+/i, '')
       .replace(/^\s*(?:and\s+)?(?:start(?:ing)? with|open(?:ing)? with|play)\s+/i, '')

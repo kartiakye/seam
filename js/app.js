@@ -8,9 +8,9 @@ import {
 } from './curves.js';
 import { buildTimeline, transitionTiming, beatMatchable, gridOk, mixGridOk, MAX_TEMPO, syncRate, rhoOf, pickRate, posAt, timeAtPos } from './timeline.js';
 import { autoTransition, smartReorder, camelotOf, PLACEMENT_V } from './auto.js';
-import { planMix, radioTransition, vocalBarsFrom, songMap } from './dj.js';
+import { planMix, radioTransition, vocalBarsFrom, songMap, pairScore, rulePlan } from './dj.js';
 import { lyricSections, sectionsFromLines, LYRIC_V } from './lyricsmap.js';
-import { matchSet, energyArc } from './setbuilder.js';
+import { matchSet, energyArc, pairMode } from './setbuilder.js';
 import { collectExamples, learnStyle, save as saveStyle, forget as forgetStyle, isMine, exampleOf, pin as pinStyle } from './style.js';
 import { STEMS, STEM_LABELS } from './stems.js';
 import * as audius from './audius.js';
@@ -876,8 +876,9 @@ function renderSetMatches() {
       <span class="sq">${esc(m.q)}</span>
       <span class="sa">${m.T ? `→ ${esc(m.T.name)}` : setBusy.has(m.q) ? esc(setBusy.get(m.q)) : `not in your library <button type="button" data-find="${esc(m.q)}">Find on Audius</button>`}</span>
     </div>`).join('') : '<p class="muted">Songs appear here as you type.</p>';
-  $('#setOk').disabled = !setMatches.some(m => m.T);
-  $('#setOk').textContent = setMatches.some(m => m.T) ? `Build (${setMatches.filter(m => m.T).length} song${setMatches.filter(m => m.T).length > 1 ? 's' : ''})` : 'Build';
+  const miss = setMatches.filter(m => !m.T).length, got = setMatches.length - miss;
+  $('#setOk').disabled = !setMatches.length || setBusy.size > 0;
+  $('#setOk').textContent = !setMatches.length ? 'Build' : pairMode(text) ? (miss ? `Find ${miss} on Audius and mix` : 'Find the best mix') : `Build (${got} song${got === 1 ? '' : 's'}${miss ? `, find ${miss} on Audius` : ''})`;
 }
 let setTimer = 0;
 $('#setText').addEventListener('input', () => { clearTimeout(setTimer); setTimer = setTimeout(renderSetMatches, 120); });
@@ -889,42 +890,82 @@ $('#setBtn').addEventListener('click', () => {
   $('#setText').focus();
 });
 $('#setCancel').addEventListener('click', () => $('#setDlg').close());
-$('#setMatches').addEventListener('click', async e => {
-  const q = e.target.closest('[data-find]')?.dataset.find;
-  if (!q || setBusy.has(q)) return;
+// Get a song you named that isn't in your library from Audius (free, legal streams).
+async function findOnAudius(q) {
+  if (setBusy.has(q)) return null;
   setBusy.set(q, 'Searching Audius…'); renderSetMatches();
   try {
     const [t] = await audius.search({ query: q, limit: 5 });
-    if (!t) { setBusy.set(q, 'Not found on Audius either'); renderSetMatches(); setTimeout(() => { setBusy.delete(q); renderSetMatches(); }, 2500); return; }
+    if (!t) { setBusy.set(q, 'Not found on Audius either'); renderSetMatches(); setTimeout(() => { setBusy.delete(q); renderSetMatches(); }, 2500); return null; }
     setBusy.set(q, `Downloading ${t.title}…`); renderSetMatches();
     const file = await audius.fetchTrack(t, p => { setBusy.set(q, `Downloading ${t.title}${p != null ? ` ${Math.round(p * 100)}%` : '…'}`); const el = [...document.querySelectorAll('#setMatches .sm')].find(x => x.querySelector('.sq')?.textContent === q); if (el) el.querySelector('.sa').textContent = setBusy.get(q); });
     setBusy.set(q, 'Analysing…'); renderSetMatches();
     const [id] = await addFiles([file], [{ name: `${t.artist} – ${t.title}`, source: { kind: 'audius', id: String(t.id), url: t.url, artist: t.artist, title: t.title, genre: t.genre } }]);
     if (id) setBound.set(q, id);
+    return id || null;
   } catch (err) {
     toast(err.message || "Couldn't get that from Audius.");
-  }
-  setBusy.delete(q); renderSetMatches();
+    return null;
+  } finally { setBusy.delete(q); renderSetMatches(); }
+}
+$('#setMatches').addEventListener('click', e => {
+  const q = e.target.closest('[data-find]')?.dataset.find;
+  if (q) findOnAudius(q);
 });
 $('#setForm').addEventListener('submit', async e => {
   e.preventDefault();
+  const text = $('#setText').value;
+  try { localStorage.setItem('seam.setText', text); } catch (err) { /* private mode */ }
+  // anything not in the library: fetch it from Audius first
+  renderSetMatches();
+  const missing = setMatches.filter(m => !m.T).map(m => m.q);
+  if (missing.length) {
+    $('#setOk').disabled = true; $('#setOk').textContent = 'Getting songs…';
+    for (const q of missing) await findOnAudius(q);
+    renderSetMatches();
+  }
   const ids = setMatches.filter(m => m.T).map(m => m.T.id);
-  if (!ids.length) return;
-  try { localStorage.setItem('seam.setText', $('#setText').value); } catch (err) { /* private mode */ }
+  if (!ids.length) { toast("Couldn't find those songs in your library or on Audius."); return; }
+  const pair = pairMode(text);
   $('#setDlg').close();
   if (!(await confirmDiscard())) return;
   stopAll();
-  let order = ids;
-  if ($('#setArc').checked) order = energyArc(order.map(id => S.tracks.get(id))).map(T => T.id);
+  let order = ids, note = '';
+  if (pair && ids.length === 2) {
+    // "A x B": analyse both ways round and keep the better mix
+    const [A, B] = ids.map(id => S.tracks.get(id));
+    const ab = pairScore(A, B), ba = pair.fixed ? null : pairScore(B, A);
+    if (ba && ba.score > ab.score) order = [B.id, A.id];
+    const win = order[0] === A.id ? ab : ba;
+    note = pair.fixed ? '' : ` Mixes best as ${S.tracks.get(order[0]).name.slice(0, 30)} → ${S.tracks.get(order[1]).name.slice(0, 30)} (${win.score} vs ${(order[0] === A.id ? ba : ab).score}/100).`;
+  } else if ($('#setArc').checked) order = energyArc(order.map(id => S.tracks.get(id))).map(T => T.id);
   const before = S.mix.trackIds.slice();
   S.mix.trackIds = $('#setAppend').checked ? [...before, ...order.filter(id => !before.includes(id))] : order;
   S.reorderUndo = before;
   closeEditor(true);
   setRadio(!!$('#setRadio').checked);
+  // plan the new transitions with the AI DJ (32-bar phrases, clean stem moves)
+  const tl = S.mix.trackIds.map(id => S.tracks.get(id));
+  const pairs = [];
+  for (let i = 0; i + 1 < tl.length; i++) {
+    const k = `${tl[i].id}>${tl[i + 1].id}`;
+    const tr = S.mix.trans[k];
+    if (!tr || tr.auto || tr.dj) pairs.push({ i, k, A: tl[i], B: tl[i + 1] });
+  }
+  if (pairs.length && !S.mix.radio) rulePlan(pairs).forEach((tr, n) => { S.mix.trans[pairs[n].k] = tr; });
   saveMix(); renderStrip(); renderEditor();
-  if (S.mix.trackIds.length >= 2) openEditor(0);
+  const first = pair ? S.mix.trackIds.indexOf(order[0]) : 0;
+  if (S.mix.trackIds.length >= 2) {
+    await openEditor(Math.max(0, first));
+    if (pair) {
+      const tr = S.mix.trans[`${order[0]}>${order[1]}`];
+      toast(`${tr?.dj?.why || 'Mix planned.'}${note} Previewing it now.`);
+      startPreview();
+      return;
+    }
+  }
   const missed = setMatches.filter(m => !m.T).length;
-  toast(`Set built: ${order.length} song${order.length > 1 ? 's' : ''}${missed ? `, ${missed} not found` : ''}. Undo reorder puts the old playlist back.`);
+  toast(`Set built: ${order.length} song${order.length > 1 ? 's' : ''}${missed ? `, ${missed} not found` : ''}, transitions planned by the AI DJ. Undo reorder puts the old playlist back.`);
 });
 
 $('#undoReorder').addEventListener('click', () => {
