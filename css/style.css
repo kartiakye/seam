@@ -477,3 +477,6 @@ main { flex: 1 1 0; min-height: 200px; }
 .dover { grid-template-columns: minmax(0, 1fr) auto; column-gap: 6px; }
 .dover .orow { grid-column: 1; }
 .dover .dmini { grid-column: 2; grid-row: 1 / span 2; align-self: center; writing-mode: horizontal-tb; }
+/* the overview carries the song map (part names and cue ticks), so it's a little taller */
+.dover canvas { height: 34px; }
+@media (max-width: 760px) { .dover canvas { height: 30px; } }
