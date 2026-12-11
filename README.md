@@ -92,7 +92,10 @@ You can also add a whole folder of songs with **+ Folder**, or drop a folder any
 
 ## AI DJ
 
-**✦ AI DJ** plans every transition in the playlist with the research from
+**✦ AI DJ** mixes on phrases: song A's window is the last 16 bars (32 when both sides are
+instrumental) of one of its 32-bar phrases, and song B comes in on beat 1 of its first phrase, so as
+A's phrase ends, B's second phrase begins. Seam finds the 32-bar grid from where the sound changes.
+It scores the options with the research from
 [AI-DJ-Mixing-System](https://github.com/kckDeepak/AI-DJ-Mixing-System) (MIT), on Seam's own analysis:
 
 - **Mix points are typed moments in A**: a breakdown starting, a build before a drop, the end of a
