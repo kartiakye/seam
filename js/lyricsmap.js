@@ -7,6 +7,7 @@
 // lined up with the song's own vocals (the AI vocal stem when it's there) first.
 
 const API = 'https://lrclib.net/api';
+export const LYRIC_V = 2;
 const JUNK = /\b(full|video|song|songs|lyrics?|lyrical|official|audio|music|hd|4k|hq|mp3|from|movie|feat\.?|ft\.?|remastered|version|title track)\b/gi;
 
 export function queriesFor(T) {
@@ -31,7 +32,10 @@ export function parseLrc(text) {
     const tags = [...row.matchAll(/\[(\d+):(\d+(?:\.\d+)?)\]/g)];
     if (!tags.length) continue;
     const words = row.replace(/\[[^\]]*\]/g, '').trim();
-    const key = words.toLowerCase().normalize('NFKD').replace(/[^\p{L}\p{N}]+/gu, '');
+    const norm = words.toLowerCase().normalize('NFKD').replace(/[^\p{L}\p{N}]+/gu, '');
+    // keep only a short hash of the line (to spot repeats), never the words
+    let h = 0; for (let i = 0; i < norm.length; i++) h = (h * 31 + norm.charCodeAt(i)) | 0;
+    const key = norm.length >= 4 ? (h >>> 0).toString(36) : '';
     for (const t of tags) lines.push({ t: Number(t[1]) * 60 + Number(t[2]), key });
   }
   return lines.sort((a, b) => a.t - b.t);
@@ -39,12 +43,13 @@ export function parseLrc(text) {
 
 // Sections (in the lyrics' own time) from the line times and the repeats.
 export function sectionsFromLines(lines, duration) {
-  const sung = lines.filter(l => l.key.length >= 4);
+  const sung = lines.filter(l => l.key);
   if (sung.length < 6) return null;
-  const count = new Map();
-  for (const l of sung) count.set(l.key, (count.get(l.key) || 0) + 1);
-  // a line is part of the chorus if it comes back at least twice, or sits between such lines
-  const rep = sung.map(l => count.get(l.key) >= 2);
+  // a line is part of the chorus if it comes back later in the song (not just sung twice in a
+  // row, which verses in a lot of film songs do)
+  const times = new Map();
+  for (const l of sung) { if (!times.has(l.key)) times.set(l.key, []); times.get(l.key).push(l.t); }
+  const rep = sung.map(l => times.get(l.key).some(t => Math.abs(t - l.t) > 25));
   const gaps = sung.slice(1).map((l, i) => l.t - sung[i].t).sort((a, b) => a - b);
   const med = gaps[Math.floor(gaps.length / 2)] || 4;
   const breakGap = Math.max(9, med * 2.6);
@@ -104,7 +109,7 @@ export function alignOffset(lines, vocal, range) {
   const sm = new Float32Array(n); let acc = 0;
   for (let i = 0; i < n; i++) { acc += vocal[i] / mx; if (i >= 50) acc -= vocal[i - 50] / mx; sm[i] = acc / Math.min(i + 1, 50); }
   const at = t => { const i = Math.round(t * 100); return i >= 0 && i < n ? sm[i] : 0; };
-  const pts = lines.filter(l => l.key.length >= 4).map(l => l.t);
+  const pts = lines.filter(l => l.key).map(l => l.t);
   let best = 0, bs = -1, base = 0;
   for (let off = -range; off <= range; off += 0.1) {
     let s = 0; for (const t of pts) s += at(t + 0.6 + off);
@@ -145,5 +150,5 @@ export async function lyricSections(T, { vocal = null, signal } = {}) {
   const shifted = lines.map(l => ({ ...l, t: l.t + offset }));
   const sections = sectionsFromLines(shifted, dur);
   if (!sections) return null;
-  return { sections, source: { site: 'LRCLIB', id: pick.id, track: pick.trackName, artist: pick.artistName, duration: pick.duration, offset, conf } };
+  return { v: LYRIC_V, lines: shifted.map(l => ({ t: Math.round(l.t * 100) / 100, key: l.key })), sections, source: { site: 'LRCLIB', id: pick.id, track: pick.trackName, artist: pick.artistName, duration: pick.duration, offset, conf } };
 }

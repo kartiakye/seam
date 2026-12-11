@@ -596,7 +596,8 @@ export function songMap(T) {
       return Math.max(0, best);
     };
     starts = T.lyricMap.sections.map((x, i) => ({ label: x.type, bar: i === 0 ? 0 : near(x.start) }))
-      .filter((x, i, a) => i === 0 || x.bar > a[i - 1].bar);
+      .filter((x, i, a) => i === 0 || x.bar > a[i - 1].bar)
+      .filter((x, i, a) => i === 0 || x.label !== a[i - 1].label);   // back-to-back parts of the same kind are one part
   } else starts = cues.map(c => ({ label: c.label, bar: snap(c.bar) }));
   if (starts.length && starts[0].bar > 0 && starts[0].label !== 'Intro') starts.unshift({ label: 'Intro', bar: 0 });
   const count = {};

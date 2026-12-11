@@ -9,7 +9,7 @@ import {
 import { buildTimeline, transitionTiming, beatMatchable, gridOk, mixGridOk, MAX_TEMPO, syncRate, rhoOf, pickRate, posAt, timeAtPos } from './timeline.js';
 import { autoTransition, smartReorder, camelotOf, PLACEMENT_V } from './auto.js';
 import { planMix, radioTransition, vocalBarsFrom, songMap } from './dj.js';
-import { lyricSections } from './lyricsmap.js';
+import { lyricSections, sectionsFromLines, LYRIC_V } from './lyricsmap.js';
 import { matchSet, energyArc } from './setbuilder.js';
 import { collectExamples, learnStyle, save as saveStyle, forget as forgetStyle, isMine, exampleOf, pin as pinStyle } from './style.js';
 import { STEMS, STEM_LABELS } from './stems.js';
@@ -1618,6 +1618,11 @@ async function boot() {
   renderAll();
   renderAiStatus();
   for (const T of S.tracks.values()) if (!T.vocalBars && engine.ai.has(T.id)) learnVocals(T.id);
+  // lyric maps from an older version: work them out again from the stored line times, or look again
+  for (const T of S.tracks.values()) if (T.lyricMap && T.lyricMap.v !== LYRIC_V) {
+    if (T.lyricMap.lines) { const sec = sectionsFromLines(T.lyricMap.lines, T.duration); if (sec) { T.lyricMap.sections = sec; T.lyricMap.v = LYRIC_V; saveTrack(T); continue; } }
+    delete T.lyricTried; delete T.lyricMap;
+  }
   // songs added before cue points came from the lyrics: look them up quietly, playlist first
   for (const id of S.mix.trackIds) findLyricMap(S.tracks.get(id), { quiet: true });
   for (const T of S.tracks.values()) findLyricMap(T, { quiet: true });
