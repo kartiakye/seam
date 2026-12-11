@@ -5,6 +5,7 @@ import { renderOffline, loopBuffer, TARGET_LUFS, stemRegions } from '../js/engin
 import { splitRegion, regionSlice, STEMS } from '../js/stems.js';
 import { AiStems, stemPeaks } from '../js/aistems.js';
 import { matchSet, splitRequest, energyArc, songEnergy } from '../js/setbuilder.js';
+import { parseLrc, sectionsFromLines, queriesFor } from '../js/lyricsmap.js';
 import { alignBeats } from '../js/auto.js';
 import { radioTransition, vocalBarsFrom } from '../js/dj.js';
 import { buildTimeline, transitionTiming, posAt, rateAt, timeAtPos, syncRate } from '../js/timeline.js';
@@ -14,7 +15,7 @@ import {
 import { PRESETS as LEGACY } from '../js/legacy-presets.js';
 import { autoTransition, smartReorder, camelotDistance, pathCost } from '../js/auto.js';
 import { Editor, NUDGE } from '../js/editor.js';
-import { structure, candidates, rulePlan, planMix, TECHNIQUES, firstVerse, chorusEnds, phraseOffset, researchCandidates, researchPoints, RESEARCH_TYPES, overlapSeconds, phrase32, phraseCandidates } from '../js/dj.js';
+import { structure, candidates, rulePlan, planMix, TECHNIQUES, firstVerse, chorusEnds, phraseOffset, researchCandidates, researchPoints, RESEARCH_TYPES, overlapSeconds, phrase32, phraseCandidates, songMap } from '../js/dj.js';
 import { exampleOf, collectExamples, learnStyle, isMine } from '../js/style.js';
 
 const SR = 44100;
@@ -791,6 +792,29 @@ await test('AI vocal stem tells the DJ where the singing is', async () => {
   const S = structure(A);
   const sung = S.filter(x => x.vocal).map(x => `${x.start}-${x.end}`);
   return { ok: vb[20] > 0.9 && vb[5] < 0.1 && S.some(x => x.vocal && x.start <= 16 && x.end >= 32) && !S.some(x => x.vocal && (x.start >= 32 || x.end <= 16)), detail: `vocal sections: ${sung.join(', ') || 'none'}` };
+});
+
+await test('Song map: numbered parts with start and end cues on the 8-bar grid, covering the song', async () => {
+  const T = clubSong('m', 124, '8A');
+  const { sections, markers } = songMap(T);
+  const n = T.bars.energy.length, o = phrase32(T);
+  const contiguous = sections.every((x, i) => i === 0 ? x.startBar === 0 : x.startBar === sections[i - 1].endBar) && sections[sections.length - 1].endBar === n;
+  const names = sections.map(x => x.name);
+  const ends = markers.filter(m => m.kind === 'end').map(m => m.label);
+  const onGrid = sections.slice(1).filter(x => (x.startBar - o) % 8 === 0).length;
+  return { ok: sections.length >= 3 && contiguous && names[0] === 'Intro' && ends.includes('Intro end') && markers.every(m => m.time >= 0 && m.time <= T.duration + 1e-6) && onGrid >= sections.length - 2,
+    detail: names.map((x, i) => `${x} @${sections[i].startBar}`).join(', ') + ` | end cues: ${ends.join(', ')}` };
+});
+
+await test('Lyrics map: repeated lines are the chorus, one-offs the verses, a late one-off the bridge', async () => {
+  // a made-up song (placeholder words): intro, verse, chorus, verse, chorus, bridge, chorus, outro
+  const L = []; let t = 12;
+  const say = (w, n = 4) => { for (let i = 0; i < n; i++) { L.push(`[${String(Math.floor(t / 60)).padStart(2, '0')}:${(t % 60).toFixed(2).padStart(5, '0')}] ${w} ${i}`); t += 4; } };
+  say('verse one line'); say('hook line'); t += 2; say('verse two line'); say('hook line'); t += 14; say('bridge line', 3); say('hook line');
+  const secs = sectionsFromLines(parseLrc(L.join('\n')), t + 20);
+  const types = secs.map(x => x.type).join(' > ');
+  const q = queriesFor({ name: 'Kajra Re Full Song Bunty Aur Babli Aishwarya, Abhishek (Official Video) [4K]' });
+  return { ok: types === 'Intro > Verse > Chorus > Verse > Chorus > Instrumental > Bridge > Chorus > Outro' && q[0].startsWith('Kajra Re'), detail: `${types} | queries: ${q.slice(0, 3).join(' / ')}` };
 });
 
 const pass = results.filter(r => r.ok).length;
