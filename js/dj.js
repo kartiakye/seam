@@ -383,7 +383,7 @@ function researchFade(A, B, by = 'rules', why = '') {
 }
 
 // How much the sound changes at bar b (2 bars before vs 2 bars after).
-function soundChange(T, b) {
+export function soundChange(T, b) {
   const x = T.bars, w = (i0, i1) => [x.energy, x.low, x.mid, x.high].map(a => mean(a, i0, i1));
   const p = w(b - 2, b), q = w(b, b + 2);
   return 1.5 * Math.abs(p[0] - q[0]) + Math.abs(p[1] - q[1]) + Math.abs(p[2] - q[2]) + Math.abs(p[3] - q[3]);

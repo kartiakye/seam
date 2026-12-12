@@ -11,6 +11,7 @@ import { autoTransition, smartReorder, camelotOf, PLACEMENT_V } from './auto.js'
 import { planMix, radioTransition, vocalBarsFrom, songMap, pairScore, rulePlan } from './dj.js';
 import { lyricSections, sectionsFromLines, LYRIC_V } from './lyricsmap.js';
 import { matchSet, energyArc, pairMode } from './setbuilder.js';
+import { train as trainModel, loadModel, saveModel, modelTransition, describeModel, modelOn, setModelOn, modelOrder } from './learn.js';
 import { collectExamples, learnStyle, save as saveStyle, forget as forgetStyle, isMine, exampleOf, pin as pinStyle } from './style.js';
 import { STEMS, STEM_LABELS } from './stems.js';
 import * as audius from './audius.js';
@@ -827,13 +828,14 @@ $('#reorderBtn').addEventListener('click', async () => {
   if (!(await confirmDiscard())) return;
   stopAll();
   const before = S.mix.trackIds.slice();
-  const next = smartReorder(mixTracks()).map(T => T.id);
+  const model = modelOn() ? loadModel() : null, byYou = !!model?.nets?.order;
+  const next = (byYou ? modelOrder(model, mixTracks()) : smartReorder(mixTracks())).map(T => T.id);
   if (next.join() === before.join()) { toast('This order already flows best.'); return; }
   S.reorderUndo = before;
   S.mix.trackIds = next;
   closeEditor(true);
   saveMix(); renderStrip(); renderEditor();
-  toast('Reordered by tempo, key and energy.');
+  toast(byYou ? 'Reordered the way you order songs (learned from your mixes).' : 'Reordered by tempo, key and energy.');
 });
 $('#arcBtn').addEventListener('click', async () => {
   if (!(await confirmDiscard())) return;
@@ -952,7 +954,12 @@ $('#setForm').addEventListener('submit', async e => {
     const tr = S.mix.trans[k];
     if (!tr || tr.auto || tr.dj) pairs.push({ i, k, A: tl[i], B: tl[i + 1] });
   }
-  if (pairs.length && !S.mix.radio) rulePlan(pairs).forEach((tr, n) => { S.mix.trans[pairs[n].k] = tr; });
+  if (pairs.length && !S.mix.radio) {
+    const model = modelOn() ? loadModel() : null;
+    const rest = [];
+    for (const p of pairs) { const tr = model && modelTransition(model, p.A, p.B); if (tr) S.mix.trans[p.k] = tr; else rest.push(p); }
+    if (rest.length) rulePlan(rest).forEach((tr, n) => { S.mix.trans[rest[n].k] = tr; });
+  }
   saveMix(); renderStrip(); renderEditor();
   const first = pair ? S.mix.trackIds.indexOf(order[0]) : 0;
   if (S.mix.trackIds.length >= 2) {
@@ -1003,8 +1010,14 @@ $('#djBtn').addEventListener('click', async () => {
   // remembered for Forget my style, and Undo DJ brings back anything it replaced.
   saveStyle(collectExamples(S.mixes, S.tracks));
   const style = null;
-  const todo = pairs;
-  const replaced = pairs.filter(p => isMine(S.mix.trans[p.k])).length;
+  // Your own transitions stay as you made them; the DJ plans the rest.
+  const todo = pairs.filter(p => !isMine(S.mix.trans[p.k]));
+  const kept = pairs.length - todo.length, replaced = 0;
+  if (!todo.length) { toast(`All ${kept} transition${kept > 1 ? 's are' : ' is'} yours, so the AI DJ left them as they are.`); return; }
+  const model = modelOn() && !S.mix.radio ? loadModel() : null;
+  const learned = new Map();
+  if (model) for (const p of todo) { const tr = modelTransition(model, p.A, p.B); if (tr) learned.set(p.k, tr); }
+  const ask_ = todo.filter(p => !learned.has(p.k));
   const ctl = new AbortController();
   S.djRun = ctl;
   $('#djStop').hidden = false;
@@ -1012,8 +1025,8 @@ $('#djBtn').addEventListener('click', async () => {
   renderStrip();
   let res;
   try {
-    const sample = await getSample();
-    res = await planMix(todo, { sample, signal: ctl.signal, style, radio: !!S.mix.radio, onStatus: () => djStatus(`The DJ is planning ${todo.length} transition${todo.length > 1 ? 's' : ''}${style ? ' in your style' : ''}…`) });
+    const sample = ask_.length ? await getSample() : null;
+    res = !ask_.length ? { plan: [], by: 'model' } : await planMix(ask_, { sample, signal: ctl.signal, style, radio: !!S.mix.radio, onStatus: () => djStatus(`The DJ is planning ${ask_.length} transition${ask_.length > 1 ? 's' : ''}…`) });
   } finally {
     S.djRun = null;
     $('#djStop').hidden = true;
@@ -1023,15 +1036,37 @@ $('#djBtn').addEventListener('click', async () => {
   if (['not_granted', 'sampling_disabled', 'not_declared', 'capability_disabled'].includes(res.note)) aiRefused = true;
   if (S.mix.trackIds.join() !== ids.join()) { renderStrip(); toast('The playlist changed while the DJ was planning. Try again.'); return; }
   S.djUndo = Object.fromEntries(todo.map(p => [p.k, S.mix.trans[p.k] ? cloneTr(S.mix.trans[p.k]) : null]));
-  todo.forEach((p, i) => { S.mix.trans[p.k] = res.plan[i]; });
+  ask_.forEach((p, i) => { S.mix.trans[p.k] = res.plan[i]; });
+  for (const [k, tr] of learned) S.mix.trans[k] = tr;
   closeEditor(true);
   saveMix(); renderStrip(); renderEditor();
   const n = todo.length, s = n > 1 ? 's' : '';
-  const extra = (S.mix.radio ? ' Radio edits are on, so songs leave after their first chorus.' : ' Clean moves: one vocal and one bassline at a time.') + (replaced ? ` Replaced ${replaced} you made; Undo DJ brings ${replaced > 1 ? 'them' : 'it'} back.` : '');
+  const lrn = learned.size ? ` ${learned.size} planned by the nets trained on your mixes.` : '';
+  const keep = kept ? ` Kept ${kept} of yours as you made ${kept > 1 ? 'them' : 'it'}.` : '';
+  if (res.by === 'model') { toast(`Planned ${n} transition${n > 1 ? 's' : ''} the way you mix (trained on your mixes).${keep}`); return; }
+  const extra = lrn + keep + (S.mix.radio ? ' Radio edits are on, so songs leave after their first chorus.' : ' Clean moves: one vocal and one bassline at a time.') + (replaced ? ` Replaced ${replaced} you made; Undo DJ brings ${replaced > 1 ? 'them' : 'it'} back.` : '');
   toast((res.by === 'ai' ? `AI DJ planned ${n} transition${s}. Hover a ✦ chip to see why.`
     : res.note === 'no-ai' ? `Planned ${n} transition${s} with the DJ rules. (Claude's AI isn't available on this copy of Seam.)`
       : res.note === 'rate_limited' ? `Claude is busy or you're at your usage limit, so the DJ rules planned ${n} transition${s}.`
         : `Planned ${n} transition${s} with the DJ rules (Claude didn't answer).`) + extra);
+});
+$('#modelUse').checked = modelOn();
+$('#modelUse').addEventListener('change', e => { setModelOn(e.target.checked); toast(e.target.checked ? 'The AI DJ plans with what it learned from your mixes.' : 'The AI DJ plans with its own rules.'); });
+$('#trainBtn').addEventListener('click', async e => {
+  e.target.closest('details')?.removeAttribute('open');
+  if (S.djRun) return;
+  // read-only: copies of your mixes are trained on; nothing in them is changed or saved
+  const mixes = structuredClone(S.mixes.map(m => ({ id: m.id, trackIds: m.trackIds, trans: m.trans })));
+  try {
+    djStatus('Training on your transitions…');
+    const m = await trainModel(mixes, S.tracks, { onStatus: djStatus });
+    saveModel(m);
+    djStatus('');
+    await ask({ title: '🧠 What the AI DJ learned from you', body: describeModel(m), ok: 'Nice', cancel: 'Close' });
+  } catch (err) {
+    djStatus('');
+    toast(err.message || 'Training failed.');
+  }
 });
 $('#forgetStyle').addEventListener('click', async e => {
   e.target.closest('details')?.removeAttribute('open');
