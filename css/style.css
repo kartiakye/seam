@@ -480,3 +480,6 @@ main { flex: 1 1 0; min-height: 200px; }
 /* the overview carries the song map (part names and cue ticks), so it's a little taller */
 .dover canvas { height: 34px; }
 @media (max-width: 760px) { .dover canvas { height: 30px; } }
+
+#dlgBody { white-space: pre-line; max-height: 60vh; overflow: auto; }
+.menu-pop .mchk { display: flex; gap: 6px; align-items: center; padding: 6px 10px; font-size: 12px; white-space: nowrap; cursor: pointer; }
