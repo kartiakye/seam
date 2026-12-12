@@ -996,24 +996,22 @@ function djStatus(text) {
 }
 $('#djBtn').addEventListener('click', async () => {
   if (S.djRun) return;
+  const ids = S.mix.trackIds.slice();
+  // Only the two songs you have selected (the open transition); every other transition stays as it is.
+  const sel = S.sel;
+  if (sel == null || sel >= ids.length - 1) { toast('Tap the transition chip between two songs first. The AI DJ mixes just those two and leaves the rest alone.'); return; }
   if (!(await confirmDiscard())) return;
   stopAll();
-  const ids = S.mix.trackIds.slice();
-  const pairs = [];
-  for (let i = 0; i < ids.length - 1; i++) {
-    const A = S.tracks.get(ids[i]), B = S.tracks.get(ids[i + 1]);
-    if (A && B) pairs.push({ A, B, k: pairKey(ids[i], ids[i + 1]) });
-  }
-  if (!pairs.length) return;
+  const A0 = S.tracks.get(ids[sel]), B0 = S.tracks.get(ids[sel + 1]);
+  if (!A0 || !B0) return;
+  const pairs = [{ A: A0, B: B0, k: pairKey(ids[sel], ids[sel + 1]) }];
   // The AI DJ plans every transition with the AI DJ Mixing System research (typed mix points
   // scored out of 100, dynamic overlap, clean stem moves). Your own transitions are still
   // remembered for Forget my style, and Undo DJ brings back anything it replaced.
   saveStyle(collectExamples(S.mixes, S.tracks));
   const style = null;
-  // Your own transitions stay as you made them; the DJ plans the rest.
-  const todo = pairs.filter(p => !isMine(S.mix.trans[p.k]));
-  const kept = pairs.length - todo.length, replaced = 0;
-  if (!todo.length) { toast(`All ${kept} transition${kept > 1 ? 's are' : ' is'} yours, so the AI DJ left them as they are.`); return; }
+  const todo = pairs;
+  const kept = 0, replaced = pairs.filter(p => isMine(S.mix.trans[p.k])).length;
   const model = modelOn() && !S.mix.radio ? loadModel() : null;
   const learned = new Map();
   if (model) for (const p of todo) { const tr = modelTransition(model, p.A, p.B); if (tr) learned.set(p.k, tr); }
@@ -1040,10 +1038,11 @@ $('#djBtn').addEventListener('click', async () => {
   for (const [k, tr] of learned) S.mix.trans[k] = tr;
   closeEditor(true);
   saveMix(); renderStrip(); renderEditor();
+  openEditor(sel);
   const n = todo.length, s = n > 1 ? 's' : '';
   const lrn = learned.size ? ` ${learned.size} planned by the nets trained on your mixes.` : '';
   const keep = kept ? ` Kept ${kept} of yours as you made ${kept > 1 ? 'them' : 'it'}.` : '';
-  if (res.by === 'model') { toast(`Planned ${n} transition${n > 1 ? 's' : ''} the way you mix (trained on your mixes).${keep}`); return; }
+  if (res.by === 'model') { toast(`Mixed ${A0.name.slice(0, 30)} → ${B0.name.slice(0, 30)} the way you mix (trained on your mixes).${replaced ? ' Undo DJ brings back what you had.' : ''} Other transitions untouched.`); return; }
   const extra = lrn + keep + (S.mix.radio ? ' Radio edits are on, so songs leave after their first chorus.' : ' Clean moves: one vocal and one bassline at a time.') + (replaced ? ` Replaced ${replaced} you made; Undo DJ brings ${replaced > 1 ? 'them' : 'it'} back.` : '');
   toast((res.by === 'ai' ? `AI DJ planned ${n} transition${s}. Hover a ✦ chip to see why.`
     : res.note === 'no-ai' ? `Planned ${n} transition${s} with the DJ rules. (Claude's AI isn't available on this copy of Seam.)`
