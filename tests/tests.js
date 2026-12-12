@@ -17,6 +17,7 @@ import { autoTransition, smartReorder, camelotDistance, pathCost } from '../js/a
 import { Editor, NUDGE } from '../js/editor.js';
 import { structure, candidates, rulePlan, planMix, TECHNIQUES, firstVerse, chorusEnds, phraseOffset, researchCandidates, researchPoints, RESEARCH_TYPES, overlapSeconds, phrase32, phraseCandidates, songMap } from '../js/dj.js';
 import { exampleOf, collectExamples, learnStyle, isMine } from '../js/style.js';
+import { train as trainModel, modelPick, examplesFrom } from '../js/learn.js';
 
 const SR = 44100;
 const results = [];
@@ -816,6 +817,26 @@ await test('Lyrics map: repeated lines are the chorus, one-offs the verses, a la
   const types = secs.map(x => x.type).join(' > ');
   const q = queriesFor({ name: 'Kajra Re Full Song Bunty Aur Babli Aishwarya, Abhishek (Official Video) [4K]' });
   return { ok: types === 'Intro > Verse > Chorus > Verse > Chorus > Instrumental > Bridge > Chorus > Outro' && q[0].startsWith('Kajra Re'), detail: `${types} | queries: ${q.slice(0, 3).join(' / ')}` };
+});
+
+await test('Learning: nets trained on your hand-made transitions find the same habit on songs they have not seen', async () => {
+  // Your habit: leave as the second drop starts, mix 8 bars, bring B in 4 bars into its intro.
+  const songs = ['p', 'q', 'r', 's', 't', 'u'].map((n, i) => clubSong(n, 122 + i, ['8A', '9A', '8A', '7A', '8B', '9A'][i]));
+  const tracks = new Map(songs.map(T => [T.id || T.name, T]));
+  songs.forEach(T => { if (!T.id) T.id = T.name; });
+  const habit = (A, B) => {
+    const d = songMap(A).sections.filter(x => x.type === 'Drop')[1] || songMap(A).sections[2];
+    return { auto: false, aOut: A.firstBeat + d.startBar * 240 / A.bpm, bIn: B.firstBeat + 4 * 240 / B.bpm, bars: 8, tempoMatch: true, styles: { volume: 'overlap', stems: 'rhythmSwap' } };
+  };
+  const mk = (id, ids) => ({ id, trackIds: ids, trans: Object.fromEntries(ids.slice(1).map((b, i) => [`${ids[i]}>${b}`, habit(tracks.get(ids[i]), tracks.get(b))])) });
+  const mixes = [mk('m1', ['p', 'q', 'r']), mk('m2', ['r', 's'])];
+  const before = JSON.stringify(mixes);
+  const model = await trainModel(mixes, tracks);
+  const A = tracks.get('t'), B = tracks.get('u'), want = habit(A, B);
+  const p = modelPick(model, A, B);
+  const wantS = Math.round((want.aOut - A.firstBeat) * A.bpm / 240);
+  const ok = p && Math.abs(p.s - wantS) <= 2 && Math.abs(p.j - 4) <= 2 && p.L === 8 && JSON.stringify(mixes) === before && examplesFrom(mixes, tracks).length === 3;
+  return { ok, detail: `trained on ${model.n} | loss exit ${model.loss.exit} entry ${model.loss.entry} | picked A bar ${p?.s} (yours ${wantS}), B bar ${p?.j} (yours 4), ${p?.L} bars` };
 });
 
 const pass = results.filter(r => r.ok).length;
