@@ -17,6 +17,7 @@ import { autoTransition, smartReorder, camelotDistance, pathCost } from '../js/a
 import { Editor, NUDGE } from '../js/editor.js';
 import { structure, candidates, rulePlan, planMix, TECHNIQUES, firstVerse, chorusEnds, phraseOffset, researchCandidates, researchPoints, RESEARCH_TYPES, overlapSeconds, phrase32, phraseCandidates, songMap } from '../js/dj.js';
 import { exampleOf, collectExamples, learnStyle, isMine } from '../js/style.js';
+import { wordplayPoints, wordplayTransition } from '../js/wordplay.js';
 import { train as trainModel, modelPick, examplesFrom } from '../js/learn.js';
 
 const SR = 44100;
@@ -817,6 +818,24 @@ await test('Lyrics map: repeated lines are the chorus, one-offs the verses, a la
   const types = secs.map(x => x.type).join(' > ');
   const q = queriesFor({ name: 'Kajra Re Full Song Bunty Aur Babli Aishwarya, Abhishek (Official Video) [4K]' });
   return { ok: types === 'Intro > Verse > Chorus > Verse > Chorus > Instrumental > Bridge > Chorus > Outro' && q[0].startsWith('Kajra Re'), detail: `${types} | queries: ${q.slice(0, 3).join(' / ')}` };
+});
+
+await test('Wordplay: finds where A ends a line on a word B starts a line with, and cuts exactly there', async () => {
+  const A = clubSong('wa', 124, '8A'), B = clubSong('wb', 126, '8A');
+  const lrc = rows => rows.map(([t, w]) => `[${String(Math.floor(t / 60)).padStart(2, '0')}:${(t % 60).toFixed(2).padStart(5, '0')}] ${w}`).join('\n');
+  // placeholder lyrics: A's chorus line ends on "tonight"; B's verse starts with "tonight"
+  const aRows = []; for (let t = 20; t < A.duration * 0.9; t += 4) aRows.push([t, t > A.duration * 0.6 && t < A.duration * 0.62 + 4 ? 'we keep on dancing all tonight' : `filler line number ${Math.round(t)}`]);
+  const bRows = []; for (let t = 10; t < B.duration * 0.8; t += 4) bRows.push([t, Math.abs(t - 30) < 0.1 ? 'tonight the city lights are on' : `other words here ${Math.round(t)}`]);
+  A.lyricMap = { lines: parseLrc(lrc(aRows)) }; B.lyricMap = { lines: parseLrc(lrc(bRows)) };
+  const noWords = !JSON.stringify(A.lyricMap).includes('tonight');
+  const pts = wordplayPoints(A, B);
+  const c = pts[0];
+  const tr = wordplayTransition(A, B, c);
+  const v = buildTimeline([A, B], [tr]);
+  const cutT = v[1].Ts + v[1].D0 / 2;   // the middle of the window, where the volume cuts
+  const aPos = posAt(v[0], cutT), bPos = posAt(v[1], cutT);
+  const ok = noWords && pts.length >= 1 && c.cutB === 30 && Math.abs(bPos - 30) < 0.02 && Math.abs(aPos - c.cutA) < 60 / 124 / 3 + 0.02 && validateTransition(tr).length === 0 && tr.styles.volume === 'centerCut';
+  return { ok, detail: `${pts.length} found | A cut ${c?.cutA?.toFixed(2)} (A at ${aPos.toFixed(2)} at the cut), B in on ${c?.cutB} (B at ${bPos.toFixed(2)}) | ${c?.partA} > ${c?.partB} | words kept: ${!noWords}` };
 });
 
 await test('Learning: nets trained on your hand-made transitions find the same habit on songs they have not seen', async () => {
