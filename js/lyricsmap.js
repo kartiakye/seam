@@ -7,7 +7,7 @@
 // lined up with the song's own vocals (the AI vocal stem when it's there) first.
 
 const API = 'https://lrclib.net/api';
-export const LYRIC_V = 2;
+export const LYRIC_V = 3;
 const JUNK = /\b(full|video|song|songs|lyrics?|lyrical|official|audio|music|hd|4k|hq|mp3|from|movie|feat\.?|ft\.?|remastered|version|title track)\b/gi;
 
 export function queriesFor(T) {
@@ -26,6 +26,10 @@ export function queriesFor(T) {
   return out;
 }
 
+// Words too common to make a wordplay on their own (they can still be part of a two-word match).
+const STOP = new Set('a an the i im me my you your u ur we us our he she it its they them and or but so to of in on at for with is are was be been do did just like that this oh ooh ah yeah yea hey la na da uh mm'.split(' '));
+export function hash(str) { let h = 0; for (let i = 0; i < str.length; i++) h = (h * 31 + str.charCodeAt(i)) | 0; return (h >>> 0).toString(36); }
+
 export function parseLrc(text) {
   const lines = [];
   for (const row of String(text || '').split('\n')) {
@@ -34,9 +38,12 @@ export function parseLrc(text) {
     const words = row.replace(/\[[^\]]*\]/g, '').trim();
     const norm = words.toLowerCase().normalize('NFKD').replace(/[^\p{L}\p{N}]+/gu, '');
     // keep only a short hash of the line (to spot repeats), never the words
-    let h = 0; for (let i = 0; i < norm.length; i++) h = (h * 31 + norm.charCodeAt(i)) | 0;
-    const key = norm.length >= 4 ? (h >>> 0).toString(36) : '';
-    for (const t of tags) lines.push({ t: Number(t[1]) * 60 + Number(t[2]), key });
+    const key = norm.length >= 4 ? hash(norm) : '';
+    // for wordplay: hashes of the first and last one or two words, and how many words there are
+    const w = words.toLowerCase().normalize('NFKD').replace(/[\u0300-\u036f]/g, '').split(/[^\p{L}\p{N}']+/u).map(x => x.replace(/'/g, '')).filter(Boolean);
+    const wp = w.length ? { n: w.length, f1: hash(w[0]), f2: w.length > 1 ? hash(w[0] + ' ' + w[1]) : '', l1: hash(w[w.length - 1]), l2: w.length > 1 ? hash(w[w.length - 2] + ' ' + w[w.length - 1]) : '',
+      fl: w[0].length, ll: w[w.length - 1].length, fs: STOP.has(w[0]) ? 1 : 0, ls: STOP.has(w[w.length - 1]) ? 1 : 0 } : null;
+    for (const t of tags) lines.push({ t: Number(t[1]) * 60 + Number(t[2]), key, ...(wp ? { wp } : {}) });
   }
   return lines.sort((a, b) => a.t - b.t);
 }
@@ -150,5 +157,5 @@ export async function lyricSections(T, { vocal = null, signal } = {}) {
   const shifted = lines.map(l => ({ ...l, t: l.t + offset }));
   const sections = sectionsFromLines(shifted, dur);
   if (!sections) return null;
-  return { v: LYRIC_V, lines: shifted.map(l => ({ t: Math.round(l.t * 100) / 100, key: l.key })), sections, source: { site: 'LRCLIB', id: pick.id, track: pick.trackName, artist: pick.artistName, duration: pick.duration, offset, conf } };
+  return { v: LYRIC_V, lines: shifted.map(l => ({ t: Math.round(l.t * 100) / 100, key: l.key, ...(l.wp ? { wp: l.wp } : {}) })), sections, source: { site: 'LRCLIB', id: pick.id, track: pick.trackName, artist: pick.artistName, duration: pick.duration, offset, conf } };
 }

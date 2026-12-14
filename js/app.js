@@ -11,6 +11,7 @@ import { autoTransition, smartReorder, camelotOf, PLACEMENT_V } from './auto.js'
 import { planMix, radioTransition, vocalBarsFrom, songMap, pairScore, rulePlan } from './dj.js';
 import { lyricSections, sectionsFromLines, LYRIC_V } from './lyricsmap.js';
 import { matchSet, energyArc, pairMode } from './setbuilder.js';
+import { wordplayPoints, wordplayTransition } from './wordplay.js';
 import { train as trainModel, loadModel, saveModel, modelTransition, describeModel, modelOn, setModelOn, modelOrder } from './learn.js';
 import { collectExamples, learnStyle, save as saveStyle, forget as forgetStyle, isMine, exampleOf, pin as pinStyle } from './style.js';
 import { STEMS, STEM_LABELS } from './stems.js';
@@ -690,6 +691,7 @@ function renderStrip() {
   $('#reorderBtn').disabled = ids.length < 3;
   $('#undoReorder').hidden = !S.reorderUndo;
   $('#djBtn').disabled = ids.length < 2 || !!S.djRun;
+  $('#wordBtn').disabled = ids.length < 2 || !!S.djRun;
   $('#undoDj').hidden = !S.djUndo || !!S.djRun;
   applyTempo();
   $('#syncOn').checked = !!S.mix.sync?.on;
@@ -715,7 +717,7 @@ function renderStrip() {
         label = `${t.tr.auto ? 'Auto' : 'Custom'} · ${tm.matched ? `${t.tr.bars} bar${t.tr.bars === 1 ? '' : 's'}` : `${tm.D.toFixed(0)} s fade`}`;
       }
       const why = t?.tr.dj?.why;
-      html += `<button class="chip ${i === S.sel ? 'on' : ''} ${on ? '' : 'off'} ${t?.tr.dj ? 'djc' : ''}" data-sel="${i}" title="${esc(why ? `${t.tr.dj.by === 'ai' ? 'AI DJ' : 'DJ rules'}: ${why}\nClick to edit.` : 'Edit this transition')}">${t?.tr.dj ? '✦ ' : ''}${esc(label)}</button>`;
+      html += `<button class="chip ${i === S.sel ? 'on' : ''} ${on ? '' : 'off'} ${t?.tr.dj ? 'djc' : ''}" data-sel="${i}" title="${esc(why ? `${({ ai: 'AI DJ', model: 'Learned from you', wordplay: 'Wordplay' })[t.tr.dj.by] || 'DJ rules'}: ${why}\nClick to edit.` : 'Edit this transition')}">${t?.tr.dj ? '✦ ' : ''}${esc(label)}</button>`;
     }
   });
   el.innerHTML = html;
@@ -1075,6 +1077,39 @@ $('#forgetStyle').addEventListener('click', async e => {
   forgetStyle();
   toast('Forgot your remembered transitions.');
 });
+// Wordplay: cut A into B on a word they share (from the synced lyrics). Only the selected pair.
+$('#wordBtn').addEventListener('click', async () => {
+  if (S.djRun) return;
+  const ids = S.mix.trackIds, sel = S.sel;
+  if (sel == null || sel >= ids.length - 1) { toast('Tap the transition chip between two songs first, then Wordplay.'); return; }
+  const A = S.tracks.get(ids[sel]), B = S.tracks.get(ids[sel + 1]);
+  if (!A || !B) return;
+  const missing = [A, B].filter(T => !T.lyricMap?.lines?.some(l => l.wp));
+  if (missing.length) {
+    const tried = missing.filter(T => T.lyricTried && T.lyricMap === undefined && Date.now() - T.lyricTried < 6e5);
+    if (tried.length === missing.length) { toast(`No synced lyrics found for ${missing.map(T => T.name.slice(0, 30)).join(' or ')}, so there are no words to play on.`); return; }
+    missing.forEach(T => findLyricMap(T, { force: true, quiet: true }));
+    toast(`Getting the lyrics for ${missing.map(T => T.name.slice(0, 30)).join(' and ')}… press Wordplay again in a few seconds.`);
+    return;
+  }
+  const pts = wordplayPoints(A, B);
+  if (!pts.length) { toast(`No wordplay here: none of ${A.name.slice(0, 30)}'s lines end on a word that ${B.name.slice(0, 30)} starts a line with. Try another pair or order.`); return; }
+  if (!(await confirmDiscard())) return;
+  stopAll();
+  const k = pairKey(ids[sel], ids[sel + 1]);
+  S.wordIdx = S.wordIdx || {};
+  const prev = S.mix.trans[k];
+  const n = prev?.dj?.by === 'wordplay' ? ((S.wordIdx[k] ?? -1) + 1) % pts.length : 0;
+  S.wordIdx[k] = n;
+  if (prev?.dj?.by !== 'wordplay') S.djUndo = { [k]: prev ? cloneTr(prev) : null };
+  S.mix.trans[k] = wordplayTransition(A, B, pts[n], n, pts.length);
+  closeEditor(true);
+  saveMix(); renderStrip(); renderEditor();
+  await openEditor(sel);
+  const fmt = t => `${Math.floor(t / 60)}:${String(Math.floor(t % 60)).padStart(2, '0')}`;
+  toast(`Wordplay ${n + 1} of ${pts.length}: cuts at ${fmt(pts[n].cutA)} in A (${pts[n].partA || 'a line'}) into ${fmt(pts[n].cutB)} in B (${pts[n].partB || 'a line'}). Previewing.${pts.length > 1 ? ' Press again for the next.' : ''} Undo DJ brings back what you had.`);
+  startPreview();
+});
 $('#djStop').addEventListener('click', () => S.djRun?.abort());
 $('#undoDj').addEventListener('click', () => {
   if (!S.djUndo) return;
@@ -1349,7 +1384,7 @@ async function startPreview(fromRel) {
   S.play = play;
   $('#previewBtn').textContent = '■ Stop';
   await engine.play(voices, {
-    from: Math.max(0, base + rel), until: base + D + 1.5,
+    from: Math.max(0, base + rel), until: base + D + (tr.wordplay ? 6 : 1.5),
     onEnd: () => { if (S.play === play) startPreview(); },
     onStatus: splitStatus,
   });
@@ -1695,7 +1730,7 @@ async function boot() {
   for (const T of S.tracks.values()) if (!T.vocalBars && engine.ai.has(T.id)) learnVocals(T.id);
   // lyric maps from an older version: work them out again from the stored line times, or look again
   for (const T of S.tracks.values()) if (T.lyricMap && T.lyricMap.v !== LYRIC_V) {
-    if (T.lyricMap.lines) { const sec = sectionsFromLines(T.lyricMap.lines, T.duration); if (sec) { T.lyricMap.sections = sec; T.lyricMap.v = LYRIC_V; saveTrack(T); continue; } }
+    if (T.lyricMap.lines && T.lyricMap.lines.some(l => l.wp)) { const sec = sectionsFromLines(T.lyricMap.lines, T.duration); if (sec) { T.lyricMap.sections = sec; T.lyricMap.v = LYRIC_V; saveTrack(T); continue; } }
     delete T.lyricTried; delete T.lyricMap;
   }
   // songs added before cue points came from the lyrics: look them up quietly, playlist first
