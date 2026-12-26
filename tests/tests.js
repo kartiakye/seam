@@ -4,7 +4,7 @@ import { analyze, keyFromSamples, camelot, loudness, fft, GRID_OK } from '../js/
 import { renderOffline, loopBuffer, TARGET_LUFS, stemRegions } from '../js/engine.js';
 import { splitRegion, regionSlice, STEMS } from '../js/stems.js';
 import { AiStems, stemPeaks } from '../js/aistems.js';
-import { buildTimeline, transitionTiming, posAt, rateAt, timeAtPos, syncMatch, keyShift, syncRatios, keepPlace, mixLoop, heardPos, unlooped } from '../js/timeline.js';
+import { buildTimeline, transitionTiming, posAt, rateAt, timeAtPos, syncMatch, keyShift, syncRatios, keepPlace, mixLoop, heardPos, unlooped, loopNow } from '../js/timeline.js';
 import {
   evalCurve, applyPreset, setLoop, loopOf, loopPlan, setStyle, transitionLabel, validateTransition, migrateTransition, resolveCurves, PRESETS, setCurve, STEM_KEYS,
 } from '../js/curves.js';
@@ -398,6 +398,29 @@ await test('Loop buttons during a transition: loops on the beat, changes length,
       && worst < 0.002 && n > 2000 && sameB && !!late.why && unlooped(v).out === plan[0].out,
     detail: `4 beats from 21.5 s: at 24.2 s you hear ${a[2].toFixed(2)} s; left at ${end.toFixed(2)} s; largest error against the song ${worst.toExponential(1)} over ${n} points; next song unmoved: ${sameB}`,
   };
+});
+
+await test('Loop window: its sides set the length and the middle moves it, on the beat, also in a mix with no beat-match and while playing', async () => {
+  const host = document.getElementById('hidden'), b = noiseBuf(120, 0.1, 3), got = [];
+  host.innerHTML = '<div id="ed"><div class="overs"></div><div id="deck1"></div><div id="deck2"></div><div id="deck3"></div><div class="canvasWrap" style="width:800px"><canvas id="edCanvas"></canvas><canvas id="edOverlay"></canvas></div></div>';
+  const same = (l, beats, start) => l.beats === beats && near(l.start || 0, start, 1e-6);
+  for (const [name, t, bpmB] of [['beat-matched', tr({ aOut: 60, bIn: 20, bars: 8 }), 120], ['plain fade', tr({ aOut: 60, bIn: 3, bars: null, seconds: 16 }), 150]]) {
+    const ed = new Editor(host.querySelector('#ed'), { onChange() {}, onTrackChange() {} }), A = gridded(b), B = gridded(b, bpmB);
+    ed.cv.setPointerCapture = () => {};
+    setLoop(t, { beats: 8, start: 4 });
+    ed.set(A, B, t); ed.size(800, ed.cssH); ed.fit(); ed.draw();
+    const y = ed.laneOf('a')[0] + 20, aOut = t.aOut, D = ed.timing.D, px = ed.timing.beat * ed.view.pps;
+    const ev = x => { const r = ed.cv.getBoundingClientRect(); return { button: 0, type: 'pointerup', pointerId: 1, pointerType: 'mouse', clientX: r.left + x, clientY: r.top + y }; };
+    const drag = (beat, by) => { const x = ed.x(beat * ed.timing.beat); ed.down(ev(x)); ed.move(ev(x + by * px)); ed.up(ev(x + by * px)); return { ...loopOf(t) }; };
+    const l1 = drag(12, -3.8), l2 = drag(4, -2.1), l3 = drag(4, 5.2);                      // right side in, left side out, the window along
+    const loop = buildTimeline([A, B], [t])[0].out.loop, still = t.aOut === aOut && ed.timing.D === D;
+    ed.popUndo();
+    got.push({ name, l1, l2, l3, ok: same(l1, 4, 4) && same(l2, 6, 2) && same(l3, 6, 7) && loop?.beats === 6 && loop.start === 7 && still && same(loopOf(t), 6, 2) && !validateTransition(t).length });
+  }
+  // While playing, a planned loop is changed from the pass you hear.
+  const v = buildTimeline([gridded(b), gridded(b)], [tr({ aOut: 60, bIn: 20, bars: 8, styles: { loop: 'l4' } })])[0], on = loopNow(v, 63), w = mixLoop(v, 63, { beats: 2, shift: 1 }).v, l = loopNow(w, 65);
+  const live = on.planned && on.beats === 4 && l.beats === 2 && l.src === 1 && !l.planned && heardPos(w, 66.1) >= 60.5 && heardPos(w, 66.1) < 61.5 && loopNow(mixLoop(v, 63, { exit: true }).v, 70) === null;
+  return { ok: got.every(g => g.ok) && live, detail: got.map(g => `${g.name}: ${[g.l1, g.l2, g.l3].map(q => `${q.beats} beats from ${q.start}`).join(' → ')}`).join('; ') + `; changed while playing: ${live}` };
 });
 
 await test('10. Mix off plays back to back with no transitions; on restores the saved ones', async () => {
