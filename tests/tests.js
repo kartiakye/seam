@@ -1,15 +1,15 @@
 // Acceptance tests from the reproduction spec, plus unit tests. DSP tests render the real
 // engine graph with OfflineAudioContext and measure the output.
 import { analyze, keyFromSamples, camelot, loudness, fft, GRID_OK } from '../js/analysis.js';
-import { renderOffline, loopBuffer, TARGET_LUFS, stemRegions } from '../js/engine.js';
+import { Engine, renderOffline, loopBuffer, TARGET_LUFS, stemRegions } from '../js/engine.js';
 import { splitRegion, regionSlice, STEMS } from '../js/stems.js';
 import { AiStems, stemPeaks } from '../js/aistems.js';
-import { buildTimeline, transitionTiming, posAt, rateAt, timeAtPos, syncMatch, keyShift, syncRatios, keepPlace, mixLoop, heardPos, unlooped, loopNow } from '../js/timeline.js';
+import { buildTimeline, transitionTiming, posAt, rateAt, timeAtPos, syncMatch, keyShift, keyAt, syncRatios, keepPlace, mixLoop, heardPos, unlooped, loopNow } from '../js/timeline.js';
 import {
   evalCurve, applyPreset, setLoop, loopOf, loopPlan, setStyle, transitionLabel, validateTransition, migrateTransition, resolveCurves, PRESETS, setCurve, STEM_KEYS,
 } from '../js/curves.js';
 import { PRESETS as LEGACY } from '../js/legacy-presets.js';
-import { autoTransition, smartReorder, camelotDistance, pathCost } from '../js/auto.js';
+import { camelotOf, autoTransition, smartReorder, camelotDistance, pathCost } from '../js/auto.js';
 import { Editor, NUDGE } from '../js/editor.js';
 import { structure, cuePoints, phraseOffset } from '../js/sections.js';
 import { lowToHigh, energyOf, energyLevel } from '../js/auto.js';
@@ -18,7 +18,7 @@ import { findBeat } from '../js/beat.js';
 import { pickTransitions, judge, title, FEATURES } from '../js/picker.js';
 import { Taste, hits } from '../js/taste.js';
 import { StemService } from '../js/stemsvc.js';
-import { wsola, StretchStream } from '../js/stretch.js';
+import { wsola, pitchSteps, StretchStream } from '../js/stretch.js';
 
 import { pulseOf, pulseAt } from '../js/pulse.js';
 
@@ -1047,6 +1047,36 @@ await test('Beat finder: swung drums under a loud tune, off-beat hats and a late
   for (let t = 0, k = 0; t < dur - 1; t += 0.37 + 0.2 * Math.abs(rand()), k++) hit(t, [330, 392, 440, 523][k % 4], 0.35, 4000);
   const g = findBeat(x, sr), off = ((g.firstBeat - 0.2) / P % 1 + 1) % 1;
   return { ok: g.conf >= GRID_OK && near(g.bpm, 93, 0.1) && Math.min(off, 1 - off) < 0.05, detail: `${g.bpm} BPM (93), confidence ${g.conf}, beats off by ${(Math.min(off, 1 - off) * P * 1000).toFixed(0)} ms` };
+});
+
+// ---------- pitch ----------
+await test('Pitch: 1 or 2 semitones up or down is exact, the beat stays put, and the stems still add up', async () => {
+  const sr = 44100, dur = 12, ctx = new OfflineAudioContext(2, sr, sr), eng = Object.assign(new Engine(), { ctx });
+  const tone = new Float32Array(sr * dur), clicks = new Float32Array(sr * dur);
+  for (let i = 0; i < tone.length; i++) tone[i] = 0.2 * Math.sin(2 * Math.PI * 440 * i / sr) + 0.1 * Math.sin(2 * Math.PI * 660 * i / sr);
+  for (let t = 0.5; t < dur - 0.1; t += 0.5) for (let i = 0, a = Math.round(t * sr); i < 400; i++) clicks[a + i] = 0.7 * Math.exp(-i / 60) * Math.sin(i * 0.3);
+  const buf = x => { const b = ctx.createBuffer(2, x.length, sr); b.copyToChannel(x, 0); b.copyToChannel(x, 1); return b; };
+  const mix = buf(tone.map((v, i) => v + clicks[i])), out = [];
+  let ok = true;
+  for (const n of [-2, -1, 1, 2]) {
+    const p = await eng.shiftPitch(mix, 'pitch-test', n), y = p.getChannelData(0), want = 440 * 2 ** (n / 12);
+    const part = x => { const z = new Float32Array(x.length); for (const _ of pitchSteps(x, 0, sr, p.grains, z)); return z; };
+    const a = part(tone), b = part(clicks);
+    let sum = 0, worst = 0;
+    for (let i = 0; i < y.length; i++) sum = Math.max(sum, Math.abs(y[i] - a[i] - b[i]));
+    // a middle piece on its own is the same as that piece of the whole
+    const s0 = 3 * sr, len = 2 * sr, x0 = s0 - 4410, cut = new Float32Array(len);
+    for (const _ of pitchSteps(tone.subarray(x0, s0 + len + 4410), x0, sr, p.grains, cut, s0));
+    for (let i = 0; i < len; i++) sum = Math.max(sum, Math.abs(cut[i] - a[s0 + i]));
+    const power = f => { let re = 0, im = 0; for (let i = 0, m = sr * 4; i < m; i++) { const w = 0.5 - 0.5 * Math.cos(2 * Math.PI * i / m), q = 2 * Math.PI * f * i / sr; re += w * a[4 * sr + i] * Math.cos(q); im += w * a[4 * sr + i] * Math.sin(q); } return Math.hypot(re, im); };
+    let best = 0, bp = 0;
+    for (let f = want * 0.97; f < want * 1.03; f += 0.25) { const v = power(f); if (v > bp) { bp = v; best = f; } }
+    for (let t = 1; t < dur - 1; t += 0.5) { let m = 0, at = 0; for (let i = Math.round((t - 0.1) * sr); i < (t + 0.1) * sr; i++) if (Math.abs(b[i]) > m) { m = Math.abs(b[i]); at = i; } worst = Math.max(worst, Math.abs(at / sr - t)); }
+    ok &&= y.length === mix.length && sum < 1e-5 && Math.abs(best - want) < 1.5 && worst < 0.013;
+    out.push(`${n > 0 ? '+' : ''}${n}: ${best.toFixed(1)} Hz (${want.toFixed(1)}), clicks within ${(worst * 1000).toFixed(1)} ms`);
+  }
+  const keys = keyAt('8A', 1) === '3A' && keyAt('8A', -2) === '6A' && keyAt('1B', 2) === '3B' && keyAt(null, 1) === null, X = { key: { camelot: '8A' }, semis: 1 }, Y = { key: { camelot: '3A' } };
+  return { ok: ok && keys && keyShift(X, Y) === 0 && camelotOf(X) === '3A', detail: out.join('; ') };
 });
 
 // ---------- the transition picker ----------
