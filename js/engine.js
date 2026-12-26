@@ -7,7 +7,7 @@ import * as db from './db.js';
 import { PHONE } from './device.js';
 import { posAt, rateAt, timeAtPos, loopSemis, mixLoop, loopNow } from './timeline.js';
 import { evalCurve, MAP, PARAMS, STEM_PARAM, usesStems, loopPlan } from './curves.js';
-import { wsola, wsolaSteps, wsolaReplay, pitchGlide, pitchReplay, StretchStream } from './stretch.js';
+import { wsola, wsolaSteps, wsolaReplay, pitchGlide, pitchReplay, pitchGrains, pitchSteps, StretchStream } from './stretch.js';
 import { STEMS } from './stems.js';
 import { StemService } from './stemsvc.js';
 import { AiStems } from './aistems.js';
@@ -18,6 +18,7 @@ const LOOP_XF = 0.004;      // loop jump crossfade
 // Decoded songs kept in memory, about 85 MB each: phones close a page that keeps too many.
 const CACHE_SIZE = PHONE ? 3 : 5;
 const MUTED_SIZE = PHONE ? 2 : 4;   // songs with some stems off, as big again
+const PITCHED_SIZE = PHONE ? 2 : 4;  // songs at another pitch, the same
 const AUTO_RATE = 200;      // automation points per second
 
 export const loudGain = T => (T.lufs == null ? 1 : Math.max(0.35, Math.min(2, Math.pow(10, (TARGET_LUFS - T.lufs) / 20))));
@@ -470,6 +471,7 @@ export class Engine {
     this.masterLevel = 0.9;
     this.ai = new AiStems();
     this.stems = new StemService(this.ai);
+    this.pitched = new Map(); // songs at another pitch: 'what it was made from|semitones' -> buf (a promise)
     this.muted = new Map();   // songs with some stems off: 'id|stems' -> { a, b, buf (a promise) }
     this.ai.on((what, id) => { if (what === 'done') { this.stems.drop(id); this.dropMuted(id); } });
   }
@@ -477,7 +479,7 @@ export class Engine {
   // Split the windows of this voice that use stems. A failed split plays without stems.
   prepareStems(v, buf, onProgress = null) {
     const regs = stemRegions(v, buf.sampleRate);
-    return Promise.all(regs.map(async r => this.stems.get(this.ctx, v.track.id, await this.getBuffer(v.track.id), r.s0, r.s1, onProgress)
+    return Promise.all(regs.map(r => (buf.grains ? this.pitchStems(v, buf, r, onProgress) : this.getBuffer(v.track.id).then(song => this.stems.get(this.ctx, v.track.id, song, r.s0, r.s1, onProgress)))
       .then(x => ({ ...r, bufs: x.bufs }))
       .catch(e => { console.warn('Stem split failed', e); return null; })))
       .then(list => list.filter(Boolean));
@@ -535,12 +537,58 @@ export class Engine {
     while (this.cache.size > CACHE_SIZE) this.cache.delete(this.cache.keys().next().value);
   }
 
-  forget(id) { this.cache.delete(id); this.dropMuted(id); }
+  forget(id) { this.cache.delete(id); for (const k of [...this.pitched.keys()]) if (k.startsWith(id + '|')) this.pitched.delete(k); this.dropMuted(id); }
   dropMuted(id) { for (const k of [...this.muted.keys()]) if (k.startsWith(id + '|')) this.muted.delete(k); }
 
-  // What voice v plays from: its song, or with stems off on its deck, the song without them. Only the
-  // part this mix plays is made. If that fails, the whole song plays.
+  // A song (or what is left of it with stems off) `semis` semitones higher or lower, at the same speed and
+  // with everything where it was. The grains are kept with it, so its stems can be moved alike.
+  shiftPitch(buf, id, semis) {
+    const name = `${buf.seamKey ?? id}|p${semis}`, was = this.pitched.get(name);
+    this.pitched.delete(name);
+    const p = was || (async () => {
+      const sr = buf.sampleRate, n = buf.length, L = buf.getChannelData(0), mono = new Float32Array(n);
+      const R = buf.numberOfChannels > 1 ? buf.getChannelData(1) : L;
+      for (let i = 0; i < n; i++) mono[i] = L[i] + R[i];
+      const grains = await this.findGrains(mono, sr, semis), out = this.ctx.createBuffer(buf.numberOfChannels, n, sr);
+      for (let c = 0; c < buf.numberOfChannels; c++) await soft(pitchSteps(buf.getChannelData(c), 0, sr, grains, out.getChannelData(c)), () => true);
+      return Object.assign(out, { grains, seamKey: name });
+    })();
+    if (!was) p.catch(() => { if (this.pitched.get(name) === p) this.pitched.delete(name); });
+    this.pitched.set(name, p);
+    while (this.pitched.size > PITCHED_SIZE) this.pitched.delete(this.pitched.keys().next().value);
+    return p;
+  }
+  // In a worker, or here if there is none.
+  findGrains(mono, sr, semis) {
+    return new Promise((resolve, reject) => {
+      const here = () => { try { resolve(pitchGrains(mono, sr, semis)); } catch (e) { reject(e); } };
+      let w;
+      try { w = new Worker(new URL('./pitch-worker.js', import.meta.url), { type: 'module' }); } catch (e) { here(); return; }
+      w.onmessage = ({ data }) => { w.terminate(); if (data.error) here(); else resolve(data.grains); };
+      w.onerror = () => { w.terminate(); here(); };
+      w.postMessage({ mono, sr, semis });
+    });
+  }
+  // The stems of region r at the pitch of buf. A little more of each is read, for the grains at the edges.
+  async pitchStems(v, buf, r, onProgress) {
+    const sr = buf.sampleRate, more = Math.round(0.1 * sr), n = Math.min(buf.length, r.s1) - r.s0, bufs = {};
+    const wide = await this.stems.get(this.ctx, v.track.id, await this.getBuffer(v.track.id), r.s0 - more, r.s1 + more, onProgress);
+    for (const k of STEMS) {
+      const b = bufs[k] = this.ctx.createBuffer(2, n, sr);
+      for (let c = 0; c < 2; c++) await soft(pitchSteps(wide.bufs[k].getChannelData(c), wide.s0, sr, buf.grains, b.getChannelData(c), r.s0), () => true);
+    }
+    return { bufs };
+  }
+
+  // What voice v plays from: its song, at the pitch it is set to.
   async voiceBuffer(v) {
+    const buf = await this.songBuffer(v);
+    if (!v.semis) return buf;
+    return this.shiftPitch(buf, v.track.id, v.semis).catch(e => { console.warn('could not change the pitch of', v.track.name, e); return buf; });
+  }
+  // Its song, or with stems off on its deck, the song without them. Only the
+  // part this mix plays is made. If that fails, the whole song plays.
+  async songBuffer(v) {
     const buf = await this.getBuffer(v.track.id), off = offStems(v);
     if (!off.length) return buf;
     const id = v.track.id, name = `${id}|${off.join()}`, was = this.muted.get(name), sr = buf.sampleRate;
@@ -590,8 +638,9 @@ export class Engine {
   async prepare(voices, from, onStatus = null, alive = () => true) {
     const first = voices.filter(v => v.end > from && v.Ts < from + 20);
     const muting = first.some(v => offStems(v).length);
-    if (muting) onStatus?.('stems');
+    if (muting) onStatus?.('stems'); else if (first.some(v => v.semis)) onStatus?.('pitch');
     const bufs = await Promise.all(first.map(v => this.voiceBuffer(v)));
+    if (!muting) onStatus?.(null);
     const needStems = muting || first.some((v, i) => stemRegions(v, bufs[i].sampleRate).length);
     if (needStems) onStatus?.('stems');
     const stemSets = await Promise.all(first.map((v, i) => this.prepareStems(v, bufs[i])));

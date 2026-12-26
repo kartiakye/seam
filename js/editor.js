@@ -2,7 +2,7 @@
 // plays any song on top. Stopped, it shows the transition you're editing, with its window, curves,
 // loop and Deck 3 clips to drag, and the marker where Play starts. While the mix plays it follows
 // along, with the playhead in the middle. Above it, each song has its whole waveform to seek in.
-import { posAt, timeAtPos, rateAt, transitionTiming, buildTimeline, gridOk, rhoOf, layerMatch, MAX_TEMPO, loopNow, beatsInto } from './timeline.js';
+import { posAt, timeAtPos, rateAt, transitionTiming, buildTimeline, gridOk, rhoOf, semisOf, keyAt, MAX_PITCH, layerMatch, MAX_TEMPO, loopNow, beatsInto } from './timeline.js';
 import { PARAMS, INGREDIENTS, resolveCurves, setCurve, evalCurve, SEGS, MAP, cloneTr, gapName, loopOf, loopPlan, setLoop, beatsLabel } from './curves.js';
 import { camelotOf } from './auto.js';
 import { cuePoints, CUE_COLORS } from './sections.js';
@@ -21,8 +21,8 @@ const STEM_CHIPS = [['drums', 'Drums'], ['bass', 'Bass'], ['vocals', 'Vocals'], 
 export class Editor {
   // hooks: onChange(tr), onTrackChange(T), onSeekMix(t) to play from mix time t, sync(), getStemPeaks(id), and for Deck 3
   // onLayers() after a clip changed, onAddLayer(track id) and library() -> songs to choose from.
-  constructor(root, { onChange, onTrackChange, sync = () => false, getStemPeaks = null, onLayers = () => {}, onAddLayer = () => {}, library = () => [], onSeekMix = () => {}, onTempo = () => {}, onTempoDone = () => {}, onTempoBox = () => {}, onStem = () => {} }) {
-    Object.assign(this, { root, onChange, onTrackChange, sync, onLayers, onAddLayer, library, onSeekMix, onTempo, onTempoDone, onTempoBox, onStem });
+  constructor(root, { onChange, onTrackChange, sync = () => false, getStemPeaks = null, onLayers = () => {}, onAddLayer = () => {}, library = () => [], onSeekMix = () => {}, onTempo = () => {}, onTempoDone = () => {}, onTempoBox = () => {}, onStem = () => {}, onPitch = () => {} }) {
+    Object.assign(this, { root, onChange, onTrackChange, sync, onLayers, onAddLayer, library, onSeekMix, onTempo, onTempoDone, onTempoBox, onStem, onPitch });
     this.ing = null;        // ingredient being customised, or null
     this.param = null;      // its param being edited
     this.view = { t0: -8, pps: 40 };
@@ -65,6 +65,9 @@ export class Editor {
   buildPanel(el, i) {
     el.innerHTML = `<div class="dkh"><b class="dnum">${i + 1}</b><span class="tname"></span><span class="role"></span></div>
       <div class="dkm"><span class="tmeta"></span><span class="dbeats" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
+        <details class="menu keyset"><summary title="Pitch: move this song up or down, at the same speed"></summary><div class="menu-pop"><b>Pitch</b>
+          <div class="row">${Array.from({ length: 2 * MAX_PITCH + 1 }, (_, n) => n - MAX_PITCH).map(n => `<button data-semis="${n}" aria-pressed="false">${n > 0 ? '+' : n < 0 ? '−' : ''}${Math.abs(n)}</button>`).join('')}</div>
+          <span class="muted kinfo"></span></div></details>
         <details class="menu fixgrid"><summary title="Fix this song's beat grid">Grid</summary><div class="menu-pop">
           <label class="bpmf">BPM <input type="number" step="0.01" min="40" max="250" class="bpm"></label>
           <div class="row"><button data-act="half">÷2</button><button data-act="dbl">×2</button></div>
@@ -82,6 +85,7 @@ export class Editor {
     pitch.addEventListener('change', () => tempo(+pitch.value, true));
     el.querySelector('.pct').addEventListener('click', () => tempo(0, true));
     el.addEventListener('click', e => { const b = e.target.closest('[data-act="tempo"]'); if (b && cur()) this.onTempoBox(cur(), b); });
+    el.addEventListener('click', e => { const n = e.target.closest('[data-semis]')?.dataset.semis, T = n != null && cur(); if (T && +n !== semisOf(T)) { this.onPitch(T, +n); this.refreshHeads(); } });
     el.addEventListener('click', e => { const k = e.target.closest('[data-stem]')?.dataset.stem, T = k && cur(); if (T) { this.onStem(T, k); this.redraw(); } });
     el.querySelector('.bpm').addEventListener('change', e => {
       const T = this.track(side()), v = parseFloat(e.target.value);
@@ -342,9 +346,14 @@ export class Editor {
         b.disabled = !T; b.classList.toggle('on', on); b.setAttribute('aria-pressed', on);
         b.title = `${b.textContent} ${on ? 'on' : 'off'} for this song in this mix`;
       }
+      const semi = semisOf(T), own = T?.key?.camelot, st = Math.abs(semi) === 1 ? 'semitone' : 'semitones';
+      q('.keyset summary').textContent = !T ? '—' : `${camelotOf(T) || 'Pitch'}${semi ? ` ${semi > 0 ? '+' : '−'}${Math.abs(semi)}` : ''}`;
+      q('.keyset').classList.toggle('set', !!semi); q('.keyset').inert = !T;
+      q('.kinfo').textContent = `${semi ? `${Math.abs(semi)} ${st} ${semi > 0 ? 'up' : 'down'}` : 'Its own pitch'}${own ? semi ? `: ${own} plays as ${keyAt(own, semi)}` : ` (${own})` : ''}. The speed stays the same.`;
+      for (const b of el.querySelectorAll('[data-semis]')) { const on = +b.dataset.semis === semi; b.classList.toggle('on', on); b.setAttribute('aria-pressed', on); }
       if (!T) { q('.tmeta').textContent = ''; q('.cuepos').textContent = ''; mini.getContext('2d').clearRect(0, 0, mini.width, mini.height); return; }
       const rho = rhoOf(T), beat = 60 / T.bpm;
-      q('.tmeta').innerHTML = `<button data-act="tempo" title="Type an exact tempo"><b>${(T.bpm * rho).toFixed(1)}</b></button>${gridOk(T) ? '' : '<span class="warn" title="No clear beat grid: this song gets a short crossfade, not a beat-matched one">!</span>'} · ${camelotOf(T) || '—'}`;
+      q('.tmeta').innerHTML = `<button data-act="tempo" title="Type an exact tempo"><b>${(T.bpm * rho).toFixed(1)}</b></button>${gridOk(T) ? '' : '<span class="warn" title="No clear beat grid: this song gets a short crossfade, not a beat-matched one">!</span>'}`;
       const inp = q('.bpm');
       if (document.activeElement !== inp) inp.value = T.bpm.toFixed(2);
       const { D } = m.timing;

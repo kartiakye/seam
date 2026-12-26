@@ -1,6 +1,6 @@
 // Auto transitions and Smart Reorder, from each song's analysis.
 import { DEFAULT_STYLES, presetByKey } from './curves.js';
-import { beatMatchable, pickRate, SHORT_FADE, gridOk } from './timeline.js';
+import { beatMatchable, pickRate, SHORT_FADE, gridOk, keyAt, semisOf } from './timeline.js';
 import { PEAK_RATE } from './analysis.js';
 
 // ---------- keys ----------
@@ -16,7 +16,8 @@ export function camelotDistance(a, b) {
   if (x.l === y.l) return d <= 1 ? d : d + 1;
   return d === 0 ? 1 : d + 2;
 }
-export const camelotOf = T => T.key?.camelot || null;
+// The key a song plays in: its own, moved by its pitch setting in this mix.
+export const camelotOf = T => keyAt(T.key?.camelot, semisOf(T));
 
 // ---------- helpers ----------
 const mean = (a, i0, i1) => { let s = 0, c = 0; for (let i = Math.max(0, i0); i < Math.min(a.length, i1); i++) { s += a[i]; c++; } return c ? s / c : 0; };
