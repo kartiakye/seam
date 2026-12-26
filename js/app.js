@@ -6,7 +6,7 @@ import {
   PRESETS, INGREDIENTS, ING_KEYS, PARAMS, matchPreset, transitionLabel, hasCustomCurves, hasGap, gapName,
   applyPreset, setStyle, cloneTr, validateTransition, migrateTransition, loopOf, setLoop, effectOf, effectKey, LOOP_LENGTHS, beatsLabel,
 } from './curves.js';
-import { buildTimeline, transitionTiming, beatMatchable, gridOk, RAMP_BEATS, MAX_TEMPO, rhoOf, syncMatch, keyShift, pickRate, posAt, timeAtPos, syncRatios, EASES, layerVoice, keepPlace } from './timeline.js';
+import { buildTimeline, transitionTiming, beatMatchable, gridOk, RAMP_BEATS, MAX_TEMPO, rhoOf, syncMatch, keyShift, pickRate, posAt, timeAtPos, syncRatios, EASES, layerVoice, keepPlace, heardPos, unlooped } from './timeline.js';
 import { autoTransition, smartReorder, lowToHigh, energyOf, energyLevel, camelotOf, PLACEMENT_V } from './auto.js';
 import { DrumBeats } from './drumbeats.js';
 import { STEMS, STEM_LABELS } from './stems.js';
@@ -30,6 +30,8 @@ const S = {
   sel: null,     // index of the transition open in the editor
   draft: null,   // { k, tr, dirty } the editor works on a copy until Save
   busy: [],      // names being analysed
+  lost: new Set(),    // ids of songs whose audio isn't saved here
+  unsaved: new Set(), // ids of songs that only last until the page closes
   play: null,    // { kind: 'mix', voices, shuffled } or { kind: 'lib', ... }
   reorderUndo: null,
   cat: null,     // the song catalogue, once loaded
@@ -69,7 +71,7 @@ const findBeats = () => drumBeats.run([...mixTracks(), ...S.tracks.values()]);
 // The energy of a song, for a set that builds, and as 1-10 on its card.
 const energy = T => energyOf(T, S.cat?.entry(T)?.energy ?? null);
 const energy10 = T => energyLevel(energy(T));
-function saveTrack(T) { const { rho, stems, ...rest } = T; db.put('tracks', rest).catch(e => toast('Could not save: ' + e.message)); }
+function saveTrack(T) { if (S.unsaved.has(T.id)) return; const { rho, stems, ...rest } = T; db.put('tracks', rest).catch(e => toast('Could not save: ' + e.message)); }
 
 // ---------- tempo ----------
 // Each mix keeps its own tempo settings: m.tempo = { trackId: bpm } for songs you sped up or
@@ -172,7 +174,7 @@ function playLayers() {
   if (engine.riding && !S.play.shuffled) { retime(); return; }   // a new tempo is on its way: this goes with it
   const songs = S.play.voices.filter(v => !v.layer);
   for (const v of songs) v.stems = v.track.stems;
-  if (engine.looping) { toast('You\'ll hear that once you leave the loop.'); S.layersLate = true; return; }
+  if (engine.looping && !engine.looping.inMix) { toast('You\'ll hear that once you leave the loop.'); S.layersLate = true; return; }
   S.play.voices = [...songs, ...layerList().map(l => layerVoice(l, songs)).filter(Boolean)];
   engine.swap(S.play.voices, splitStatus).catch(e => console.warn(e));
 }
@@ -285,7 +287,26 @@ async function analyseBuffer(buf, keep = null) {
 }
 
 // meta: optional per-file extras for the track (a name, and where it came from).
-async function addFiles(files, meta = null) {
+// Songs whose audio didn't get saved here (S.lost) keep their place in your mixes, and get it back when
+// you add the same file again. `into` is the one whose Add audio button was tapped.
+function lostTwin(name, buf, into) {
+  const fits = T => T && Math.abs(T.duration - buf.duration) < 0.5;
+  if (into) return fits(S.tracks.get(into)) ? into : null;
+  return [...S.lost].find(id => fits(S.tracks.get(id)) && S.tracks.get(id).name === name) || null;
+}
+async function saveAudio(id, name, bytes, type) {
+  try {
+    await db.putFile(id, bytes, type);
+    S.unsaved.delete(id);
+    return true;
+  } catch (e) {
+    console.warn('audio not saved', e);
+    S.unsaved.add(id);
+    toast(e?.name === 'QuotaExceededError' ? `No room left to save ${name} in this browser. It plays until you close the page.` : `This browser wouldn't save ${name}. It plays until you close the page.`);
+    return false;
+  }
+}
+async function addFiles(files, meta = null, into = null) {
   const all = [...files];
   const list = all.filter(f => f.type.startsWith('audio/') || /\.(mp3|m4a|mp4|aac|wav|flac|ogg|opus|aiff?)$/i.test(f.name));
   const added = [];
@@ -297,20 +318,30 @@ async function addFiles(files, meta = null) {
     try {
       // Read the bytes first: phones hand over a file that may still be in iCloud, and Safari can't always store it as it is.
       const bytes = await f.arrayBuffer().catch(() => { throw new Error('unreadable'); });
-      const file = new Blob([bytes], { type: f.type || 'audio/mpeg' });
-      const buf = await engine.decodeBlob(file);
+      const type = f.type || 'audio/mpeg', buf = await engine.decodeBlob(new Blob([bytes], { type }));
+      const twin = lostTwin(name, buf, into);
+      if (into && !twin) { toast(`${f.name} isn't the same length as ${S.tracks.get(into)?.name}. Pick the file you added before.`); throw new Error('other song'); }
+      if (twin) {
+        const T = S.tracks.get(twin);
+        const kept = await saveAudio(twin, T.name, bytes, type);
+        S.lost.delete(twin);
+        engine.cacheBuffer(twin, buf);
+        if (kept) { saveTrack(T); toast(`${T.name} is back.`); }
+        S.busy.splice(S.busy.indexOf(name), 1); renderLibrary();
+        continue;
+      }
       const a = await analyseBuffer(buf);
       const id = uid();
       const T = { id, name, addedAt: Date.now(), ...a, ...(extra.source ? { source: extra.source } : {}) };
-      await db.put('files', file, id);
-      await db.put('tracks', T);
+      const kept = await saveAudio(id, name, bytes, type);
+      if (kept) await db.put('tracks', T);
       S.tracks.set(id, T);
       engine.cacheBuffer(id, buf);
       added.push(id);
-      toast(`${name}: ${a.bpm.toFixed(1)} BPM · ${a.key?.camelot || 'key ?'}${gridOk(a) ? '' : ' · no clear beat grid'}`);
+      if (kept) toast(`${name}: ${a.bpm.toFixed(1)} BPM · ${a.key?.camelot || 'key ?'}${gridOk(a) ? '' : ' · no clear beat grid'}`);
     } catch (e) {
       console.error(e);
-      toast(e.message === 'unreadable' ? `Couldn't open ${f.name}. If it's in iCloud, download it in the Files app first.` : `Couldn't read ${f.name}. Is it an audio format this browser can play?`);
+      if (e.message !== 'other song') toast(e.message === 'unreadable' ? `Couldn't open ${f.name}. If it's in iCloud, download it in the Files app first.` : `Couldn't read ${f.name}. Is it an audio format this browser can play?`);
     }
     S.busy.splice(S.busy.indexOf(name), 1);
     renderLibrary();
@@ -347,7 +378,7 @@ async function upgradeOldTracks() {
   for (const T of old) {
     S.busy.push(T.name); renderLibrary();
     try {
-      const blob = await db.get('files', T.id);
+      const blob = await db.getFile(T.id);
       if (blob) {
         const buf = await engine.decodeBlob(blob);
         const a = await analyseBuffer(buf, { bpm: T.bpm, firstBeat: T.firstBeat });
@@ -367,7 +398,7 @@ async function deleteTrack(id) {
   stopAll();
   await db.del('files', id); await db.del('tracks', id);
   engine.ai.forget(id).catch(() => {});
-  S.tracks.delete(id); engine.forget(id);
+  S.tracks.delete(id); S.lost.delete(id); S.unsaved.delete(id); engine.forget(id);
   for (const m of S.mixes) {
     if (m.deck3) m.deck3 = m.deck3.filter(l => l.t !== id && l.host !== id);
     if (m.trackIds.includes(id)) { m.trackIds = m.trackIds.filter(x => x !== id); await db.put('mixes', m); }
@@ -417,12 +448,12 @@ function renderLibrary() {
   const L = S.lib;
   el.innerHTML = S.busy.filter(n => !tracks.some(T => T.name === n)).map(n => `<div class="song busy"><span class="n">${esc(n)}</span><span class="m">Analysing tempo, key & loudness…</span></div>`).join('') +
     tracks.map(T => {
-      const open = L?.id === T.id;
+      const open = L?.id === T.id, lost = S.lost.has(T.id);
       const playing = open && S.play?.kind === 'lib';
       return `<div class="song ${busy.has(T.name) ? 'busy' : ''} ${open ? 'open' : ''}" data-id="${T.id}">
       <span class="n" title="${esc(T.name)}">${esc(T.name)}</span>
-      <span class="m">${aiBadge(T)}${T.source?.kind === 'audius' && T.source.url ? `<a href="${esc(T.source.url)}" target="_blank" rel="noopener" class="src">Audius</a> · ` : ''}${T.bpm.toFixed(1)} BPM${gridWarn(T)} · ${keyBadge(T)} · ${fmtDur(T.duration)}${busy.has(T.name) ? ' · analysing…' : ''}</span>
-      <span class="acts"><button data-act="stems" class="${open ? 'on' : ''}" title="Listen with stems: mute or solo drums, bass, vocals and other">${playing ? '■' : '▶'} Stems</button><button data-act="add" title="Add to the end of this playlist">+ Playlist</button><button data-act="deck3" class="d3" title="Play it on top of the mix, on Deck 3">Deck 3</button><button data-act="del" title="Delete" aria-label="Delete">✕</button></span>
+      <span class="m">${aiBadge(T)}${T.source?.kind === 'audius' && T.source.url ? `<a href="${esc(T.source.url)}" target="_blank" rel="noopener" class="src">Audius</a> · ` : ''}${T.bpm.toFixed(1)} BPM${gridWarn(T)} · ${keyBadge(T)} · ${fmtDur(T.duration)}${busy.has(T.name) ? ' · analysing…' : lost ? ' · <span class="dirty">audio missing</span>' : ''}</span>
+      <span class="acts">${lost ? '<button data-act="audio" class="primary" title="Pick this song\'s file again. It keeps its place in your mixes.">Add audio</button>' : `<button data-act="stems" class="${open ? 'on' : ''}" title="Listen with stems: mute or solo drums, bass, vocals and other">${playing ? '■' : '▶'} Stems</button>`}<button data-act="add" title="Add to the end of this playlist">+ Playlist</button><button data-act="deck3" class="d3" title="Play it on top of the mix, on Deck 3">Deck 3</button><button data-act="del" title="Delete" aria-label="Delete">✕</button></span>
       ${open ? `<div class="stemrow">
         <div class="stemchips">${STEMS.map(k => `<button data-stem="${k}" class="st ${L.modes[k]}" title="Tap: mute, then solo, then back on">${STEM_LABELS[k]}${L.modes[k] === 'solo' ? ' · solo' : ''}</button>`).join('')}</div>
         <div class="seek" data-seek title="Tap to jump"><div class="fill" style="width:${(100 * (L.pos || 0) / T.duration).toFixed(2)}%"></div></div>
@@ -459,8 +490,8 @@ async function startLibPreview(id, from) {
     });
     if (!ok && S.play === play) S.play = null;
   } catch (e) {
-    toast('Could not play: ' + e.message);
     if (S.play === play) stopAll();
+    cantPlay(e, [T]);
   }
   renderLibrary();
 }
@@ -491,6 +522,7 @@ $('#libList').addEventListener('click', e => {
   }
   const act = e.target.dataset.act;
   if (!act) return;
+  if (act === 'audio') { S.addInto = id; $('#fileInput').multiple = false; $('#fileInput').click(); return; }
   if (act === 'stems') {
     if (S.play?.kind === 'lib' && S.play.id === id) { stopAll(); return; }
     startLibPreview(id);
@@ -1139,7 +1171,7 @@ function markTime(voices) {
 // Go to mix time t while playing, and leave the marker there for the next Play.
 async function seekMix(t) {
   if (S.play?.kind !== 'mix') return;
-  const { voices, shuffled } = S.play, vs = voices.filter(v => !v.layer);
+  const { shuffled } = S.play, voices = S.play.voices.map(unlooped), vs = voices.filter(v => !v.layer);
   t = Math.max(0, t);
   startMix(t, voices, shuffled);
   if (shuffled || vs.length < 2) return;
@@ -1156,9 +1188,28 @@ async function startMix(from = 0, voices = null, shuffled = !voices && $('#shuff
   leaveLibPreview();
   voices = voices || (shuffled ? shuffledTimeline() : fullTimeline());
   if (!voices.length) return toast('Add songs to the playlist first.');
+  const gone = voices.map(v => v.track).filter(T => S.lost.has(T.id));
+  if (gone.length) { stopAll(); return cantPlay({ missing: gone[0].id }, gone); }
   S.play = { kind: 'mix', voices, shuffled };
   $('#playBtn').textContent = '■ Stop';
-  await engine.play(voices, { from, onEnd: () => stopAll(), onStatus: splitStatus });
+  const play = S.play;
+  try {
+    await engine.play(voices, { from, onEnd: () => stopAll(), onStatus: splitStatus });
+  } catch (e) {
+    console.warn(e);
+    if (S.play !== play) return;
+    stopAll();
+    cantPlay(e, voices.map(v => v.track).filter(T => T.id === e.missing));
+  }
+}
+// Says why a song won't play. If its audio is gone, the library opens on it, with its Add audio button.
+function cantPlay(e, songs) {
+  if (!e.missing) { toast(`Couldn't play: ${e.message}.`); return; }
+  for (const T of songs) S.lost.add(T.id);
+  const names = [...new Set(songs.map(T => T.name))];
+  renderLibrary(); setSide(true, false); $('#tabLib').click();
+  document.querySelector(`.song[data-id="${e.missing}"]`)?.scrollIntoView({ block: 'center' });
+  toast(`${names.length > 1 ? `${names.length} songs aren't` : `${names[0]} isn't`} fully saved here. Tap Add audio and pick the file again. Your mix stays as it is.`);
 }
 function splitStatus(st) { $('#nowPlaying').textContent = st === 'stems' ? 'Splitting stems…' : ''; }
 function stopAll() {
@@ -1169,7 +1220,7 @@ function stopAll() {
   if (wasLib) { if (S.lib) S.lib.status = ''; renderLibrary(); }
   $('#playBtn').textContent = '▶ Play';
   $('#nowPlaying').textContent = '';
-  S.loopIn = null;
+  S.loopIn = null; S.layersLate = S.tempoLate = false;
   editor.follow([], null);
   renderLoopBar();
 }
@@ -1203,6 +1254,8 @@ function frame() {
     }
     return;
   }
+  // What you changed during a loop is heard once it's over.
+  if ((S.tempoLate || S.layersLate) && !engine.looping) { const t = S.tempoLate; S.layersLate = S.tempoLate = false; if (t) retime(); else playLayers(); }
   editor.follow(S.play.voices, now);
   renderLoopBar();
   $('#nowPlaying').textContent = S.play.voices.filter(v => now >= v.Ts && now < v.end).map(v => v.track.name).join('  ⇄  ');
@@ -1210,13 +1263,14 @@ function frame() {
 requestAnimationFrame(frame);
 
 // ---------- live loops ----------
-// While the mix plays: loop the song that's on, any length, and move or resize it as it goes round.
+// While the mix plays: loop the song that's on, any length, and move or resize it as it goes round. During a
+// transition it's the outgoing song, and the next one keeps coming in.
 let loopBarKey = '';
 function renderLoopBar() {
   const el = $('#loopbar'), live = S.play?.kind === 'mix' && editor.live;
   el.hidden = !live;
   if (!live) { loopBarKey = ''; return; }
-  const L = engine.looping, v = live.vA, alone = !S.play.voices.some(o => o !== v && live.now >= o.Ts - 0.5 && live.now < o.end), ok = !!L || alone;
+  const L = engine.looping, v = live.vA, under = S.play.voices.some(o => o.layer && live.now >= o.Ts - 0.5 && live.now < o.end), ok = !!L || !under || !!v.out && live.now >= v.out.start;
   const key = [L?.beats, L?.exiting, ok, S.loopIn?.p].join();
   if (key === loopBarKey) return;
   loopBarKey = key;
@@ -1227,12 +1281,12 @@ function renderLoopBar() {
 async function loopDo(what) {
   const v = editor.live?.vA, T = v?.track, L = engine.looping;
   if (!v) return;
-  const beat = 60 / T.bpm, here = T.firstBeat + Math.round((posAt(v, engine.now()) - T.firstBeat) / beat) * beat;
+  const beat = 60 / T.bpm, here = T.firstBeat + Math.round((heardPos(v, engine.now()) - T.firstBeat) / beat) * beat, play = S.play;
   let r;
-  if (what === 'exit') { await engine.exitLoop(); if (S.play && (S.layersLate || S.tempoLate)) { const t = S.tempoLate; S.layersLate = S.tempoLate = false; if (t) retime(); else playLayers(); } return; }
+  if (what === 'exit') { const vs = await engine.exitLoop(); if (Array.isArray(vs) && S.play === play) play.voices = vs; return; }
   if (what === 'in') { S.loopIn = S.loopIn ? null : { v, p: here }; return; }
   if (what === 'out') {
-    if (S.loopIn?.v !== v) { toast('Tap In where the loop should start, then Out where it should end.'); return; }
+    if (S.loopIn?.v.track !== v.track) { toast('Tap In where the loop should start, then Out where it should end.'); return; }
     const beats = Math.round((here - S.loopIn.p) / beat), pb = S.loopIn.p;
     S.loopIn = null;
     if (beats < 1) { toast('Out has to come after In.'); return; }
@@ -1241,6 +1295,7 @@ async function loopDo(what) {
   else if (what === 'dbl') r = await engine.liveLoop(v, { beats: Math.min(64, L.beats * 2) });
   else if (what === 'back' || what === 'fwd') r = await engine.liveLoop(v, { shift: what === 'back' ? -1 : 1 });
   else r = await engine.liveLoop(v, { beats: +what });
+  if (r?.voices && S.play === play) play.voices = r.voices;
   if (r && !r.ok && r.why) toast(r.why);
 }
 $('#loopbar').addEventListener('click', e => { const w = e.target.closest('[data-l]')?.dataset.l; if (w) loopDo(w); });
@@ -1331,7 +1386,9 @@ $('#demoBtn').addEventListener('click', async () => {
 });
 $('#aiOn').addEventListener('change', e => { engine.ai.setEnabled(e.target.checked); if (e.target.checked) wantAi(); renderAiStatus(); renderLibrary(); });
 $('#aiRetry').addEventListener('click', () => { engine.ai.retry(); wantAi(); renderAiStatus(); });
-$('#fileInput').addEventListener('change', e => { addFiles(e.target.files); e.target.value = ''; });
+$('#fileInput').addEventListener('change', e => { addFiles(e.target.files, null, S.addInto); e.target.value = ''; S.addInto = null; e.target.multiple = true; });
+$('#fileInput').addEventListener('cancel', e => { S.addInto = null; e.target.multiple = true; });
+$('.libhead .btn').addEventListener('click', e => { if (e.target.id !== 'fileInput') { S.addInto = null; $('#fileInput').multiple = true; } });
 $('#folderInput').addEventListener('change', e => {
   const files = [...e.target.files].sort((a, b) => (a.webkitRelativePath || a.name).localeCompare(b.webkitRelativePath || b.name));
   e.target.value = '';
@@ -1505,6 +1562,7 @@ async function boot() {
   const [tracks, mixes] = await Promise.all([db.getAll('tracks'), db.getAll('mixes')]);
   for (const T of tracks) S.tracks.set(T.id, T);
   forgetDj(tracks);
+  try { const have = await db.fileIds(); for (const T of tracks) if (!have.has(T.id)) S.lost.add(T.id); } catch (e) { console.warn('could not check the songs\' audio', e); }
   S.mixes = mixes.sort((a, b) => a.createdAt - b.createdAt);
   // Old mixes: move every transition to the ingredient model.
   for (const m of S.mixes) {

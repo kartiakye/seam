@@ -1,5 +1,5 @@
 // Mix timeline maths: when each song plays, at what speed, and where automation lands.
-import { resolveCurves, effectOf, loopOf, hasGap, evalCurve, stockCurves, STEM_PARAM } from './curves.js';
+import { resolveCurves, effectOf, loopOf, hasGap, evalCurve, stockCurves, STEM_PARAM, loopPlan } from './curves.js';
 import { GRID_OK } from './analysis.js';
 import { hasPulse, pulseAt } from './pulse.js';
 
@@ -198,6 +198,40 @@ export function timeAtPos(v, p) {
   for (let i = 0; i < 40; i++) { const mid = (lo + hi) / 2; if (posAt(v, mid) < p) lo = mid; else hi = mid; }
   return (lo + hi) / 2;
 }
+
+// ---------- loops tapped in during a mix ----------
+// Beats into v's way out at mix time t, and what of v is heard there: beats of the song from the window's start.
+const beatsIn = (v, t) => (t - v.out.start) * v.out.rateA * v.track.bpm / 60;
+const heardAt = (plan, x) => { const [a, , L, src] = plan.findLast(p => p[0] <= x + 1e-9) || plan[0]; return src + (L === Infinity ? x - a : (x - a) % L); };
+const inWindow = (v, t) => !!v.out && t >= v.out.start && t < v.out.start + v.out.dur;
+// The song position heard at mix time t, loops in the window included.
+export function heardPos(v, t) {
+  if (!inWindow(v, t) || !v.out.loop) return posAt(v, t);
+  return posAt(v, v.out.start) + heardAt(loopPlan(v.out.loop, beatsIn(v, v.out.start + v.out.dur)), beatsIn(v, t)) * 60 / v.track.bpm;
+}
+// v with its outgoing song looping live from the next beat after mix time `now`, or with the loop it is in
+// changed or left. The mix itself runs on: the next song keeps coming in, and v's own fade, EQ and effects
+// carry on. beats, pb and shift as in Engine.liveLoop. Gives { v } or { why }.
+export function mixLoop(v, now, { beats = null, pb = null, shift = 0, exit = false } = {}) {
+  const seg = v.out, bpm = v.track.bpm, total = beatsIn(v, seg.start + seg.dur), p0 = posAt(v, seg.start);
+  const plan = seg.loop ? loopPlan(seg.loop, total) : [[0, total, Infinity, 0]], was = seg.live && !seg.live.exiting ? seg.live : null;
+  const grid = (((v.track.firstBeat - p0) * bpm / 60) % 1 + 1) % 1, near = Math.max(0, beatsIn(v, now));
+  const from = (x, ...then) => [...plan.filter(p => p[0] < x - 1e-6).map(p => [p[0], Math.min(p[1], x), p[2], p[3]]), ...then.filter(p => p[1] - p[0] > 1e-6)];
+  const made = (list, live) => ({ v: { ...v, out: { ...seg, loop: { plan: list }, live, before: seg.before || seg } } });
+  if (exit) {
+    if (!was) return { why: '' };
+    const x = was.x0 + Math.max(1, Math.ceil((near + 0.15 * v.out.rateA * bpm / 60 - was.x0) / was.beats)) * was.beats;
+    return made(x < total ? from(x, [x, total, Infinity, was.src + was.beats]) : plan, { ...was, exiting: true, until: seg.start + seg.dur * Math.min(1, x / total) });
+  }
+  const x = Math.max(0, grid + Math.ceil(near + 0.08 - grid));
+  if (x > total - 0.25) return { why: 'This mix is nearly over. Loop the next song instead.' };
+  const len = beats ?? was?.beats ?? 4, fit = Math.max(0, total - Math.min(len, total - x));
+  const src = Math.max(0, Math.min(fit, pb != null ? (pb - p0) * bpm / 60 : was ? was.src + shift : heardAt(plan, x)));
+  const x0 = was ? was.x0 : x, phase = (x - x0) % len, join = phase > 1e-6 && len - phase > 1e-6 ? Math.min(total, x + len - phase) : x;
+  return made(from(x, [x, join, Infinity, src + phase], [join, total, len, src]), { x0, src, beats: len });
+}
+// v as it was before any loop was tapped in.
+export const unlooped = v => (v.out?.before ? { ...v, out: v.out.before } : v);
 
 // Sets voice v to reach speed s.rateA by song position `at`, easing over s.beats of its beats, or
 // over what it has played on its own if that's less. False if there isn't even a bar to do it in.

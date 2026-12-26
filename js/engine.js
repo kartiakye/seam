@@ -5,7 +5,7 @@
 // All automation is scheduled on the audio clock. The same graph code renders offline for tests.
 import * as db from './db.js';
 import { PHONE } from './device.js';
-import { posAt, rateAt, timeAtPos, loopSemis } from './timeline.js';
+import { posAt, rateAt, timeAtPos, loopSemis, mixLoop } from './timeline.js';
 import { evalCurve, MAP, PARAMS, STEM_PARAM, usesStems, loopPlan } from './curves.js';
 import { wsola, wsolaSteps, wsolaReplay, pitchGlide, pitchReplay, StretchStream } from './stretch.js';
 import { STEMS } from './stems.js';
@@ -521,10 +521,10 @@ export class Engine {
       this.cache.delete(id); this.cache.set(id, p);
       return p;
     }
-    const p = db.get('files', id).then(blob => {
-      if (!blob) throw new Error('Audio file missing');
+    const p = db.getFile(id).then(blob => {
+      if (!blob) throw Object.assign(new Error('its audio isn\'t saved here'), { missing: id });
       return this.decodeBlob(blob);
-    });
+    }, e => { console.warn(e); throw new Error('this browser won\'t open its storage. Reload the page and try again'); });
     p.catch(() => this.cache.delete(id));
     this.cache.set(id, p);
     this.trim();
@@ -675,11 +675,14 @@ export class Engine {
   // Loops `beats` beats of voice v, like a DJ's loop button: from its next beat, or from song position
   // pb (where you tapped In). While it loops, a new length or a `shift` in beats changes it on the next
   // beat, in time. The mix clock holds still meanwhile (now() goes round the loop); exitLoop() carries
-  // on from the loop's end at the end of a pass. Only while v is the only song playing.
+  // on from the loop's end at the end of a pass. During a transition the clock runs on instead, and v loops
+  // under the song coming in (mixLoop); then `voices` is what plays from now on.
   async liveLoop(v, { beats = null, pb = null, shift = 0 } = {}) {
     const sess = this.session;
     if (!sess || sess.preview || !v?.track?.bpm) return { ok: false, why: 'Play the mix first.' };
     if (sess.ride) return { ok: false, why: 'Still changing the tempo. Try the loop again in a second.' };
+    v = sess.voices.find(x => !x.layer && x.track.id === v.track.id && x.Ts === v.Ts) || v;
+    if (!sess.loop && v.out && this.now() >= v.out.start) return this.loopInMix(v, { beats, pb, shift });
     const buf = await this.voiceBuffer(v);
     if (this.session !== sess || sess.ride) return { ok: false };
     const ctx = this.ctx, beat = 60 / v.track.bpm, nowMix = this.now(), cur = sess.loop?.v === v ? sess.loop : null;
@@ -689,9 +692,14 @@ export class Engine {
     beats = beats ?? cur?.beats ?? 4;
     if (pb == null) pb = cur ? cur.pb + shift * beat : v.track.firstBeat + Math.ceil((posAt(v, nowMix) - v.track.firstBeat) / beat + 0.08) * beat;
     const Lsrc = beats * beat, tb = timeAtPos(v, pb);
-    if (v.G && tb < v.G.t0 + v.G.R && timeAtPos(v, pb + Lsrc) > v.G.t0) return { ok: false, why: 'This song is changing tempo for the next mix. Try the loop a moment earlier or later.' };
-    const rho = rateAt(v, tb), Lout = Lsrc / rho, step = beat / rho;
-    if (tb < v.Ts || sess.voices.some(o => o !== v && o.Ts < tb + Lout && o.end > tb - 0.05)) return { ok: false, why: 'Loops work while one song plays on its own, not during a transition.' };
+    if (v.out && tb >= v.out.start - 1e-3) return cur ? { ok: false, why: 'The next mix starts there. Exit the loop to go into it.' } : this.loopInMix(v, { beats, pb, shift });
+    const rho = cur ? cur.rho : rateAt(v, tb), Lout = Lsrc / rho, step = beat / rho;
+    const over = sess.voices.filter(o => o !== v && o.Ts < tb + Lout && o.end > tb - 0.05);
+    if (over.some(o => o.layer)) return { ok: false, why: 'Deck 3 is playing on top. Loop once it ends, or during the mix.' };
+    if (tb < v.Ts || over.some(o => o.Ts <= v.Ts)) return { ok: false, why: 'That part is still in the last mix.' };
+    // A loop that reaches into the next mix, or over a tempo change, is left by playing its first beats once
+    // more: they sound the same as another pass, and the mix then comes in as planned.
+    const again = over.length > 0 || Math.abs(rateAt(v, tb + Lout) - rho) > 1e-4;
     if (pb < 0 || pb + Lsrc > buf.duration - 0.05) return { ok: false, why: 'That would run past the end of the song.' };
     // cb: when the loop began, as if it had always been going round; sw: the beat it is heard from.
     const cb = cur ? cur.cb : sess.t0 + (tb - sess.s), soon = ctx.currentTime + 0.03;
@@ -704,14 +712,26 @@ export class Engine {
     if (cur) {
       cur.gain.gain.setValueAtTime(1, sw); cur.gain.gain.linearRampToValueAtTime(0, sw + 0.004);
       cur.src.stop(sw + 0.02);
-      Object.assign(cur, { src, gain, pb, tb, beats, Lsrc, Lout, cb: sw - phase });
+      Object.assign(cur, { src, gain, pb, tb, beats, Lsrc, Lout, again, cb: sw - phase });
     } else {
       // The scheduled mix fades out as the loop takes over.
       sess.bus.gain.setValueAtTime(1, sw); sess.bus.gain.linearRampToValueAtTime(0, sw + 0.004);
       for (const n of sess.nodes) if (n !== src) { try { n.stop(sw + 0.02); } catch (e) { /* not started */ } }
-      sess.loop = { v, pb, tb, cb, sw, beats, Lsrc, Lout, src, gain, buf };
+      sess.loop = { v, pb, tb, cb, sw, beats, Lsrc, Lout, rho, again, src, gain, buf };
     }
     return { ok: true, beats };
+  }
+
+  async loopInMix(v, how) {
+    const sess = this.session, r = mixLoop(v, this.now(), how);
+    if (!r.v) return { ok: false, why: r.why };
+    const voices = sess.voices.map(x => (x === v ? r.v : x));
+    return (await this.swap(voices)) ? { ok: true, beats: r.v.out.live.beats, voices } : { ok: false };
+  }
+  // The song looping in a transition right now, if any.
+  get mixLooping() {
+    const t = this.session && !this.session.loop ? this.now() : null;
+    return t == null ? null : this.session.voices.find(v => v.out?.live && t >= v.out.start && t < Math.min(v.end, v.out.live.until ?? Infinity)) || null;
   }
 
   // The loop's audio: [pb, pb + Lsrc) of the song at tempo rho (key kept), with its end
@@ -747,12 +767,14 @@ export class Engine {
     return { src, gain };
   }
 
-  // Leave the loop at the end of a loop pass and carry on from the loop's end.
+  // Leave the loop at the end of a loop pass and carry on from the loop's end. In a transition, gives the
+  // voices that play from now on, as liveLoop does.
   async exitLoop() {
-    const sess = this.session, L = sess?.loop;
+    const sess = this.session, L = sess?.loop, M = this.mixLooping;
+    if (M) return M.out.live.exiting ? false : (await this.loopInMix(M, { exit: true })).voices || false;
     if (!L || L.exiting) return false;
     L.exiting = true;
-    const from = L.tb + L.Lout;                          // mix time right after the loop
+    const from = L.again ? L.tb : L.tb + L.Lout;         // mix time right after the loop
     const prep = await this.prepare(sess.voices, from);
     if (this.session !== sess) return false;
     const c = this.ctx.currentTime + 0.08;
@@ -803,8 +825,11 @@ export class Engine {
   }
 
   get riding() { return !!this.session?.ride; }
-  get looping() { const L = this.session?.loop; return L ? { v: L.v, beats: L.beats, exiting: !!L.exiting } : null; }
-  get loopRange() { const L = this.session?.loop; return L ? { pb: L.pb, Lsrc: L.Lsrc, beats: L.beats } : null; }
+  get looping() {
+    const L = this.session?.loop, M = this.mixLooping;
+    return L ? { v: L.v, beats: L.beats, exiting: !!L.exiting } : M ? { v: M, beats: M.out.live.beats, exiting: !!M.out.live.exiting, inMix: true } : null;
+  }
+  get loopRange() { const L = this.session?.loop; return L ? { v: L.v, pb: L.pb, Lsrc: L.Lsrc, beats: L.beats } : null; }
 
   stop() {
     this.pending = null;

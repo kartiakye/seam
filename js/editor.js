@@ -15,7 +15,7 @@ const fmt = s => { const m = Math.floor(Math.abs(s) / 60); return `${s < 0 ? '-'
 const mmss = s => { s = Math.max(0, Math.round(s)); return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`; };
 const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 export const NUDGE = 0.010;
-const FONT = 'system-ui, -apple-system, sans-serif';
+const FONT = 'ui-rounded, "SF Pro Rounded", system-ui, -apple-system, sans-serif';
 const STEM_CHIPS = [['drums', 'Drums'], ['bass', 'Bass'], ['vocals', 'Vocals'], ['other', 'Other']];
 
 export class Editor {
@@ -332,7 +332,7 @@ export class Editor {
       q('.tname').textContent = T?.name || 'Empty'; q('.tname').title = T?.name || '';
       const o = this.overs[i], mini = o.cv;
       o.el.classList.toggle('idle', !T); o.name.textContent = o.name.title = T?.name || '';
-      q('.role').textContent = !T ? '' : this.live ? (side === 'a' ? 'Playing' : 'Next') : side === 'a' ? 'Out' : 'In';
+      q('.role').textContent = !T ? '' : this.live ? (side === 'a' ? 'Now' : 'Next') : side === 'a' ? 'Out' : 'In';
       for (const b of q('.dbeats').children) b.className = '';
       const pct = (rhoOf(T) - 1) * 100, chg = Math.abs(pct) > 0.05;
       q('.pitch').disabled = !T; q('.pitch').value = pct.toFixed(1); q('.pitch').title = T ? `Tempo: its own is ${T.bpm.toFixed(1)} BPM. The key stays the same.` : '';
@@ -441,7 +441,7 @@ export class Editor {
     g.clearRect(0, 0, W, H);
     const saved = this.view;
     if (this.live) { const pps = this.pps; this.view = { pps, t0: m.now - m.base - W / 2 / pps }; }
-    this.lanes.forEach(([top, h]) => { g.fillStyle = '#0b0c0f'; round(g, 0, top, W, h, 6); g.fill(); });
+    this.lanes.forEach(([top, h]) => { g.fillStyle = '#08090d'; round(g, 0, top, W, h, 12); g.fill(); });
     this.cueHits = [];
     if (this.tr || this.live) {
       const { D } = m.timing, x0 = this.x(0), x1 = this.x(D), both = Math.min(...this.lanes.slice(0, 2).map(l => l[0])), low = this.lanes[1][0] + this.lanes[1][1];
@@ -489,7 +489,7 @@ export class Editor {
     if (!m.B) return;
     const [top, h] = this.laneOf('b'), wait = m.base - m.now, g = this.g;
     if (wait * this.view.pps < this.cssW / 2) return;
-    g.font = `500 12px ${FONT}`; g.textBaseline = 'middle'; g.textAlign = 'center'; g.fillStyle = '#8b919b';
+    g.font = `500 12px ${FONT}`; g.textBaseline = 'middle'; g.textAlign = 'center'; g.fillStyle = '#aba9a9';
     g.fillText(`Next: ${m.B.name.slice(0, this.phone ? 28 : 46)}, in ${mmss(wait)}`, this.cssW / 2, this.phone ? top + (h - 19) / 2 : top + h / 2);
     g.textAlign = 'left';
   }
@@ -501,7 +501,7 @@ export class Editor {
     g.font = `10px ${FONT}`; g.textBaseline = 'middle';
     for (let k = Math.floor(this.tAt(0) / (bar * step)); k * bar * step <= this.tAt(W); k++) {
       const x = this.x(k * bar * step), n = k * step;
-      g.fillStyle = k ? '#59606b' : GOLD;
+      g.fillStyle = k ? '#7d7f88' : GOLD;
       g.fillRect(x, RULER - 6, 1, 6);
       g.fillText(k ? `${n > 0 ? '+' : ''}${n}` : 'mix', x + 3, 10);
     }
@@ -561,7 +561,7 @@ export class Editor {
     const g = this.g, [top, h] = this.lanes[2];
     if (!m.vL.length) {
       if (this.phone) return;
-      g.font = `12px ${FONT}`; g.textBaseline = 'middle'; g.fillStyle = '#59606b';
+      g.font = `12px ${FONT}`; g.textBaseline = 'middle'; g.fillStyle = '#7d7f88';
       g.fillText('Deck 3 is free: put any song on top, locked to the beat', 12, top + h / 2);
       return;
     }
@@ -608,7 +608,7 @@ export class Editor {
     this.setCue(side, side === 'a' ? time - D * this.ra - (this.aS - this.tr.aOut) : time - D * r);
   }
 
-  loopInfo(m = this) { return m.timing.matched && m.tr ? loopOf(m.tr) : null; }
+  loopInfo(m = this) { return m === this.live ? m.vA.out?.loop : m.timing.matched && m.tr ? loopOf(m.tr) : null; }
   drawLoop(m) {
     const loop = this.loopInfo(m);
     if (!loop) return;
@@ -616,6 +616,7 @@ export class Editor {
     let first = true;
     for (const [a, b, L] of loopPlan(loop, D / beat)) {
       if (L === Infinity) continue;
+      if (loop.plan) first = true;                          // tapped in live: each change of length shows
       const box = [this.x(a * beat), this.x(Math.min(b, a + L) * beat)];
       if (first) {
         g.fillStyle = 'rgba(95,224,160,0.16)'; g.fillRect(box[0], top, box[1] - box[0], h);
@@ -666,7 +667,7 @@ export class Editor {
             const big = is(this.hover) || is(this.drag) || (this.selPt?.side === side && this.selPt.i === i && this.selPt.key === key);
             g.beginPath(); g.arc(X(p.t), this.vY(side, p.v), big ? 7 : 5, 0, Math.PI * 2);
             g.fillStyle = big ? '#fff' : P.color; g.fill();
-            g.strokeStyle = '#0d0e10'; g.lineWidth = 1.5; g.stroke();
+            g.strokeStyle = '#0e1016'; g.lineWidth = 1.5; g.stroke();
           });
           if (this.drag?.kind === 'pt' && this.drag.side === side) {
             const p = pts[this.drag.i];
