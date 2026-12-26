@@ -4,29 +4,46 @@
 //
 // rate(t) is the song-seconds advanced per output second at output time t (1 = normal).
 // Output sample t corresponds to song position p0 + integral of rate, within +-10 ms.
-export function wsola(channels, sr, p0, rate, outDur, plan = null) {
-  const N = 2048 * Math.max(1, Math.round(sr / 44100));   // grain length (~46 ms)
-  const H = N / 2;                                          // output hop
-  const TOL = Math.round(0.01 * sr);                        // search +-10 ms
-  const D = 4;                                              // coarse search step
-  const len = channels[0].length;
-  const outLen = Math.ceil(outDur * sr);
-  const out = channels.map(() => new Float32Array(outLen));
-  const win = new Float32Array(N);
-  for (let i = 0; i < N; i++) win[i] = Math.sin(Math.PI * i / N) ** 2; // Hann: sums to 1 at 50% overlap
-  const m0 = channels[0], m1 = channels[1] || channels[0];
+export function wsola(...args) {
+  const job = wsolaSteps(...args);
+  for (;;) { const r = job.next(); if (r.done) return r.value; }
+}
+// The same, pausing every few grains so the page can do other things in between (see soft() in engine.js).
+export function* wsolaSteps(channels, sr, p0, rate, outDur, plan = null) {
+  const N = grainLen(sr), H = N / 2, len = channels[0].length, outLen = Math.ceil(outDur * sr);
+  const out = channels.map(() => new Float32Array(outLen)), win = hann(N), pick = grainPicker(channels, sr);
+  // Grain k covers output samples [g, g + N) with g = k*H - H, so sample 0 is already at full level.
+  let src = p0 * sr - rate(0) * H;   // ideal song position (samples) of the current grain's start
+  let prev = null, n = 0;            // where the previous grain was read from
+  for (let g = -H; g < outLen; g += H) {
+    const best = pick(Math.round(src), prev);
+    if (best + N > len) break;
+    if (plan) plan.push(g, best);
+    for (let ch = 0; ch < channels.length; ch++) {
+      const x = channels[ch], y = out[ch];
+      const i0 = Math.max(0, -g), i1 = Math.min(N, outLen - g);
+      for (let i = i0; i < i1; i++) y[g + i] += x[best + i] * win[i];
+    }
+    prev = best;
+    src += rate(Math.max(0, (g + H + H / 2) / sr)) * H;
+    if (++n % 24 === 0) yield;
+  }
+  return out;
+}
+const grainLen = sr => 2048 * Math.max(1, Math.round(sr / 44100));   // ~46 ms; grains overlap by half
+const hann = N => Float32Array.from({ length: N }, (_, i) => Math.sin(Math.PI * i / N) ** 2); // sums to 1 at 50% overlap
+
+// Where to read the next grain: near `ideal`, where it best carries on from the previous grain.
+function grainPicker(channels, sr) {
+  const N = grainLen(sr), H = N / 2, TOL = Math.round(0.01 * sr), D = 4;   // search +-10 ms, in coarse steps first
+  const len = channels[0].length, m0 = channels[0], m1 = channels[1] || channels[0];
   const mono = i => m0[i] + m1[i];
   const score = (c, target, step) => {
     let s = 0;
     for (let i = 0; i < H; i += step) s += mono(c + i) * mono(target + i);
     return s;
   };
-
-  // Grain k covers output samples [g, g + N) with g = k*H - H, so sample 0 is already at full level.
-  let src = p0 * sr - rate(0) * H;   // ideal song position (samples) of the current grain's start
-  let prev = null;          // where the previous grain was read from
-  for (let g = -H; g < outLen; g += H) {
-    const ideal = Math.round(src);
+  return (ideal, prev) => {
     let best = ideal;
     if (prev != null) {
       const target = prev + H; // natural continuation of the previous grain
@@ -46,18 +63,35 @@ export function wsola(channels, sr, p0, rate, outDur, plan = null) {
         if (s > bs) { bs = s; best = c; }
       }
     }
-    best = Math.max(0, best);
-    if (best + N > len) break;
-    if (plan) plan.push(g, best);
-    for (let ch = 0; ch < channels.length; ch++) {
-      const x = channels[ch], y = out[ch];
-      const i0 = Math.max(0, -g), i1 = Math.min(N, outLen - g);
-      for (let i = i0; i < i1; i++) y[g + i] += x[best + i] * win[i];
-    }
-    prev = best;
-    src += rate(Math.max(0, (g + H + H / 2) / sr)) * H;
+    return Math.max(0, best);
+  };
+}
+
+// The same stretch a little at a time, at a speed you can change as it goes: a tempo slider being
+// moved. next(n, rate, extra) gives the next n samples, plus `extra` that the piece after starts with.
+export class StretchStream {
+  constructor(channels, sr, p0, rate) {
+    this.x = channels; this.sr = sr; this.N = grainLen(sr); this.H = this.N / 2;
+    this.win = hann(this.N); this.pick = grainPicker(channels, sr);
+    this.src = p0 * sr - rate * this.H; this.prev = null;
+    this.g = -this.H;                                     // output sample the next grain starts at, from the start of acc
+    this.acc = channels.map(() => new Float32Array(this.N * 4));
+    this.p = p0;                                          // song position (s) of the next sample out
   }
-  return out;
+  next(n, rate, extra = 0) {
+    const { N, H, x } = this, need = n + extra;
+    if (this.acc[0].length < need + 2 * N) this.acc = this.acc.map(a => { const b = new Float32Array(need + 2 * N); b.set(a); return b; });
+    while (this.g < need) {
+      const best = this.pick(Math.round(this.src), this.prev);
+      if (best + N <= x[0].length) x.forEach((c, ch) => { const y = this.acc[ch]; for (let i = Math.max(0, -this.g); i < N; i++) y[this.g + i] += c[best + i] * this.win[i]; });
+      this.prev = best; this.src += rate * H; this.g += H;
+    }
+    const out = this.acc.map(a => a.slice(0, need));
+    for (const a of this.acc) { a.copyWithin(0, n); a.fill(0, a.length - n); }
+    this.g -= n;
+    this.p = (this.src - this.g * rate) / this.sr;
+    return out;
+  }
 }
 
 // Replays a recorded WSOLA plan (output grain start, source sample) on other audio, such as a
