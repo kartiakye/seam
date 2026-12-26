@@ -43,7 +43,7 @@ paper and offers the best three that differ. **Auto** takes the first; tap anoth
 
 **Beat sync** (the switch at the top) does what a DJ does with the pitch fader. Just before each mix, the song
 that's playing eases to the next song's tempo, over 4 to 16 bars depending on how far it has to go, and
-holds it until it's gone. The next song always plays at its own tempo, and keys never change.
+holds it until it's gone. The next song always plays at its own tempo, and beat sync never changes a song's key.
 
 - When the tempos are far apart, the beats lock at another ratio: half or double time, or a triplet feel
   (3 beats against 2, or 4 against 3). 152 BPM into 102 needs only +0.7% as 3 against 2. Seam takes the
@@ -124,6 +124,9 @@ Five ingredients, each set to one style:
 - **Tempo**: the slider on each deck speeds that song up or slows it down, up to 20% either way, also while
   it plays. Click the BPM to type an exact one, or the percentage to go back. The key never changes. With
   Beat sync on, the outgoing song still eases to the next one, from and to the tempos you set.
+- **Pitch**: tap the key on a deck (such as 8A) to move that song 1 or 2 semitones up or down, also while the
+  mix plays. Its speed doesn't change. The setting belongs to the mix. Seam shows the key the song then
+  plays in, and uses it to choose transitions, order songs and slide loops into key.
 - **Tempo match**: during the window the incoming song is time-stretched to the outgoing song's tempo
   without changing its key, then eases back to its own tempo over 16 beats. Songs more than 10% apart
   are never stretched; they get a short crossfade.
