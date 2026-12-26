@@ -945,6 +945,29 @@ await test('Tempo slider while playing: the live stretch matches the finished on
   return { ok: diff < 1e-6 && near(b.p, want, 0.02) && quiet > 0.15 && step < 0.12, detail: `differs by ${diff.toExponential(1)}; at ${b.p.toFixed(3)} s of the song, expected ${want.toFixed(3)}; quietest ${quiet.toFixed(2)}, biggest jump ${step.toFixed(3)}` };
 });
 
+// ---------- songs kept in the browser ----------
+await test('Song audio: comes back byte for byte after a reload, survives a dropped connection, and says when it did not save', async () => {
+  const id = 'test-' + Math.random().toString(36).slice(2), load = () => import('../js/db.js?' + Math.random());   // a fresh copy is a reloaded page
+  const bytes = Uint8Array.from({ length: 50000 }, (_, i) => i * 7).buffer, same = async f => { const b = new Uint8Array(await f.arrayBuffer()); return b.length === 50000 && b.every((x, i) => x === (i * 7 & 255)); };
+  const a = await load();
+  await a.putFile(id, bytes, 'audio/mpeg');
+  const b = await load(), back = await b.getFile(id), ok = await same(back) && back.type === 'audio/mpeg' && (await b.fileIds()).has(id) && await b.getFile(id + 'x') === null;
+  // The first try after the page was in the background fails, as in Safari.
+  const real = IDBDatabase.prototype.transaction;
+  const fail = (times, name) => { IDBDatabase.prototype.transaction = function (...x) { if (times-- > 0) throw new DOMException('test', name); return real.apply(this, x); }; };
+  let again, told;
+  try {
+    fail(1, 'InvalidStateError'); again = await same(await (await load()).getFile(id));
+    fail(1, 'QuotaExceededError'); told = await a.putFile(id + 'q', bytes, 'audio/mpeg').then(() => 'nothing', e => e.name);
+  } finally { IDBDatabase.prototype.transaction = real; }
+  const kept = await (await load()).getFile(id + 'q');
+  // Songs saved before this were stored as Blobs.
+  await b.put('files', new Blob([bytes], { type: 'audio/mpeg' }), id + 'b');
+  const old = await same(await (await load()).getFile(id + 'b'));
+  await b.del('files', id); await b.del('files', id + 'b');
+  return { ok: ok && old && again && told === 'QuotaExceededError' && kept === null, detail: `back after reload ${ok}, saved the old way ${old}, after a dropped connection ${again}, full storage reports ${told}` };
+});
+
 // ---------- a beat from the drums, and sets that build ----------
 await test('Beat from the drums: a steady drum stem gives the tempo and the 1, noise gives nothing', () => {
   // 100 BPM, with the bass changing note on every bar line from 1.2 s on.
