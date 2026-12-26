@@ -88,9 +88,13 @@ Five ingredients, each set to one style:
 - **Deck 3** plays part of any song on top, locked to the beat of the song under it, also through Beat
   sync. Add one with **Deck 3** in the library (while playing, it comes in on the next bar), then drag
   it, trim its ends, and switch its drums, bass, vocals and other parts on or off.
+- **Loop windows**: with the mix stopped, tap a **Loop** length to loop the outgoing song from the marker
+  (or from where the mix starts). It is saved with the transition. Drag either side of the green window for
+  its length, or the window itself to choose what repeats. It snaps to beats, and to quarters when zoomed in.
 - **Live loops**: while the mix plays, tap a length, or In and Out. ÷2, ×2, ‹ and › change
   it in time. `L` starts and leaves a 4-beat loop. During a transition the outgoing song
-  loops while the next one keeps coming in; the loop is for that play only and isn't saved.
+  loops while the next one keeps coming in; the loop is for that play only and isn't saved. The
+  green window can be dragged as it goes round; the change is heard when you let go.
 - **Beat** shows whether the drums are locked and whether both songs' 1s land together, with one tap to
   line them up. Pick the ratio, and how long the song before takes to ease over.
 - The library folds away with the button at the top left or `[`.

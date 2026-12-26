@@ -209,19 +209,29 @@ export function heardPos(v, t) {
   if (!inWindow(v, t) || !v.out.loop) return posAt(v, t);
   return posAt(v, v.out.start) + heardAt(loopPlan(v.out.loop, beatsIn(v, v.out.start + v.out.dur)), beatsIn(v, t)) * 60 / v.track.bpm;
 }
+// The loop v is in at mix time t, or null: one tapped in, or the one planned for the mix. x0 is where it
+// began (beats into the window), src the beat of the song it starts on.
+export function loopNow(v, t) {
+  if (!inWindow(v, t) || !v.out.loop) return null;
+  const L = v.out.live;
+  if (L && !(L.exiting && t >= L.until)) return L;
+  const p = L ? null : loopPlan(v.out.loop, beatsIn(v, v.out.start + v.out.dur)).findLast(p => p[0] <= beatsIn(v, t) + 1e-9);
+  return p && p[2] !== Infinity ? { x0: p[0], beats: p[2], src: p[3], planned: true } : null;
+}
+export const beatsInto = beatsIn;
 // v with its outgoing song looping live from the next beat after mix time `now`, or with the loop it is in
 // changed or left. The mix itself runs on: the next song keeps coming in, and v's own fade, EQ and effects
 // carry on. beats, pb and shift as in Engine.liveLoop. Gives { v } or { why }.
 export function mixLoop(v, now, { beats = null, pb = null, shift = 0, exit = false } = {}) {
   const seg = v.out, bpm = v.track.bpm, total = beatsIn(v, seg.start + seg.dur), p0 = posAt(v, seg.start);
-  const plan = seg.loop ? loopPlan(seg.loop, total) : [[0, total, Infinity, 0]], was = seg.live && !seg.live.exiting ? seg.live : null;
+  const plan = seg.loop ? loopPlan(seg.loop, total) : [[0, total, Infinity, 0]], on = loopNow(v, now), was = on?.exiting ? null : on;
   const grid = (((v.track.firstBeat - p0) * bpm / 60) % 1 + 1) % 1, near = Math.max(0, beatsIn(v, now));
   const from = (x, ...then) => [...plan.filter(p => p[0] < x - 1e-6).map(p => [p[0], Math.min(p[1], x), p[2], p[3]]), ...then.filter(p => p[1] - p[0] > 1e-6)];
   const made = (list, live) => ({ v: { ...v, out: { ...seg, loop: { plan: list }, live, before: seg.before || seg } } });
   if (exit) {
     if (!was) return { why: '' };
     const x = was.x0 + Math.max(1, Math.ceil((near + 0.15 * v.out.rateA * bpm / 60 - was.x0) / was.beats)) * was.beats;
-    return made(x < total ? from(x, [x, total, Infinity, was.src + was.beats]) : plan, { ...was, exiting: true, until: seg.start + seg.dur * Math.min(1, x / total) });
+    return made(x < total ? from(x, [x, total, Infinity, was.src + was.beats]) : plan, { x0: was.x0, src: was.src, beats: was.beats, exiting: true, until: seg.start + seg.dur * Math.min(1, x / total) });
   }
   const x = Math.max(0, grid + Math.ceil(near + 0.08 - grid));
   if (x > total - 0.25) return { why: 'This mix is nearly over. Loop the next song instead.' };
@@ -270,7 +280,7 @@ export function buildTimeline(tracks, trans, { mixOn = true, sync = false, layer
       rateA = rateAt(A, start);
       tm = transitionTiming(A.track, T, tr, rateA);
     }
-    const seg = { start, dur: tm.D, tr, curves: resolveCurves(tr), fx: effectOf(tr), loop: tm.matched ? loopOf(tr) : null, beat: tm.beat, rateA, matched: tm.matched, sync: !!tm.sync };
+    const seg = { start, dur: tm.D, tr, curves: resolveCurves(tr), fx: effectOf(tr), loop: A.track.bpm > 0 ? loopOf(tr) : null, beat: tm.beat, rateA, matched: tm.matched, sync: !!tm.sync };
     if (seg.loop) seg.loopKey = loopKeyOf(A.track, T, tr, seg.curves);
     A.out = seg;
     A.end = start + tm.D;

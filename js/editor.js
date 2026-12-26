@@ -2,7 +2,7 @@
 // plays any song on top. Stopped, it shows the transition you're editing, with its window, curves,
 // loop and Deck 3 clips to drag, and the marker where Play starts. While the mix plays it follows
 // along, with the playhead in the middle. Above it, each song has its whole waveform to seek in.
-import { posAt, timeAtPos, rateAt, transitionTiming, buildTimeline, gridOk, rhoOf, layerMatch, MAX_TEMPO } from './timeline.js';
+import { posAt, timeAtPos, rateAt, transitionTiming, buildTimeline, gridOk, rhoOf, layerMatch, MAX_TEMPO, loopNow, beatsInto } from './timeline.js';
 import { PARAMS, INGREDIENTS, resolveCurves, setCurve, evalCurve, SEGS, MAP, cloneTr, gapName, loopOf, loopPlan, setLoop, beatsLabel } from './curves.js';
 import { camelotOf } from './auto.js';
 import { cuePoints, CUE_COLORS } from './sections.js';
@@ -442,7 +442,7 @@ export class Editor {
     const saved = this.view;
     if (this.live) { const pps = this.pps; this.view = { pps, t0: m.now - m.base - W / 2 / pps }; }
     this.lanes.forEach(([top, h]) => { g.fillStyle = '#08090d'; round(g, 0, top, W, h, 12); g.fill(); });
-    this.cueHits = [];
+    this.cueHits = []; this.loopHit = null;
     if (this.tr || this.live) {
       const { D } = m.timing, x0 = this.x(0), x1 = this.x(D), both = Math.min(...this.lanes.slice(0, 2).map(l => l[0])), low = this.lanes[1][0] + this.lanes[1][1];
       if (D) { g.fillStyle = this.hover?.kind === 'win' || this.drag?.kind === 'win' ? 'rgba(255,211,110,0.13)' : 'rgba(255,211,110,0.07)'; g.fillRect(x0, both, x1 - x0, low - both); }
@@ -608,36 +608,51 @@ export class Editor {
     this.setCue(side, side === 'a' ? time - D * this.ra - (this.aS - this.tr.aOut) : time - D * r);
   }
 
-  loopInfo(m = this) { return m === this.live ? m.vA.out?.loop : m.timing.matched && m.tr ? loopOf(m.tr) : null; }
+  loopInfo(m = this) { return m === this.live ? m.vA.out?.loop : m.tr && m.A?.bpm > 0 ? loopOf(m.tr) : null; }
+  // The loop as a window over the outgoing song: drag its sides for the length, the rest to choose what
+  // repeats. While playing it's the pass you hear; `drag` shows the change until you let go.
   drawLoop(m) {
     const loop = this.loopInfo(m);
     if (!loop) return;
-    const g = this.g, [top, h] = this.laneOf('a'), { D, beat } = m.timing;
-    let first = true;
-    for (const [a, b, L] of loopPlan(loop, D / beat)) {
-      if (L === Infinity) continue;
-      if (loop.plan) first = true;                          // tapped in live: each change of length shows
-      const box = [this.x(a * beat), this.x(Math.min(b, a + L) * beat)];
-      if (first) {
-        g.fillStyle = 'rgba(95,224,160,0.16)'; g.fillRect(box[0], top, box[1] - box[0], h);
-        g.strokeStyle = LOOP; g.lineWidth = 1.5; g.strokeRect(box[0] + 0.75, top + 0.75, box[1] - box[0] - 1.5, h - 1.5);
-        g.font = `700 10px ${FONT}`; g.textBaseline = 'middle';
-        const text = `LOOP ${beatsLabel(L)}${loop.times ? ` ×${loop.times}` : ''}`, w = Math.max(box[1] - box[0], g.measureText(text).width + 12);
-        g.fillStyle = LOOP; round(g, box[0], top + h - 16, w, 16, 4); g.fill();
-        g.fillStyle = '#06251a'; g.fillText(text, box[0] + 6, top + h - 7.5);
-        this.loopHit = { x0: box[0], x1: box[1], lx1: box[0] + w, top, h };
-        first = false;
-      }
-      if (L * beat * this.view.pps > 3) for (let s = a + L; s < b - 1e-6; s += L) { g.fillStyle = 'rgba(95,224,160,0.6)'; g.fillRect(this.x(s * beat), top, 1, h); }
-    }
+    const g = this.g, [top, h] = this.laneOf('a'), { D, beat } = m.timing, plan = loopPlan(loop, D / beat).filter(p => p[2] !== Infinity);
+    for (const [a, b, L] of plan) if (L * beat * this.view.pps > 3) for (let s = a + L; s < b - 1e-6; s += L) { g.fillStyle = 'rgba(95,224,160,0.6)'; g.fillRect(this.x(s * beat), top, 1, h); }
+    if (!this.live) { if (plan[0]) this.loopBox(plan[0][0] * beat, Math.min(plan[0][1], plan[0][0] + plan[0][2]) * beat, plan[0][2], loop.times, true); return; }
+    const t = beatsInto(m.vA, m.now), on = loopNow(m.vA, m.now), p = plan.find(p => p[1] > t);
+    if (!p) return;
+    const a = p[0] + Math.max(0, Math.floor((t - p[0]) / p[2])) * p[2], d = this.liveDrag();
+    this.loopBox((a + (d?.shift || 0)) * beat, (a + (d ? d.shift + d.beats : Math.min(p[2], p[1] - a))) * beat, d?.beats ?? p[2], null, !!on && !on.exiting);
   }
   drawLiveLoop(m) {
     const L = this.liveLoop?.();
-    if (!L || L.v !== m.vA) return;
-    const g = this.g, [top, h] = this.laneOf('a'), x0 = this.x(this.viewT(m, 'a', L.pb)), x1 = this.x(this.viewT(m, 'a', L.pb + L.Lsrc));
-    g.fillStyle = 'rgba(95,224,160,0.2)'; g.fillRect(x0, top, x1 - x0, h);
-    g.fillStyle = LOOP; g.fillRect(x0, top, 2, h); g.fillRect(x1 - 2, top, 2, h);
-    g.font = `700 11px ${FONT}`; g.textBaseline = 'middle'; g.fillText(`LOOP ${beatsLabel(L.beats)}`, x0 + 7, top + h - 10);
+    if (!L || L.v.track !== m.vA.track) return;
+    const d = this.liveDrag(), beat = L.Lsrc / L.beats, p = L.pb + (d?.shift || 0) * beat, n = d?.beats ?? L.beats;
+    this.loopBox(this.viewT(m, 'a', p), this.viewT(m, 'a', p + n * beat), n, null, true);
+  }
+  liveDrag() { return this.drag?.loop && this.drag.moved ? this.drag.loop : null; }
+  loopBox(t0, t1, beats, times, grab) {
+    const g = this.g, [top, h] = this.laneOf('a'), x0 = this.x(t0), x1 = this.x(t1), hot = k => this.hover?.kind === k || this.drag?.kind === k, lh = h < 80 ? 14 : 18, ly = this.phone ? top : top + h - lh;   // on a phone the song's name is at the bottom
+    g.fillStyle = `rgba(95,224,160,${hot('loopM') ? 0.26 : 0.18})`; g.fillRect(x0, top, x1 - x0, h);
+    g.strokeStyle = LOOP; g.lineWidth = 1.5; g.strokeRect(x0 + 0.75, top + 0.75, Math.max(1, x1 - x0 - 1.5), h - 1.5);
+    g.font = `700 11px ${FONT}`; g.textBaseline = 'middle';
+    const text = `LOOP ${beatsLabel(beats)}${times ? ` ×${times}` : ''}`, w = Math.max(x1 - x0, g.measureText(text).width + 14);
+    g.fillStyle = LOOP; round(g, x0, ly, w, lh, 5); g.fill();
+    g.fillStyle = '#06251a'; g.fillText(text, x0 + 7, ly + lh / 2 + 0.5);
+    if (!grab) return;
+    const hy = (ly === top ? top + lh : top) + (h - lh) / 2, hh = Math.min(15, (h - lh) / 2 - 2);
+    for (const [x, k] of [[x0, 'loopL'], [x1, 'loopR']]) {
+      g.fillStyle = hot(k) ? '#d6ffe9' : LOOP; round(g, x - 5, hy - hh, 10, 2 * hh, 5); g.fill();
+      g.fillStyle = '#06251a'; for (let i = -1; i <= 1; i++) g.fillRect(x - 2.5, hy + i * 6 - 0.5, 5, 1);
+    }
+    this.loopHit = { x0, x1, lx1: x0 + w, ly, lh, top, h };
+  }
+  // Lengths and starts snap to beats, to quarters under one beat or when zoomed in, and to eighths with Alt.
+  loopStep(free) { return free ? 0.125 : this.timing && (this.live ? this.pps * this.live.timing.beat : this.view.pps * this.timing.beat) > 90 ? 0.25 : 1; }
+  loopLen(b, free) { const s = b < 0.9 ? Math.min(0.25, this.loopStep(free)) : this.loopStep(free); return Math.max(free ? 0.125 : 0.25, Math.min(64, Math.round(b / s) * s)); }
+  // The nearest start on a beat of the song, in beats from the start of the mix.
+  loopStart(x, free) {
+    const s = this.loopStep(free), one = ((this.A.firstBeat - this.aS) * this.A.bpm / 60) % 1, off = Math.abs(one) < 0.06 || Math.abs(one) > 0.94 ? 0 : one;
+    const p = Math.round((x - off) / s) * s + off;
+    return x < s / 2 || p < 0 ? 0 : Math.round(p * 1e4) / 1e4;
   }
 
   // Every non-neutral curve, coloured by ingredient. The one being edited is bold, with points.
@@ -718,7 +733,8 @@ export class Editor {
   editPts(side) { return this.ing && this.param && PARAMS[this.param].decks.includes(side) ? this.curves[this.param][side] : null; }
 
   hit(x, y, touch = false) {
-    if (!this.tr || this.live) return null;
+    if (this.live) return this.hitLoop(x, y, touch);
+    if (!this.tr) return null;
     const { D } = this.timing, near = touch ? 16 : 7, [t3, h3] = this.lanes[2];
     if (y < RULER) return { kind: 'ruler' };
     for (const side of ['a', 'b']) {
@@ -740,15 +756,23 @@ export class Editor {
     if (edge && Math.abs(y - mid) < 18) return { kind: edge };
     // Cue flags come after curve points, so a point under a flag can still be dragged.
     for (const c of this.cueHits || []) if (x >= c.x0 && x <= c.x1 && y >= c.y0 && y <= c.y1) return { kind: 'cue', side: c.side, time: c.time, label: c.label };
-    const L = this.loopInfo() && this.loopHit;
-    if (L && y >= L.top && y < L.top + L.h) {
-      if (Math.abs(x - L.x1) < near && L.x1 < this.x(D) - 1) return { kind: 'loopR' };
-      if (y > L.top + L.h - 18 && x >= L.x0 - 2 && x <= L.lx1) return { kind: 'loopM' };
-    }
+    const loop = this.hitLoop(x, y, touch);
+    if (loop) return loop;
     if (edge) return { kind: edge };
     const side = this.sideAt(y);
     // Inside the yellow window: move the window over that song. Outside: drag the song itself.
     return side ? { kind: x > this.x(0) && x < this.x(D) ? 'win' : 'pan', side } : null;
+  }
+
+  hitLoop(x, y, touch) {
+    const L = this.loopHit, near = touch ? 18 : 8;
+    if (!L || y < L.top || y >= L.top + L.h) return null;
+    const a = Math.abs(x - L.x0), b = Math.abs(x - L.x1), w = L.x1 - L.x0;
+    // On a narrow box the sides are grabbed from outside, so its middle can still be.
+    const reach = (d, inside) => d < (inside ? Math.min(near, w / 3) : near);
+    if (b <= a && reach(b, x < L.x1)) return { kind: 'loopR' };
+    if (reach(a, x > L.x0)) return { kind: 'loopL' };
+    return x > L.x0 && (x < L.x1 || (y >= L.ly && y <= L.ly + L.lh && x <= L.lx1)) ? { kind: 'loopM' } : null;
   }
 
   // Make the edited curve an override the user owns, then return it.
@@ -765,8 +789,12 @@ export class Editor {
     const { x, y } = this.local(e);
     this.cv.setPointerCapture(e.pointerId);
     if (e.pointerType === 'touch') { this.ptrs.set(e.pointerId, x); if (this.ptrs.size > 1) { this.dropDrag(); this.pinch = this.spread(); return; } }
-    if (this.live) { this.drag = { kind: 'seek', x0: x, y0: y }; return; }
     const h = this.hit(x, y, e.pointerType === 'touch');
+    if (this.live) {
+      const beats = h && this.liveBeats?.();
+      this.drag = beats ? { kind: h.kind, x0: x, y0: y, v: null, T: this.live.A, beats, loop: { beats, shift: 0 }, moved: false } : { kind: 'seek', x0: x, y0: y };
+      return;
+    }
     if (!h) { this.setMark(this.tAt(x)); return; }
     if (h.kind === 'ruler') { this.drag = { kind: 'ruler' }; this.setMark(this.tAt(x)); return; }
     if (h.kind === 'cue') { this.mixAtCue(h.side, h.time); return; }
@@ -797,14 +825,23 @@ export class Editor {
       const h = this.hit(x, y), key = h ? h.kind + (h.side || '') + (h.i ?? '') + (h.time ?? '') : '';
       if (key !== this._hk) {
         this._hk = key; this.hover = h; if (!this.live) this.draw();
-        this.cv.title = { cue: h?.side === 'a' ? `Mix out here: this song leaves as its ${h?.label?.toLowerCase()} starts` : `Mix in here: this song's ${h?.label?.toLowerCase()} starts as the other leaves`, edge: 'Drag to any length', edgeL: 'Drag to any length', loopR: 'Drag to change the loop length', loopM: 'Drag to choose what loops', lay: 'Drag to move this clip' }[h?.kind] || '';
+        this.cv.title = { cue: h?.side === 'a' ? `Mix out here: this song leaves as its ${h?.label?.toLowerCase()} starts` : `Mix in here: this song's ${h?.label?.toLowerCase()} starts as the other leaves`, edge: 'Drag to any length', edgeL: 'Drag to any length', loopR: 'Drag to change the loop length', loopL: 'Drag to change the loop length', loopM: 'Drag to choose what loops', lay: 'Drag to move this clip' }[h?.kind] || '';
       }
-      this.cv.style.cursor = { pt: 'grab', edge: 'ew-resize', edgeL: 'ew-resize', loopR: 'ew-resize', layL: 'ew-resize', layR: 'ew-resize', win: 'move', ruler: 'ew-resize', cue: 'pointer', pan: 'grab', loopM: 'grab', lay: 'grab' }[h?.kind] || 'default';
+      this.cv.style.cursor = { pt: 'grab', edge: 'ew-resize', edgeL: 'ew-resize', loopR: 'ew-resize', loopL: 'ew-resize', layL: 'ew-resize', layR: 'ew-resize', win: 'move', ruler: 'ew-resize', cue: 'pointer', pan: 'grab', loopM: 'grab', lay: 'grab' }[h?.kind] || 'default';
       return;
     }
     const d = this.drag, dx = x - d.x0, free = e.altKey, { D, beat } = this.timing, dt = dx / this.view.pps;
     d.moved = d.moved || Math.abs(dx) > 2 || Math.abs(y - d.y0) > 2;
     if (!d.moved) return;
+    if (d.loop) {                                          // a loop that's playing: it changes when you let go
+      if (!this.live) return;
+      const n = dx / this.pps / this.live.timing.beat, s = this.loopStep(free);
+      if (d.kind === 'loopR') d.loop = { beats: this.loopLen(d.beats + n, free), shift: 0 };
+      else if (d.kind === 'loopM') d.loop = { beats: d.beats, shift: Math.round(n / s) * s };
+      else { const beats = this.loopLen(d.beats - n, free); d.loop = { beats, shift: d.beats - beats }; }
+      this.draw();
+      return;
+    }
     const redo = (len = false) => { this.recalc(); this.refreshHeads(); this.draw(); if (len) this.root.dispatchEvent(new CustomEvent('lengthchange')); };
     if (d.kind === 'pan' || d.kind === 'win') {
       // pan: the song follows the pointer under a fixed window. win: the window follows it over a song that stays put.
@@ -817,11 +854,14 @@ export class Editor {
       this.tr.auto = false;
       redo();
     } else if (d.kind === 'loopR') {
-      const step = free ? 0.25 : 1, beats = Math.max(step, Math.min(64, Math.round((this.tAt(x) / beat - (d.loop0.start || 0)) / step) * step));
+      const beats = this.loopLen(this.tAt(x) / beat - (d.loop0.start || 0), free);
       if (beats !== this.loopInfo()?.beats) { setLoop(this.tr, { ...d.loop0, beats }); redo(true); }
     } else if (d.kind === 'loopM') {
-      const step = free ? 0.25 : 1, max = Math.max(0, D / beat - d.loop0.beats), start = Math.max(0, Math.min(max, Math.round(((d.loop0.start || 0) + dt / beat) / step) * step));
+      const start = Math.max(0, Math.min(D / beat - Math.min(d.loop0.beats, D / beat), this.loopStart((d.loop0.start || 0) + dt / beat, free)));
       if (start !== (this.loopInfo()?.start || 0)) { setLoop(this.tr, { ...d.loop0, start }); redo(true); }
+    } else if (d.kind === 'loopL') {
+      const end = (d.loop0.start || 0) + d.loop0.beats, start = Math.min(end - (free ? 0.125 : 0.25), this.loopStart(this.tAt(x) / beat, free)), beats = Math.min(64, end - start);
+      if (start !== (this.loopInfo()?.start || 0)) { setLoop(this.tr, { ...d.loop0, start, beats }); redo(true); }
     } else if (d.v) this.dragLayer(d, dt, free);
     else if (d.kind === 'edge' || d.kind === 'edgeL') {
       // Any length at all. Both songs stay where they are, so beats that were lined up still are.
@@ -877,7 +917,7 @@ export class Editor {
   dropDrag() {
     const d = this.drag;
     this.drag = null;
-    if (!d || d.kind === 'ruler' || d.kind === 'seek') return;
+    if (!d || d.loop || d.kind === 'ruler' || d.kind === 'seek') return;
     const prev = this.undo.pop();
     if (!d.moved || !prev) return;
     for (const k of Object.keys(this.tr)) delete this.tr[k];
@@ -895,7 +935,11 @@ export class Editor {
     const d = this.drag;
     this.drag = null;
     if (d.kind === 'ruler') return;
-    if (d.kind === 'seek') { if (this.live && e.type === 'pointerup') this.onSeekMix(this.live.now + (d.x0 - this.cssW / 2) / this.pps); return; }
+    if (d.loop && d.moved) {
+      if (e.type === 'pointerup' && this.live?.A === d.T && (d.loop.beats !== d.beats || d.loop.shift)) this.onLiveLoop?.(d.loop);
+      return;
+    }
+    if (d.loop || d.kind === 'seek') { if (this.live && e.type === 'pointerup') this.onSeekMix(this.live.now + (d.x0 - this.cssW / 2) / this.pps); return; }
     this.cv.style.cursor = 'default';
     if (!d.moved) { this.undo.pop(); this.draw(); if (d.kind === 'pan' || d.kind === 'win') this.setMark(this.tAt(d.x0)); }   // a click places the marker
     else if (d.v) this.layersChanged();

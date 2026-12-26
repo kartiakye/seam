@@ -108,7 +108,7 @@ async function retime() {
   const now = S.play?.kind === 'mix' && !S.play.shuffled ? engine.now() : null, play = S.play;
   const v = now != null && play.voices.filter(x => !x.layer && x.Ts <= now && now < x.end).pop();
   if (!v) return;
-  if (engine.looping) { S.tempoLate = true; toast('You\'ll hear that once you leave the loop.'); return; }
+  if (engine.looping && !engine.looping.planned) { S.tempoLate = true; toast('You\'ll hear that once you leave the loop.'); return; }
   const vs = fullTimeline(), to = vs.find(x => !x.layer && x.track.id === v.track.id);
   if (!to) return;
   if (Math.abs(rhoOf(v.track) - (v.rho ?? 1)) > 1e-6) engine.ride(v.track.id, rhoOf(v.track));   // heard at once
@@ -974,14 +974,15 @@ function renderControls() {
   const lock = lockState(A, B, tr, tm);
   $('#ings').innerHTML = `<button class="ing ${sheetIng === 'beat' ? 'open' : ''}" data-ing="beat" style="--c:#ffd36e"><span class="il">Beat</span><span class="is"><span class="lock ${lock.state}">${esc(lock.short)}</span></span></button>` + ING_KEYS.map(ing => {
     const I = INGREDIENTS[ing], key = tr.styles[ing] ?? 'none', st = I.styles[key];
-    const dis = ing === 'loop' && !tm.matched, edited = I.params.some(k => tr.curves?.[k]);
+    const edited = I.params.some(k => tr.curves?.[k]);
     const loop = ing === 'loop' && loopOf(tr);
     const label = loop ? `${loop.halving ? 'Halving from ' : ''}${beatsLabel(loop.beats)} beat${loop.beats === 1 ? '' : 's'}${loop.times ? ` ×${loop.times}` : ''}${tr.loopKey && keyShift(A, B) ? ` → ${camelotOf(B)}` : ''}` : st?.label || '';
-    return `<button class="ing ${sheetIng === ing ? 'open' : ''} ${key !== 'none' ? 'set' : ''}" data-ing="${ing}" ${dis ? 'disabled title="Loops need a beat grid"' : ''} style="--c:${I.color}">
+    return `<button class="ing ${sheetIng === ing ? 'open' : ''} ${key !== 'none' ? 'set' : ''}" data-ing="${ing}" style="--c:${I.color}">
       <span class="il">${I.label}${edited ? ' · drawn' : ''}</span><span class="is">${esc(label)}</span></button>`;
   }).join('');
   $('.canvasWrap').classList.toggle('curves', !!editor.ing);
   if (sheetIng) renderSheet();
+  renderLoopBar();
   renderCurveBar();
 }
 
@@ -1020,7 +1021,7 @@ $('#presets').addEventListener('click', e => {
 // Ingredient sheets: pick a style, or Customize to draw its curves.
 let sheetIng = null;
 function closeSheet() { sheetIng = null; $('#sheet').hidden = true; }
-const NOTE = { effect: 'On the outgoing song. Only its last beat rings on, with no bass in it.', loop: 'Repeats part of the outgoing song. Drag the green box on the waveform too.', stems: "Mix the two songs' drums, bass, vocals and other parts separately." };
+const NOTE = { effect: 'On the outgoing song. Only its last beat rings on, with no bass in it.', loop: 'Repeats part of the outgoing song. Drag the green window on the waveform too.', stems: "Mix the two songs' drums, bass, vocals and other parts separately." };
 function renderSheet() {
   const ing = sheetIng, el = $('#sheet'), tr = S.draft.tr;
   el.hidden = false;
@@ -1255,37 +1256,55 @@ function frame() {
     return;
   }
   // What you changed during a loop is heard once it's over.
-  if ((S.tempoLate || S.layersLate) && !engine.looping) { const t = S.tempoLate; S.layersLate = S.tempoLate = false; if (t) retime(); else playLayers(); }
+  if ((S.tempoLate || S.layersLate) && (!engine.looping || engine.looping.planned)) { const t = S.tempoLate; S.layersLate = S.tempoLate = false; if (t) retime(); else playLayers(); }
   editor.follow(S.play.voices, now);
   renderLoopBar();
   $('#nowPlaying').textContent = S.play.voices.filter(v => now >= v.Ts && now < v.end).map(v => v.track.name).join('  ⇄  ');
 }
 requestAnimationFrame(frame);
 
-// ---------- live loops ----------
-// While the mix plays: loop the song that's on, any length, and move or resize it as it goes round. During a
-// transition it's the outgoing song, and the next one keeps coming in.
+// ---------- loops ----------
+// Stopped: the loop of the transition on screen, saved with it. While the mix plays: loop the song that's on,
+// any length, and move or resize it as it goes round. During a transition it's the outgoing song, and the
+// next one keeps coming in.
 let loopBarKey = '';
 function renderLoopBar() {
-  const el = $('#loopbar'), live = S.play?.kind === 'mix' && editor.live;
-  el.hidden = !live;
-  if (!live) { loopBarKey = ''; return; }
-  const L = engine.looping, v = live.vA, under = S.play.voices.some(o => o.layer && live.now >= o.Ts - 0.5 && live.now < o.end), ok = !!L || !under || !!v.out && live.now >= v.out.start;
-  const key = [L?.beats, L?.exiting, ok, S.loopIn?.p].join();
+  const el = $('#loopbar'), playing = S.play?.kind === 'mix', live = playing && editor.live, edit = !playing && S.draft && editor.tr;
+  if (playing && !live) return;                          // about to start
+  el.hidden = !live && !edit;
+  if (el.hidden) { loopBarKey = ''; return; }
+  const P = edit && loopOf(S.draft.tr), L = edit ? P : engine.looping, v = live?.vA;
+  const under = live && S.play.voices.some(o => o.layer && live.now >= o.Ts - 0.5 && live.now < o.end), ok = !!edit || !!L || !under || !!v.out && live.now >= v.out.start;
+  const key = [!!edit, L?.beats, L?.exiting, ok, S.loopIn?.p].join();
   if (key === loopBarKey) return;
   loopBarKey = key;
   const off = ok && !L?.exiting ? '' : 'disabled', b = (l, t, title, cls = '') => `<button data-l="${l}" class="${cls}" title="${title}" ${off}>${t}</button>`;
-  el.innerHTML = `<b>Loop</b>${LOOP_LENGTHS.map(n => b(n, beatsLabel(n), `Loop ${beatsLabel(n)} beat${n === 1 ? '' : 's'}`, L?.beats === n ? 'on' : '')).join('')}<span class="gap"></span>${b('in', 'In', 'Start a loop of your own here', S.loopIn ? 'armed' : '')}${b('out', 'Out', 'End it here and loop it')}
-    ${L ? `<span class="gap"></span>${b('half', '÷2', 'Half as long')}${b('dbl', '×2', 'Twice as long')}${b('back', '‹', 'Move the loop a beat earlier')}${b('fwd', '›', 'Move the loop a beat later')}<button data-l="exit" class="primary" ${L.exiting ? 'disabled' : ''}>${L.exiting ? 'Leaving…' : 'Exit'}</button>${LOOP_LENGTHS.includes(L.beats) ? '' : `<span class="muted">${beatsLabel(L.beats)} beats</span>`}` : ok ? '' : '<span class="muted small">Ready when one song plays on its own</span>'}`;
+  el.innerHTML = `<b>Loop</b>${LOOP_LENGTHS.map(n => b(n, beatsLabel(n), `Loop ${beatsLabel(n)} beat${n === 1 ? '' : 's'}${edit && !L ? ' from the marker, or from where the mix starts' : ''}`, L?.beats === n ? 'on' : '')).join('')}${edit ? '' : `<span class="gap"></span>${b('in', 'In', 'Start a loop of your own here', S.loopIn ? 'armed' : '')}${b('out', 'Out', 'End it here and loop it')}`}
+    ${L ? `<span class="gap"></span>${b('half', '÷2', 'Half as long')}${b('dbl', '×2', 'Twice as long')}${b('back', '‹', 'Move the loop a beat earlier')}${b('fwd', '›', 'Move the loop a beat later')}${edit ? b('exit', 'Remove', 'No loop in this transition') : `<button data-l="exit" class="primary" ${L.exiting ? 'disabled' : ''}>${L.exiting ? 'Leaving…' : 'Exit'}</button>`}${LOOP_LENGTHS.includes(L.beats) ? '' : `<span class="muted">${beatsLabel(L.beats)} beats</span>`}` : ok ? '' : '<span class="muted small">Ready when one song plays on its own</span>'}`;
 }
+function loopEdit(what) {
+  const tr = S.draft?.tr, l = tr && loopOf(tr);
+  if (!tr || !editor.tr || (!l && !(+what))) return;
+  const W = editor.timing.D / editor.timing.beat, at = editor.mark / editor.timing.beat, start = l?.start || 0;
+  const next = what === 'exit' ? null : what === 'half' ? { ...l, beats: Math.max(0.125, l.beats / 2) } : what === 'dbl' ? { ...l, beats: Math.min(64, l.beats * 2) }
+    : what === 'back' ? { ...l, start: Math.max(0, start - 1) } : what === 'fwd' ? { ...l, start: Math.max(start, Math.min(W - Math.min(l.beats, W), start + 1)) }
+      : l ? { ...l, beats: +what } : { beats: +what, start: at > 0 && at < W - 0.25 ? editor.loopStart(at) : 0 };
+  editor.pushUndo();
+  setLoop(tr, next);
+  editor.changed();
+}
+editor.liveBeats = () => { const L = engine.looping; return L && !L.exiting ? L.beats : 0; };
+editor.onLiveLoop = change => loopDo(change);
 async function loopDo(what) {
+  if (S.play?.kind !== 'mix') { loopEdit(what); return; }
   const v = editor.live?.vA, T = v?.track, L = engine.looping;
   if (!v) return;
   const beat = 60 / T.bpm, here = T.firstBeat + Math.round((heardPos(v, engine.now()) - T.firstBeat) / beat) * beat, play = S.play;
   let r;
-  if (what === 'exit') { const vs = await engine.exitLoop(); if (Array.isArray(vs) && S.play === play) play.voices = vs; return; }
-  if (what === 'in') { S.loopIn = S.loopIn ? null : { v, p: here }; return; }
-  if (what === 'out') {
+  if (typeof what === 'object') r = await engine.liveLoop(v, what);   // dragged on the waveform
+  else if (what === 'exit') { const vs = await engine.exitLoop(); if (Array.isArray(vs) && S.play === play) play.voices = vs; return; }
+  else if (what === 'in') { S.loopIn = S.loopIn ? null : { v, p: here }; return; }
+  else if (what === 'out') {
     if (S.loopIn?.v.track !== v.track) { toast('Tap In where the loop should start, then Out where it should end.'); return; }
     const beats = Math.round((here - S.loopIn.p) / beat), pb = S.loopIn.p;
     S.loopIn = null;
@@ -1332,7 +1351,7 @@ if (PHONE) $('#folderBtn').hidden = true;              // phones can't pick fold
 document.addEventListener('keydown', e => {
   if (e.target.matches('input, select, textarea')) return;
   if (e.key === '[') { e.preventDefault(); $('#sideBtn').click(); }
-  if (e.key.toLowerCase() === 'l' && !e.metaKey && !e.ctrlKey && S.play?.kind === 'mix') loopDo(engine.looping ? 'exit' : '4');
+  if (e.key.toLowerCase() === 'l' && !e.metaKey && !e.ctrlKey) loopDo((S.play?.kind === 'mix' ? engine.looping : S.draft && loopOf(S.draft.tr)) ? 'exit' : '4');
   if (e.code === 'Space') { e.preventDefault(); S.play ? stopAll() : playFromMark(); }
   if ((e.key === '+' || e.key === '=' || e.key === '-') && !e.metaKey && !e.ctrlKey) { e.preventDefault(); editor.zoom(e.key === '-' ? 1 / 1.4 : 1.4); }
   if (e.code === 'Escape') stopAll();
