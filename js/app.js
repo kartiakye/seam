@@ -7,14 +7,15 @@ import {
   applyPreset, setStyle, cloneTr, validateTransition, migrateTransition, loopOf, setLoop, effectOf, effectKey, LOOP_LENGTHS, beatsLabel,
 } from './curves.js';
 import { buildTimeline, transitionTiming, beatMatchable, gridOk, RAMP_BEATS, MAX_TEMPO, rhoOf, syncMatch, keyShift, pickRate, posAt, timeAtPos, syncRatios, EASES, layerVoice, keepPlace, heardPos, unlooped } from './timeline.js';
+import { pickTransitions, measure, judge, profile, kind, title, FEATURES } from './picker.js';
+import { Taste } from './taste.js';
 import { autoTransition, smartReorder, lowToHigh, energyOf, energyLevel, camelotOf, PLACEMENT_V } from './auto.js';
 import { DrumBeats } from './drumbeats.js';
 import { STEMS, STEM_LABELS } from './stems.js';
 import * as audius from './audius.js';
 import { pulseOf, needsPulse } from './pulse.js';
 import { PHONE } from './device.js';
-import { loadCatalogue, feel, keyWords } from './catalogue.js';
-import { loadEar, Listener } from './ear.js';
+import { Catalogue, serverUrl, feel, keyWords } from './catalogue.js';
 
 const $ = s => document.querySelector(s);
 const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -34,7 +35,7 @@ const S = {
   unsaved: new Set(), // ids of songs that only last until the page closes
   play: null,    // { kind: 'mix', voices, shuffled } or { kind: 'lib', ... }
   reorderUndo: null,
-  cat: null,     // the song catalogue, once loaded
+  cat: null,     // the ideas server, if there is one
   deaf: new Set(), // ids of songs that couldn't be listened to
   ideas: null,   // { at, dir } the mixing ideas panel: ideas for after song `at`
   lib: null,     // library preview: { id, modes: {drums: 'on'|'mute'|'solo', ...} }
@@ -55,15 +56,22 @@ function saveMix() {
 }
 // AI stems for every song in this playlist, split in the background in playlist order.
 function wantAi() { if (engine.ai.enabled) engine.ai.want([...S.mix.trackIds, ...layersOf().map(l => l.t)].map(id => S.tracks.get(id)), id => engine.getBuffer(id)); }
-// A song whose beat the whole mix hides gets it from its drums, once it has AI stems.
+// Songs without a beat are listened to again (see drumbeats.js).
 const drumBeats = new DrumBeats(engine, (T, beat) => {
   if (!S.tracks.has(T.id)) return;
-  T.drumsTried = true;
-  if (beat) {
+  delete T.drumsTried;
+  // A song that already had a beat keeps its tempo if the new one is only half or double it.
+  const had = gridOk(T), ratio = beat && beat.bpm / T.bpm, same = had && [0.5, 2].some(k => Math.abs(ratio / k - 1) < 0.005);
+  if (beat && !same) {
+    // Your own transitions out of this song keep their length in seconds.
+    for (const m of S.mixes) for (const [k, tr] of Object.entries(m.trans)) if (!tr.auto && tr.bars != null && k.startsWith(T.id + '>') && Math.abs(ratio - 1) > 0.003) { tr.bars *= ratio; db.put('mixes', m); }
     Object.assign(T, { bpm: beat.bpm, firstBeat: beat.firstBeat });
     regrid(T);
     T.gridConfidence = beat.conf;
     refreshAutos(T.id);
+    pulseSongs();
+    if (S.draft && !S.draft.dirty && S.draft.k.split('>').includes(T.id) && S.mix.trans[S.draft.k]) S.draft.tr = cloneTr(S.mix.trans[S.draft.k]);
+    if (S.draft) { renderEditor(); editor.fit(); }
   }
   saveTrack(T); renderLibrary(); renderStrip();
 });
@@ -232,12 +240,60 @@ async function pulseSongs() {
 // ---------- transitions ----------
 const pairKey = (a, b) => `${a}>${b}`;
 
+// The picker (picker.js) makes and scores the options for a pair; taste learns from what you save.
+const taste = new Taste(judge, FEATURES.length, (() => { try { return localStorage; } catch (e) { return null; } })());
+const levels = T => engine.ai.peaksById.get(T.id) || null;   // how loud each AI stem is, if the song has them
+function choicesFor(A, B, before = null) {
+  try { return pickTransitions(A, B, { stems: levels, taste, sync: syncOn(), avoid: before?.styles ? kind(before.styles) : null }); }
+  catch (e) { console.error('picker:', e); return []; }
+}
+const autoFor = (A, B, before = null) => choicesFor(A, B, before)[0]?.tr || autoTransition(A, B);
+
+// The three offered for the open pair. They stay put while you try them, until the songs, their stems
+// or Beat sync change.
+let offered = { key: '', list: [] };
+function offers() {
+  const { A, B } = editor, key = [S.draft.k, syncOn(), A.bpm, B.bpm, A.firstBeat, B.firstBeat, !!levels(A), !!levels(B)].join('|');
+  if (offered.key !== key) {
+    const ids = S.mix.trackIds, i = S.sel;
+    offered = { key, list: choicesFor(A, B, i ? S.mix.trans[pairKey(ids[i - 1], ids[i])] : null) };
+  }
+  return offered.list;
+}
+const samePlan = (p, q) => Math.abs(p.aOut - q.aOut) < 0.02 && Math.abs(p.bIn - q.bIn) < 0.02 && p.bars === q.bars && ING_KEYS.every(k => (p.styles[k] ?? 'none') === (q.styles[k] ?? 'none')) && !Object.keys(q.curves || {}).length;
+// A save says: for these two songs, this one rather than the others offered.
+function learnFrom(A, B, tr, k, list, later = false) {
+  try {
+    const x = measure(A, B, tr, { a: profile(A, levels(A)), b: profile(B, levels(B)), sync: syncOn() });
+    taste.add(k, x, list.filter(o => !samePlan(o.tr, tr)).map(o => o.x), later);
+  } catch (e) { console.error('taste:', e); }
+}
+// Once: the transitions you made by hand before the picker existed count as saves too.
+async function learnOldSaves() {
+  try { if (localStorage.getItem('seam.picks.old')) return; localStorage.setItem('seam.picks.old', '1'); } catch (e) { return; }
+  const n = taste.count;
+  for (const m of S.mixes) for (const [k, tr] of Object.entries(m.trans)) {
+    const [A, B] = k.split('>').map(id => S.tracks.get(id));
+    if (tr.auto || tr.dj || !A || !B || taste.has(k)) continue;
+    for (const T of [A, B]) if (!levels(T) && engine.ai.has(T.id)) try { await engine.ai.peaks(T.id); } catch (e) { /* it guesses the voice instead */ }
+    learnFrom(A, B, tr, k, choicesFor(A, B), true);
+    await new Promise(r => setTimeout(r, 0));
+  }
+  if (taste.count > n) { taste.save(); taste.learn(); if (S.draft && editor.tr) renderPicks(); }
+}
+// AI stem levels are kept on disk; the picker needs those of the playlist's songs in memory.
+async function loadLevels() {
+  let more = false;
+  for (const T of mixTracks()) if (!levels(T) && engine.ai.has(T.id)) try { more = !!(await engine.ai.peaks(T.id)) || more; } catch (e) { /* it guesses the voice instead */ }
+  if (more && S.draft && editor.tr) renderPicks();
+}
+
 function transitionAt(i) {
   const ids = S.mix.trackIds;
   const A = S.tracks.get(ids[i]), B = S.tracks.get(ids[i + 1]);
   if (!A || !B) return null;
   const k = pairKey(ids[i], ids[i + 1]);
-  if (!S.mix.trans[k]) { S.mix.trans[k] = autoTransition(A, B); saveMix(); }
+  if (!S.mix.trans[k]) { S.mix.trans[k] = autoFor(A, B, i ? S.mix.trans[pairKey(ids[i - 1], ids[i])] : null); saveMix(); }
   return { A, B, tr: S.mix.trans[k], k };
 }
 
@@ -259,7 +315,7 @@ function fullTimeline() {
 function shuffledTimeline() {
   const tracks = mixTracks();
   for (let i = tracks.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [tracks[i], tracks[j]] = [tracks[j], tracks[i]]; }
-  const trans = tracks.slice(1).map((B, i) => autoTransition(tracks[i], B));
+  const trans = tracks.slice(1).map((B, i) => autoFor(tracks[i], B));
   return buildTimeline(tracks, trans, { mixOn: S.mix.mixOn !== false, sync: syncOn() });
 }
 
@@ -271,7 +327,7 @@ function refreshAutos(trackId) {
       const [a, b] = k.split('>');
       if (!tr.auto || (a !== trackId && b !== trackId)) continue;
       const A = S.tracks.get(a), B = S.tracks.get(b);
-      if (A && B) { m.trans[k] = autoTransition(A, B); changed = true; }
+      if (A && B) { m.trans[k] = autoFor(A, B); changed = true; }
     }
     if (changed) db.put('mixes', m);
   }
@@ -351,25 +407,29 @@ async function addFiles(files, meta = null, into = null) {
   return added;
 }
 
-// Songs that aren't in the catalogue are listened to in the background, once each, so they get sound
-// matches too. The playlist goes first. What was heard is kept with the song.
-let listening = false;
-async function listenToSongs() {
-  if (listening || !S.cat?.ear) return;
-  listening = true;
-  const ears = new Listener(S.cat.ear);
+// Ask the ideas server about songs it hasn't been asked about. Those it doesn't have in its catalogue are
+// measured in the background, once each, so they get sound matches too. The playlist goes first.
+// What the server's model heard is kept with the song.
+let learning = false;
+async function learnSongs() {
+  if (learning || !S.cat?.up) return;
+  learning = true;
   try {
     for (;;) {
-      const T = [...mixTracks(), ...S.tracks.values()].find(t => S.cat.unheard(t) && !S.deaf.has(t.id));
+      const all = [...mixTracks(), ...S.tracks.values()];
+      if (await S.cat.learn(all)) renderStrip();
+      const T = all.find(t => S.cat.unheard(t) && !S.deaf.has(t.id));
       if (!T) break;
       try {
-        const x = await ears.listen(await engine.getBuffer(T.id));
-        T.ear = { id: S.cat.ear.id, x };
+        await S.cat.listen(T, await engine.getBuffer(T.id));
         if (S.tracks.has(T.id)) saveTrack(T);
-      } catch (e) { console.warn('could not listen to', T.name, e); S.deaf.add(T.id); }
-      renderStrip();
+      } catch (e) {
+        if (!S.cat.up) throw e;
+        console.warn('could not listen to', T.name, e); S.deaf.add(T.id);
+        renderStrip();
+      }
     }
-  } finally { ears.stop(); listening = false; }
+  } catch (e) { console.warn('ideas server:', e.message); renderIdeas(); } finally { S.cat.rest(); learning = false; }
 }
 
 // Songs added before key/loudness analysis existed get it in the background, keeping their grid.
@@ -381,7 +441,7 @@ async function upgradeOldTracks() {
       const blob = await db.getFile(T.id);
       if (blob) {
         const buf = await engine.decodeBlob(blob);
-        const a = await analyseBuffer(buf, { bpm: T.bpm, firstBeat: T.firstBeat });
+        const a = await analyseBuffer(buf, gridOk(T) || T.gridBy === 'hand' ? { bpm: T.bpm, firstBeat: T.firstBeat, conf: T.gridConfidence } : null);
         Object.assign(T, a);
         saveTrack(T);
       }
@@ -438,7 +498,7 @@ engine.ai.on(what => {
   if (what === 'model' || what === 'state') { renderAiStatus(); return; }
   const now = performance.now();
   if (what === 'done' || what === 'failed' || !engine.ai.current || now - aiRender > 500) { aiRender = now; renderAiStatus(); if (!S.lib || S.play?.kind !== 'lib') renderLibrary(); }
-  if (what === 'done') { editor.waves.refresh(); editor.redraw(); findBeats(); }
+  if (what === 'done') { editor.waves.refresh(); editor.redraw(); findBeats(); loadLevels(); }
 });
 
 function renderLibrary() {
@@ -647,6 +707,7 @@ function renderStrip() {
   $('#buildOn').checked = S.mix.build !== false;
   $('#ideasBtn').hidden = !S.cat;
   $('#ideasBtn').disabled = !ids.length;
+  learnSongs();
   renderIdeas();
   applyTempo();
   $('#syncOn').checked = syncOn();
@@ -790,20 +851,25 @@ $('#strip').addEventListener('click', async e => {
   saveMix(); renderStrip(); renderEditor();
 });
 
-const soundOf = () => S.cat && ((A, B) => S.cat.pair(A, B)?.sound ?? null);
+// How alike the playlist's songs sound, or null if the ideas server can't say.
+async function soundOf() {
+  if (!S.cat?.up) return null;
+  try { return await S.cat.sounds(mixTracks()); } catch (e) { console.warn('ideas server:', e.message); return null; }
+}
 $('#buildOn').addEventListener('change', e => { S.mix.build = e.target.checked; saveMix(); });
 $('#reorderBtn').addEventListener('click', async () => {
   if (!(await confirmDiscard())) return;
+  const mix = S.mix, before = mix.trackIds.slice(), sound = await soundOf();
+  if (S.mix !== mix || mix.trackIds.join() !== before.join()) return; // changed while the server was thinking
   stopAll();
-  const before = S.mix.trackIds.slice();
   const build = S.mix.build !== false;
-  const next = (build ? lowToHigh(mixTracks(), energy, soundOf()) : smartReorder(mixTracks(), soundOf())).map(T => T.id);
+  const next = (build ? lowToHigh(mixTracks(), energy, sound) : smartReorder(mixTracks(), sound)).map(T => T.id);
   if (next.join() === before.join()) { toast('This order already flows best.'); return; }
   S.reorderUndo = before;
   S.mix.trackIds = next;
   closeEditor(true);
   saveMix(); renderStrip(); renderEditor();
-  toast(build ? 'Reordered from low to high energy.' : S.cat ? 'Reordered by tempo, key, energy and how alike the songs sound.' : 'Reordered by tempo, key and energy.');
+  toast(build ? 'Reordered from low to high energy.' : sound ? 'Reordered by tempo, key, energy and how alike the songs sound.' : 'Reordered by tempo, key and energy.');
 });
 $('#undoReorder').addEventListener('click', () => {
   if (!S.reorderUndo) return;
@@ -814,7 +880,7 @@ $('#undoReorder').addEventListener('click', () => {
 });
 
 // ---------- mixing ideas ----------
-// What to play after a song (or between two), from the catalogue. Ideas you already have in the
+// What to play after a song (or between two), from the ideas server. Ideas you already have in the
 // library go straight into the playlist; the others link to where you can hear them.
 const DIRS = [['keep', 'Keep the energy'], ['lift', 'Lift it'], ['cool', 'Cool it down']];
 function renderIdeas() {
@@ -825,31 +891,42 @@ function renderIdeas() {
   const at = S.ideas.at = Math.min(S.ideas.at, ids.length - 1);
   const A = S.tracks.get(ids[at]), next = S.tracks.get(ids[at + 1]) || null;
   if (!A) { el.hidden = true; return; }
-  const { known, heard, list } = S.cat.ideas(A, { next, dir: S.ideas.dir, skip: mixTracks(), library: [...S.tracks.values()] });
-  const waiting = !known && S.cat.unheard(A) && !S.deaf.has(A.id);
+  // The answer is kept until something it depends on changes.
+  const q = { next, dir: S.ideas.dir, skip: mixTracks(), library: [...S.tracks.values()] };
+  const ask = JSON.stringify([A.id, next?.id, q.dir, ids, [A, ...q.library].map(T => [S.cat.tag(T), T.bpm, T.gridConfidence, T.key?.camelot])]);
+  if (S.ideas.ask !== ask) {
+    const mine = S.ideas;
+    mine.ask = ask; mine.failed = false;
+    (S.cat.up ? Promise.resolve() : S.cat.connect().then(() => { learnSongs(); })).then(() => S.cat.ideas(A, q))
+      .then(r => { if (mine.ask === ask) mine.got = r; }, e => { console.warn('ideas server:', e.message); if (mine.ask === ask) mine.failed = true; })
+      .then(() => { if (S.ideas === mine && mine.ask === ask) renderIdeas(); });
+  }
+  const { known, heard, list } = S.ideas.got || { list: null };
+  const waiting = list && !known && S.cat.unheard(A) && !S.deaf.has(A.id);
   const opts = ids.map((id, i) => `<option value="${i}" ${i === at ? 'selected' : ''}>${i + 1}. ${esc(S.tracks.get(id)?.name || '')}</option>`).join('');
   el.innerHTML = `<div class="ih"><label>After <select id="ideasAt">${opts}</select></label>
       ${next ? `<span class="muted">and into ${esc(next.name)}</span>` : ''}
       ${known ? `<span class="seg" role="group" aria-label="Energy">${DIRS.map(([k, l]) => `<button data-dir="${k}" class="${S.ideas.dir === k ? 'on' : ''}" aria-pressed="${S.ideas.dir === k}">${l}</button>`).join('')}</span>` : ''}
       <span class="spacer"></span><button data-close title="Close" aria-label="Close ideas">✕</button></div>
-    ${heard ? '<p class="muted heard">Matched by listening to it, as its name isn\'t in the catalogue.</p>'
+    ${S.ideas.failed || !list ? '' : heard ? '<p class="muted heard">Matched by listening to it, as its name isn\'t in the catalogue.</p>'
       : waiting ? '<p class="note" role="status">Listening to this song… Until then these match its tempo and key only.</p>'
       : known ? '' : `<p class="note">Seam couldn't listen to this song, so these match its tempo and key only, not its sound. Naming the file "Artist - Title" helps Seam find it in the catalogue.</p>`}
-    ${list.length ? `<ol class="il">${list.map(o => {
+    ${S.ideas.failed ? '<p class="note" role="alert">Couldn\'t reach the ideas server. <button data-retry>Try again</button></p>' : !list ? '<p class="muted" role="status">Finding songs that fit…</p>' : list.length ? `<ol class="il">${list.map(o => {
       const pct = o.stretch * 100;
-      const tempo = o.beat ? `${o.s.bpm.toFixed(1)} BPM${Math.abs(pct) >= 0.1 ? ` (${pct > 0 ? '+' : ''}${pct.toFixed(1)}%)` : ''}` : 'no beat match';
-      return `<li><div class="it"><b title="${esc(o.s.title)}">${esc(o.s.title)}</b><span class="muted" title="${esc(o.s.artists)}">${esc(o.s.T ? 'From your library' : o.s.artists)}</span></div>
-        <div class="iw"><span>${esc(o.how[0].toUpperCase() + o.how.slice(1))}</span><span class="muted">${tempo} · <span class="key k${esc(o.s.key.slice(0, -1))}">${esc(o.s.key || '—')}</span> ${keyWords(o.key)} · ${feel(o.s)}${o.sound != null ? ` · ${Math.round(100 * Math.max(0, o.sound))}% sound match` : ''}</span></div>
-        ${o.own ? `<button class="primary" data-own="${o.own.id}" title="It's in your library: put it here in the playlist">+ Add here</button>` : o.s.url ? `<a class="btn" href="${esc(o.s.url)}" target="_blank" rel="noopener" title="Hear it. To mix it, add its audio file to the library.">Listen ↗</a>` : ''}</li>`;
+      const tempo = o.beat ? `${o.bpm.toFixed(1)} BPM${Math.abs(pct) >= 0.1 ? ` (${pct > 0 ? '+' : ''}${pct.toFixed(1)}%)` : ''}` : 'no beat match';
+      return `<li><div class="it"><b title="${esc(o.title)}">${esc(o.title)}</b><span class="muted" title="${esc(o.artists)}">${esc(o.artists || 'From your library')}</span></div>
+        <div class="iw"><span>${esc(o.how[0].toUpperCase() + o.how.slice(1))}</span><span class="muted">${tempo} · <span class="key k${esc(o.camelot.slice(0, -1))}">${esc(o.camelot || '—')}</span> ${keyWords(o.key)} · ${feel(o)}${o.sound != null ? ` · ${Math.round(100 * Math.max(0, o.sound))}% sound match` : ''}</span></div>
+        ${o.own ? `<button class="primary" data-own="${o.own.id}" title="It's in your library: put it here in the playlist">+ Add here</button>` : o.url ? `<a class="btn" href="${esc(o.url)}" target="_blank" rel="noopener" title="Hear it. To mix it, add its audio file to the library.">Listen ↗</a>` : ''}</li>`;
     }).join('')}</ol>` : '<p class="muted">Nothing in the catalogue fits that. Try another energy.</p>'}`;
 }
 $('#ideasBtn').addEventListener('click', () => {
   S.ideas = S.ideas ? null : { at: S.sel != null ? S.sel : S.mix.trackIds.length - 1, dir: 'keep' };
   renderIdeas();
 });
-$('#ideas').addEventListener('change', e => { if (e.target.id === 'ideasAt') { S.ideas.at = +e.target.value; renderIdeas(); } });
+$('#ideas').addEventListener('change', e => { if (e.target.id === 'ideasAt') { S.ideas.at = +e.target.value; S.ideas.got = null; renderIdeas(); } });
 $('#ideas').addEventListener('click', async e => {
   if (e.target.closest('[data-close]')) { S.ideas = null; renderIdeas(); return; }
+  if (e.target.closest('[data-retry]')) { S.ideas.ask = null; renderIdeas(); return; }
   const dir = e.target.closest('[data-dir]')?.dataset.dir;
   if (dir) { S.ideas.dir = dir; renderIdeas(); return; }
   const own = e.target.closest('[data-own]')?.dataset.own;
@@ -922,11 +999,13 @@ function saveDraft() {
   const errs = validateTransition(S.draft.tr);
   if (errs.length) { toast('Not saved: ' + errs.join(', ')); return false; }
   if (S.draft.tr.dj && S.draft.dirty) delete S.draft.tr.dj; // edited by hand: yours now
+  if (S.draft.dirty && editor.tr) learnFrom(editor.A, editor.B, S.draft.tr, S.draft.k, offers());
   S.mix.trans[S.draft.k] = cloneTr(S.draft.tr);
   S.draft.dirty = false;
   saveMix();
   $('#edDirty').hidden = true;
   $('#edSave').disabled = true;
+  renderPicks();
   renderStrip();
   return true;
 }
@@ -969,6 +1048,7 @@ function renderControls() {
   $('#presets').innerHTML = `<button data-p="auto" class="${tr.auto ? 'on' : ''}" title="Pick position, length and style from both songs' analysis">Auto</button>` +
     `<span class="custom ${!tr.auto ? 'on' : ''}" title="Your own mix: set each ingredient below, drag the window, draw curves">Custom</span>`;
 
+  renderPicks();
   $('#noGrid').textContent = m.ok ? '' : 'No beat-match';
   $('#noGrid').title = m.ok ? '' : m.why;
   const lock = lockState(A, B, tr, tm);
@@ -984,6 +1064,36 @@ function renderControls() {
   if (sheetIng) renderSheet();
   renderLoopBar();
   renderCurveBar();
+}
+
+// The three ways the picker would join these two songs, best first.
+function renderPicks() {
+  const list = offers(), tr = S.draft.tr, n = taste.count;
+  $('#picks').hidden = !list.length;
+  if (!list.length) return;
+  $('#picks').innerHTML = `<div class="pickh"><span>For these two songs</span><span class="small">${n ? `${taste.weight ? 'Learned from' : 'Learning from'} ${n} save${n > 1 ? 's' : ''} <button data-forget title="Forget what your saves taught the picker">Forget</button>` : 'Save the ones you like and it learns your taste'}</span></div>` +
+    list.map((o, i) => {
+      const tm = transitionTiming(editor.A, editor.B, o.tr, undefined, syncOn());
+      return `<button class="pick ${samePlan(o.tr, tr) ? 'on' : ''}" data-pick="${i}"><b>${esc(title(o.tr))}</b><span class="when">${fmtDur(o.tr.aOut)} → ${fmtDur(Math.max(0, o.tr.bIn))} · ${tm.D.toFixed(tm.D < 10 ? 1 : 0)} s</span><span class="why">${esc(o.why)}</span></button>`;
+    }).join('');
+}
+$('#picks').addEventListener('click', e => {
+  if (!S.draft) return;
+  const f = e.target.closest('[data-forget]');
+  if (f) {
+    if (!f.dataset.sure) { f.dataset.sure = '1'; f.textContent = 'Forget all?'; return; }
+    taste.forget(); offered.key = ''; renderPicks(); toast('Forgotten. The picker starts from its own judgement again.');
+    return;
+  }
+  const o = offers()[e.target.closest('[data-pick]')?.dataset.pick];
+  if (o) usePlan({ ...cloneTr(o.tr), auto: false });
+});
+function usePlan(tr) {
+  editor.pushUndo();
+  for (const key of Object.keys(S.draft.tr)) delete S.draft.tr[key];
+  Object.assign(S.draft.tr, tr);
+  editor.fit();
+  editor.changed();
 }
 
 // How the two songs' beats meet in this transition, in a few words and in full.
@@ -1007,15 +1117,8 @@ function lockState(A, B, tr, tm) {
 $('#presets').addEventListener('click', e => {
   const k = e.target.dataset.p;
   if (!k || !S.draft) return;
-  editor.pushUndo();
-  if (k === 'auto') {
-    // Auto resets everything, position and length included.
-    const fresh = autoTransition(editor.A, editor.B);
-    for (const key of Object.keys(S.draft.tr)) delete S.draft.tr[key];
-    Object.assign(S.draft.tr, fresh);
-    editor.fit();
-  } else return;
-  editor.changed();
+  // Auto is the picker's first choice, position and length included.
+  if (k === 'auto') usePlan(cloneTr(offers()[0]?.tr || autoTransition(editor.A, editor.B)));
 });
 
 // Ingredient sheets: pick a style, or Customize to draw its curves.
@@ -1570,7 +1673,6 @@ function renderAll() { renderMixSelect(); renderLibrary(); renderStrip(); render
 function forgetDj(tracks) {
   for (const T of tracks) if (T.map) {
     if (T.map.drive != null) T.drive = T.map.drive;
-    if (T.map.v === 2 && !gridOk(T)) T.drumsTried = true;
     delete T.map;
     saveTrack(T);
   }
@@ -1593,7 +1695,7 @@ async function boot() {
       if (t2.dj && t2.dj !== true) { t2.dj = true; changed = true; } // planned by the old AI DJ, not by you: the mark stays, its notes go
       if (t2.auto && t2.pv !== PLACEMENT_V) {
         const [a, b] = k.split('>'), A = S.tracks.get(a), B = S.tracks.get(b);
-        if (A && B) { m.trans[k] = autoTransition(A, B); changed = true; }
+        if (A && B) { m.trans[k] = autoFor(A, B); changed = true; }
       }
     }
     if (m.mixOn == null) { m.mixOn = true; changed = true; }
@@ -1603,7 +1705,7 @@ async function boot() {
   try { last = localStorage.getItem('seam.mix'); } catch (e) { /* private mode */ }
   S.mix = S.mixes.find(m => m.id === last) || S.mixes[0] || newMix('My mix');
   S.mix.trackIds = S.mix.trackIds.filter(id => S.tracks.has(id));
-  try { await engine.ai.init(); } catch (e) { console.warn('AI stems store unavailable', e); }
+  try { await engine.ai.init(); await loadLevels(); } catch (e) { console.warn('AI stems store unavailable', e); }
   renderAll();
   renderAiStatus();
   if (!S.tracks.size && window.innerWidth <= 760) setSide(true, false);
@@ -1612,10 +1714,11 @@ async function boot() {
   pulseSongs();
   if (!db.persistent) toast('This browser is blocking storage, so songs and mixes last only until you close the page.');
   upgradeOldTracks();
-  S.cat = await loadCatalogue();
-  if (!S.cat) return;
+  learnOldSaves();
+  if (!serverUrl()) return;
+  S.cat = new Catalogue(serverUrl());
   renderStrip();
-  if (S.cat.useEar(await loadEar())) { renderStrip(); listenToSongs(); } // the cards' energy uses what it heard
+  try { await S.cat.connect(); learnSongs(); } catch (e) { console.warn('ideas server:', e.message); } // Ideas offers to try again
 }
 boot().catch(e => { console.error(e); toast('Storage error: ' + e.message); });
 

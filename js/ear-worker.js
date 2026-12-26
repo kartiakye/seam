@@ -1,13 +1,11 @@
-// Runs the listening network off the main thread (see ear.js).
-import { Ear } from './ear.js';
+// Measures a song's sound off the main thread (see ear.js).
+import { measure } from './ear.js';
 
-let ear = null;
-self.onmessage = ({ data: m }) => {
-  if (m.data) { ear = new Ear(m.data); return; }
+self.onmessage = ({ data: { id, x, sr } }) => {
   try {
-    const x = ear.hear(m.x, m.sr);
-    self.postMessage({ id: m.id, x }, [x.buffer]);
+    const r = measure(x, sr);
+    self.postMessage({ id, r }, [r.m.buffer]);
   } catch (e) {
-    self.postMessage({ id: m.id, error: String(e?.message || e) });
+    self.postMessage({ id, error: String(e?.message || e) });
   }
 };

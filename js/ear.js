@@ -1,163 +1,20 @@
-// Hearing: gives any song a sound fingerprint, energy and mood from its audio, so songs that are
-// not in the catalogue can be matched too. A small network (catalogue/ear.json, trained by the
-// song recommender to imitate a much bigger one) listens to 90 seconds in a worker.
+// Hearing: measures the sound of songs that are not in the catalogue, so they can be matched too.
+// The model itself runs on the ideas server; it gets these measurements of 90 seconds (how loud each
+// of 64 pitch bands is, 50 times a second), never the audio.
 //
-// It must compute exactly what songrec/ear.py does, or the numbers mean nothing. Change both together.
-// What it hears in a song (hear) is kept with the track; turning that into a fingerprint (read) is
-// redone on every load, because the fingerprint's axes change whenever the catalogue is rebuilt.
+// It must measure exactly as songrec/ear.py does, or the numbers mean nothing. Change both together.
 import { fft, chromaOf, majorMinor } from './analysis.js';
 
 const SR = 24000, N = 1024, HOP = 480, MELS = 64, FMIN = 30, FMAX = 11000;
 const CHUNK = SR * 5, FRAMES = Math.floor((CHUNK - N) / HOP) + 1;
 const START = 30, LEN = 90; // seconds: past the intro, as the catalogue's clips are
+const STEP = 5000;          // whole numbers per unit of log power (the server divides by it)
 
-const bytes = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
-const floats = s => new Float32Array(bytes(s).buffer);
-
-export class Ear {
-  constructor(data) {
-    this.id = data.id;
-    this.catalogue = data.catalogue; // the catalogue its fingerprints belong to
-    this.width = data.width;
-    this.blocks = data.blocks;
-    this.r = Object.fromEntries(Object.entries(data.readout).map(([k, v]) => [k, floats(v)]));
-    this.data = data;
-    this.net = null;
-  }
-
-  weights() {
-    if (this.net) return this.net;
-    this.net = {};
-    for (const [k, t] of Object.entries(this.data.net)) {
-      if (t.f) { this.net[k] = floats(t.f); continue; }
-      const q = new Int8Array(bytes(t.q).buffer), s = floats(t.s), row = q.length / s.length;
-      const w = this.net[k] = new Float32Array(q.length);
-      for (let i = 0; i < q.length; i++) w[i] = q[i] * s[(i / row) | 0];
-    }
-    return this.net;
-  }
-
-  // Everything the readout needs to know about a song, from its mono samples.
-  hear(x, sr) {
-    const y = resample(x, sr, SR);
-    const m = spectrogram(y), chunks = m.length / (MELS * FRAMES);
-    const c = chromaOf(resample(y, SR, 11025), 11025), W = this.width, out = new Float32Array(4 * W + 3 * MELS + 2);
-    let lev = 0;
-    for (let i = 0; i < m.length; i++) lev += m[i];
-    lev /= m.length;
-    for (let i = 0; i < m.length; i++) m[i] -= lev;
-
-    const feats = [];
-    for (let k = 0; k < chunks; k++) feats.push(this.run(m.subarray(k * MELS * FRAMES, (k + 1) * MELS * FRAMES)));
-    for (let i = 0; i < 2 * W; i++) {
-      let s = 0, v = 0;
-      for (const f of feats) s += f[i];
-      s /= chunks;
-      for (const f of feats) v += (f[i] - s) ** 2;
-      out[i] = s;
-      out[2 * W + i] = chunks > 1 ? Math.sqrt(v / (chunks - 1)) : 0;
-    }
-
-    // Plain numbers about the whole clip: level, spectrum, how much it moves, major or minor.
-    let o = 4 * W;
-    out[o++] = lev;
-    for (let b = 0; b < MELS; b++) {
-      let s = 0, ss = 0, d = 0, dd = 0, prev = null, n = 0;
-      for (let k = 0; k < chunks; k++) {
-        for (let t = 0, a = (k * MELS + b) * FRAMES; t < FRAMES; t++, a++, n++) {
-          const v = m[a];
-          s += v; ss += v * v;
-          if (prev !== null) { d += v - prev; dd += (v - prev) ** 2; }
-          prev = v;
-        }
-      }
-      out[o + b] = s / n;
-      out[o + MELS + b] = Math.sqrt(Math.max(0, ss / n - (s / n) ** 2));
-      out[o + 2 * MELS + b] = Math.sqrt(Math.max(0, dd / (n - 1) - (d / (n - 1)) ** 2));
-    }
-    out[o + 3 * MELS] = c ? majorMinor(c) : 0;
-    return out;
-  }
-
-  // The network on one 5 s chunk: MELS x FRAMES in, mean and spread of its features out.
-  run(m) {
-    const w = this.weights(), W = this.width;
-    let x = new Float32Array(MELS * FRAMES), T = FRAMES;
-    for (let b = 0; b < MELS; b++) for (let t = 0; t < T; t++) x[b * T + t] = (m[b * T + t] - w.mm[b]) / w.ms[b];
-    [x, T] = conv(x, T, MELS, w['i.weight'], w['i.bias'], 5, 2);
-    relu(x);
-    for (let k = 0; k < this.blocks; k++) {
-      if (k === this.blocks >> 1) [x, T] = conv(x, T, W, w['down.weight'], w['down.bias'], 3, 2);
-      const p = `m.${k}.`;
-      let y = depthwise(norm(x, T, w, p + 'n'), T, w[p + 'd.weight'], w[p + 'd.bias'], 7);
-      [y] = conv(y, T, W, w[p + 'a.weight'], w[p + 'a.bias'], 1, 1);
-      relu(y);
-      [y] = conv(y, T, 2 * W, w[p + 'b.weight'], w[p + 'b.bias'], 1, 1);
-      for (let i = 0; i < x.length; i++) x[i] += y[i];
-    }
-    x = relu(norm(x, T, w, 'o'));
-    const out = new Float32Array(2 * W);
-    for (let c = 0; c < W; c++) {
-      let s = 0, v = 0;
-      for (let t = 0; t < T; t++) s += x[c * T + t];
-      s /= T;
-      for (let t = 0; t < T; t++) v += (x[c * T + t] - s) ** 2;
-      out[c] = s;
-      out[W + c] = Math.sqrt(v / (T - 1) + 1e-5);
-    }
-    return out;
-  }
-
-  // What was heard -> { vec: unit fingerprint, energy, mood }
-  read(x) {
-    const { mu, sd, w, b } = this.r, K = b.length, y = Float64Array.from(b);
-    if (x.length !== mu.length) return null;
-    for (let i = 0; i < x.length; i++) {
-      const v = (x[i] - mu[i]) / sd[i];
-      for (let k = 0; k < K; k++) y[k] += v * w[i * K + k];
-    }
-    const vec = Float32Array.from(y.subarray(0, K - 2)), n = Math.hypot(...vec) || 1;
-    for (let k = 0; k < vec.length; k++) vec[k] /= n;
-    return { vec, energy: y[K - 2], mood: y[K - 1] };
-  }
+// Mono samples -> { m: log power, chunks x MELS x FRAMES, major: how major rather than minor it is }
+export function measure(x, sr) {
+  const y = resample(x, sr, SR), c = chromaOf(resample(y, SR, 11025), 11025);
+  return { m: Int16Array.from(spectrogram(y), v => Math.max(-32767, Math.min(32767, Math.round(v * STEP)))), major: c ? majorMinor(c) : 0 };
 }
-
-// ---------- network layers (x is channels x T) ----------
-function conv(x, T, C, w, bias, k, stride) {
-  const pad = k >> 1, O = bias.length, U = Math.floor((T + 2 * pad - k) / stride) + 1, y = new Float32Array(O * U);
-  for (let o = 0; o < O; o++) {
-    const row = y.subarray(o * U, (o + 1) * U).fill(bias[o]);
-    for (let c = 0; c < C; c++) {
-      const src = c * T;
-      for (let j = 0; j < k; j++) {
-        const v = w[(o * C + c) * k + j], off = j - pad;
-        const u0 = off < 0 ? Math.ceil(-off / stride) : 0, u1 = Math.min(U, Math.floor((T - 1 - off) / stride) + 1);
-        for (let u = u0, a = src + u0 * stride + off; u < u1; u++, a += stride) row[u] += v * x[a];
-      }
-    }
-  }
-  return [y, U];
-}
-function depthwise(x, T, w, bias, k) {
-  const pad = k >> 1, y = new Float32Array(x.length);
-  for (let c = 0; c < bias.length; c++) {
-    for (let t = 0; t < T; t++) {
-      let s = bias[c];
-      for (let j = Math.max(0, pad - t); j < k && t + j - pad < T; j++) s += w[c * k + j] * x[c * T + t + j - pad];
-      y[c * T + t] = s;
-    }
-  }
-  return y;
-}
-function norm(x, T, w, p) {
-  const g = w[p + '.weight'], b = w[p + '.bias'], mu = w[p + '.running_mean'], va = w[p + '.running_var'], y = new Float32Array(x.length);
-  for (let c = 0; c < g.length; c++) {
-    const s = g[c] / Math.sqrt(va[c] + 1e-5), o = b[c] - mu[c] * s;
-    for (let t = 0; t < T; t++) y[c * T + t] = x[c * T + t] * s + o;
-  }
-  return y;
-}
-function relu(x) { for (let i = 0; i < x.length; i++) if (x[i] < 0) x[i] = 0; return x; }
 
 // ---------- sound in ----------
 // log10 mel power of each 5 s chunk: chunks x MELS x FRAMES.
@@ -231,22 +88,21 @@ export function excerpt(buffer) {
 }
 
 // ---------- off the main thread ----------
-// Listens to one song at a time in a worker. listen(buffer) resolves to what hear() returns.
+// Measures one song at a time in a worker. listen(buffer) resolves to what measure() returns.
 export class Listener {
-  constructor(ear) { this.ear = ear; this.worker = null; this.jobs = new Map(); this.n = 0; }
+  constructor() { this.worker = null; this.jobs = new Map(); this.n = 0; }
   listen(buffer) {
     if (!this.worker) {
       this.worker = new Worker(new URL('./ear-worker.js', import.meta.url), { type: 'module' });
-      this.worker.onmessage = ({ data: { id, x, error } }) => {
+      this.worker.onmessage = ({ data: { id, r, error } }) => {
         const j = this.jobs.get(id);
         this.jobs.delete(id);
-        if (error) j?.reject(new Error(error)); else j?.resolve(x);
+        if (error) j?.reject(new Error(error)); else j?.resolve(r);
       };
       this.worker.onerror = e => { // it couldn't start
         for (const j of this.jobs.values()) j.reject(new Error(e.message || 'the listener stopped'));
         this.jobs.clear(); this.worker = null;
       };
-      this.worker.postMessage({ data: this.ear.data });
     }
     const id = ++this.n, x = excerpt(buffer);
     return new Promise((resolve, reject) => {
@@ -255,13 +111,4 @@ export class Listener {
     });
   }
   stop() { this.worker?.terminate(); this.worker = null; } // frees its memory; the next song starts it again
-}
-
-export async function loadEar(url = new URL('../catalogue/ear.json', import.meta.url)) {
-  try {
-    const r = await fetch(url);
-    if (!r.ok) return null;
-    const d = await r.json();
-    return d.v === 1 ? new Ear(d) : null;
-  } catch (e) { return null; } // no ear here: only catalogue songs get a sound match
 }

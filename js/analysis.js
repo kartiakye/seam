@@ -1,11 +1,13 @@
 // Offline analysis of a decoded song: 3-band waveform peaks, tempo and beat grid, grid
 // confidence, per-bar energy and timbre, phrase boundaries, loudness (LUFS) and key.
+import { findBeat, monoOf, BEAT_V } from './beat.js';
+
 export const PEAK_RATE = 100;   // waveform buckets per second
 export const ANALYSIS_VERSION = 2;
 export const GRID_OK = 0.5;     // below this a track has no usable beat grid
 const ONSET_RATE = 200;         // onset frames per second (5 ms)
 
-// grid: optional {bpm, firstBeat} to keep a grid the user already corrected.
+// grid: optional {bpm, firstBeat, conf} to keep the grid a song already has.
 export function analyze(buffer, grid = null) {
   const sr = buffer.sampleRate;
   const n = buffer.length;
@@ -57,16 +59,16 @@ export function analyze(buffer, grid = null) {
     return out;
   };
 
-  const tempo = detectTempo(eLow, eAll, frames);
-  const bpm = grid?.bpm ?? tempo.bpm, firstBeat = grid?.firstBeat ?? tempo.firstBeat;
+  const { x, sr: slow } = monoOf(buffer), beat = grid || findBeat(x, slow), { bpm, firstBeat } = beat, onset = onsetCurve(eLow, eAll, frames);
   const bands = { low, mid, high }; // RMS per bucket, before quantising
   return {
     analysisVersion: ANALYSIS_VERSION,
     duration: buffer.duration,
     bpm,
     firstBeat,
-    gridConfidence: gridConfidence(tempo.onset, bpm, firstBeat),
-    ...barFeatures(bands, m, tempo.onset, bpm, firstBeat, buffer.duration),
+    gridConfidence: beat.conf ?? GRID_OK,
+    beatV: BEAT_V,
+    ...barFeatures(bands, m, onset, bpm, firstBeat, buffer.duration),
     lufs: loudness(buffer),
     peaks: { low: q(low), mid: q(mid), high: q(high) },
   };
@@ -80,40 +82,6 @@ export function regrid(T) {
   return T;
 }
 const dq = arr => Float32Array.from(arr, x => Math.pow(x / 255, 1 / 0.75));
-
-// How steady and clear the beat grid is, 0..1. Splits the song into 8 s pieces and checks that
-// each piece's strongest beat phase sits on the global grid, weighted by how pulsed the onsets are.
-export function gridConfidence(s, bpm, firstBeat) {
-  if (!s || !s.length) return 0;
-  const P = 60 * ONSET_RATE / bpm;
-  const phi0 = firstBeat * ONSET_RATE;
-  const seg = 8 * ONSET_RATE;
-  let good = 0, total = 0, onBeat = 0, all = 0, nOn = 0;
-  for (let i = 0; i < s.length; i++) all += s[i];
-  const meanAll = all / s.length || 1e-9;
-  for (let a = 0; a + seg <= s.length; a += seg) {
-    let segE = 0;
-    for (let i = a; i < a + seg; i++) segE += s[i];
-    if (segE / seg < meanAll * 0.25) continue; // near-silent piece
-    let bestPhi = 0, bestV = -1, gridV = 0;
-    const steps = Math.ceil(P);
-    for (let ph = 0; ph < steps; ph++) {
-      let sum = 0;
-      for (let x = a + ((ph - a) % P + P) % P; x < a + seg; x += P) sum += s[Math.round(x)] || 0;
-      if (sum > bestV) { bestV = sum; bestPhi = ph; }
-    }
-    for (let x = a + ((phi0 - a) % P + P) % P; x < a + seg; x += P) { gridV += s[Math.round(x)] || 0; nOn++; }
-    onBeat += gridV;
-    let off = Math.abs(((bestPhi - phi0) % P + P) % P);
-    off = Math.min(off, P - off) / ONSET_RATE;
-    total++;
-    if (off < 0.03 || gridV >= bestV * 0.85) good++;
-  }
-  if (!total) return 0;
-  const clarity = (onBeat / Math.max(1, nOn)) / meanAll; // ~1 for no pulse, 3+ for a clear kick
-  const pulse = Math.max(0, Math.min(1, (clarity - 1.15) / 1.2));
-  return Math.round((good / total) * pulse * 100) / 100;
-}
 
 // Per-bar energy, band balance and onset density, plus phrase boundaries every 8 bars.
 function barFeatures(bands, scale, onset, bpm, firstBeat, duration) {
@@ -310,7 +278,7 @@ export function fft(re, im) {
   }
 }
 
-export function detectTempo(eLow, eAll, frames) {
+function onsetCurve(eLow, eAll, frames) {
   let mL = 1e-12, mA = 1e-12;
   for (let i = 0; i < frames; i++) { mL = Math.max(mL, eLow[i]); mA = Math.max(mA, eAll[i]); }
   const cL = 1000 / mL, cA = 1000 / mA;
@@ -336,76 +304,5 @@ export function detectTempo(eLow, eAll, frames) {
   const s = new Float32Array(frames);
   for (let i = 1; i < frames - 1; i++) s[i] = 0.25 * o[i - 1] + 0.5 * o[i] + 0.25 * o[i + 1];
 
-  // For tempo, a 25 ms moving average removes fast ripple (e.g. two sustained notes beating
-  // at 40 Hz) that would otherwise look like a pulse. The sharper s is kept for the phase.
-  const st = new Float32Array(frames);
-  for (let i = 2; i < frames - 2; i++) st[i] = (s[i - 2] + s[i - 1] + s[i] + s[i + 1] + s[i + 2]) / 5;
-  let energy = 0;
-  for (let i = 0; i < frames; i++) energy += s[i];
-  if (energy < 1e-6 || frames < ONSET_RATE * 4) return { bpm: 120, firstBeat: 0, onset: s };
-
-  // Coarse: autocorrelation over 60–200 BPM with a soft prior around 122 BPM.
-  const minLag = Math.round(60 * ONSET_RATE / 200), maxLag = Math.round(60 * ONSET_RATE / 60);
-  const limit = Math.min(frames, ONSET_RATE * 150);
-  const ac = new Float32Array(maxLag + 2);
-  for (let lag = minLag - 1; lag <= maxLag + 1; lag++) {
-    let sum = 0;
-    for (let i = 0; i + lag < limit; i++) sum += st[i] * st[i + lag];
-    ac[lag] = sum;
-  }
-  let best = minLag, bestScore = -Infinity;
-  for (let lag = minLag; lag <= maxLag; lag++) {
-    const bpm = 60 * ONSET_RATE / lag;
-    const z = Math.log2(bpm / 122) / 0.9;
-    const score = ac[lag] * Math.exp(-0.5 * z * z);
-    if (score > bestScore) { bestScore = score; best = lag; }
-  }
-  const a = ac[best - 1], b = ac[best], c = ac[best + 1];
-  const denom = a - 2 * b + c;
-  // Parabolic peak refinement, only for a real peak and never more than half a frame.
-  const lag = best + (denom < 0 ? Math.max(-0.5, Math.min(0.5, 0.5 * (a - c) / denom)) : 0);
-  let bpm0 = Math.max(60, Math.min(200, 60 * ONSET_RATE / lag));
-
-  // Fine: comb over the whole song, pick tempo whose beats line up best.
-  const comb = (bpm) => {
-    const P = 60 * ONSET_RATE / bpm;
-    let bestPhi = 0, bestVal = -Infinity;
-    for (let phi = 0; phi < P; phi += 1) {
-      let sum = 0, count = 0;
-      for (let x = phi; x < frames; x += P) { sum += s[Math.round(x)] || 0; count++; }
-      const v = sum / count;
-      if (v > bestVal) { bestVal = v; bestPhi = phi; }
-    }
-    return { val: bestVal, phi: bestPhi, P };
-  };
-  let bestBpm = bpm0, bestC = comb(bpm0);
-  for (let bpm = bpm0 * 0.98; bpm <= bpm0 * 1.02; bpm += 0.02) {
-    const r = comb(bpm);
-    if (r.val > bestC.val) { bestC = r; bestBpm = bpm; }
-  }
-  let bpm = bestBpm;
-  const rounded = Math.round(bpm);
-  if (Math.abs(bpm - rounded) < 0.12) bpm = rounded;
-  else bpm = Math.round(bpm * 100) / 100;
-
-  // Phase at sub-frame resolution.
-  const P = 60 * ONSET_RATE / bpm;
-  let phi = comb(bpm).phi, bestV = -Infinity, bestPhi = phi;
-  for (let d = -1; d <= 1; d += 0.125) {
-    const p = phi + d;
-    let sum = 0, count = 0;
-    for (let x = p; x < frames; x += P) { const xi = Math.round(x); if (xi >= 0) { sum += s[xi] || 0; count++; } }
-    const v = sum / Math.max(1, count);
-    if (v > bestV) { bestV = v; bestPhi = p; }
-  }
-  phi = ((bestPhi % P) + P) % P;
-
-  // Guess the downbeat: the beat-of-four with the strongest onsets.
-  let bar = 0, barV = -Infinity;
-  for (let j = 0; j < 4; j++) {
-    let sum = 0;
-    for (let x = phi + j * P; x < frames; x += 4 * P) sum += s[Math.round(x)] || 0;
-    if (sum > barV) { barV = sum; bar = j; }
-  }
-  return { bpm, firstBeat: (phi + bar * P) / ONSET_RATE, onset: s };
+  return s;
 }

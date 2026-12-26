@@ -14,6 +14,9 @@ import { Editor, NUDGE } from '../js/editor.js';
 import { structure, cuePoints, phraseOffset } from '../js/sections.js';
 import { lowToHigh, energyOf, energyLevel } from '../js/auto.js';
 import { drumBeat } from '../js/drumbeat.js';
+import { findBeat } from '../js/beat.js';
+import { pickTransitions, judge, title, FEATURES } from '../js/picker.js';
+import { Taste, hits } from '../js/taste.js';
 import { StemService } from '../js/stemsvc.js';
 import { wsola, StretchStream } from '../js/stretch.js';
 
@@ -918,59 +921,69 @@ await test('AI stems: a stored split resamples to the playing rate, and its peak
   return { ok, detail: `48 kHz region error ${err.toFixed(4)}; peaks: vocals ${mean(peaks.vocals).toFixed(0)}, other ${mean(peaks.other).toFixed(0)}, drums ${mean(peaks.drums)}` };
 });
 
-await test('Catalogue: finds songs by file name, ranks ideas by sound, tempo and key, and stays out of the way when absent', async () => {
-  const { Catalogue, loadCatalogue } = await import('../js/catalogue.js');
-  const row = (t, a, bpm, key, e = 0, m = 0, grid = 1) => [t, a, bpm, grid, key, e, m, ''];
-  const songs = [row('Night Drive', 'Ada, Bo', 124, '8A'), row('Night Drive', 'Other', 90, '2B'), row('Close Friend', 'Cy', 125, '8A'),
-    row('Far Off', 'Di', 125, '8A'), row('Too Fast', 'Ed', 165, '8A'), row('Bigger', 'Fi', 124, '9A', 1.2), row('夜に駆ける', 'YOASOBI', 130, '8A')];
-  const v = [[127, 0], [0, 127], [120, 40], [0, 127], [120, 40], [115, 50], [0, 127]].flat();
-  const c = new Catalogue({ v: 1, dims: 2, songs, sound: btoa(String.fromCharCode(...Int8Array.from(v).map(x => x))) });
-  const f = n => c.find(n)?.i ?? null;
-  const found = [f('01 Ada - Night Drive (Official Audio)'), f('Night Drive - Other'), f('Night Drive'), f('Ada - Night Drive (Remix)'), f('Close Friend'), f('YOASOBI - 夜に駆ける'), f('Unknown')];
-  const A = { name: 'Ada - Night Drive', bpm: 124, gridConfidence: 1, key: { camelot: '8A' } };
-  const keep = c.ideas(A).list.map(o => o.s.title), lift = c.ideas(A, { dir: 'lift' }).list.map(o => o.s.title);
-  const none = await loadCatalogue('./no-such-file.json');
-  const order = smartReorder([{ name: 'Ada - Night Drive', bpm: 124, id: 1 }, { name: 'Di - Far Off', bpm: 124, id: 2 }, { name: 'Cy - Close Friend', bpm: 124, id: 3 }], (x, y) => c.pair(x, y)?.sound ?? null).map(t => t.id);
-  return {
-    ok: JSON.stringify(found) === '[0,1,null,null,2,6,null]' && keep[0] === 'Close Friend' && keep.indexOf('Too Fast') > keep.indexOf('Bigger') && lift.join() === 'Bigger' && none === null && order.join() === '1,3,2',
-    detail: `found ${JSON.stringify(found)}; ideas ${keep.join(', ')}; lift ${lift.join(', ')}; order ${order}`,
+// A stand-in for the ideas server. (Its matching is tested in the recommender: ideas-server/test.py.)
+async function withServer(answer, fn) {
+  const real = window.fetch, asked = [];
+  window.fetch = async (url, opt = {}) => {
+    if (!String(url).startsWith('test:')) return real(url, opt);
+    const q = new URLSearchParams(String(url).split('?')[1]), body = typeof opt.body === 'string' ? JSON.parse(opt.body) : opt.body;
+    asked.push({ what: q.get('do') || 'hello', q, body });
+    const r = answer(q.get('do') || 'hello', body);
+    if (r === 'down') throw new TypeError('Failed to fetch');
+    return new Response(JSON.stringify(r), { status: r.status || 200 });
   };
-});
-
-await test('Heard songs: a song outside the catalogue is matched by its sound, and is suggested from the library', async () => {
+  try { return await fn(asked); } finally { window.fetch = real; }
+}
+await test('Ideas: asks the server about each song once, sends no audio, and gives back your own songs', async () => {
   const { Catalogue } = await import('../js/catalogue.js');
-  const row = (t, bpm, v) => ({ r: [t, 'X ' + t, bpm, 1, '8A', 0, 0, ''], v });
-  const rows = [row('Alike', 124, [100, 78]), row('Unlike', 124, [0, 127]), row('Itself', 124, [127, 0])];
-  const c = new Catalogue({ v: 1, id: 'c1', dims: 2, songs: rows.map(x => x.r), sound: btoa(String.fromCharCode(...rows.flatMap(x => x.v))) });
-  const T = (id, name, x, bpm = 124) => ({ id, name, bpm, gridConfidence: 1, key: { camelot: '8A' }, ear: { id: 'e1', x } });
-  const A = T('a', 'my recording', [1, 0]), B = T('b', 'another one', [0.94, 0.34], 125), N = { ...T('n', 'new'), ear: undefined };
-  const before = c.entry(A);
-  const wrong = c.useEar({ id: 'e1', catalogue: 'other' }), right = c.useEar({ id: 'e1', catalogue: 'c1', read: x => ({ vec: x, energy: 0, mood: 0 }) });
-  const r = c.ideas(A, { skip: [A], library: [A, B, N] }), titles = r.list.map(o => o.s.title);
-  const mine = r.list.find(o => o.own);
-  return {
-    ok: before === null && !wrong && right && r.heard && titles.join() === 'another one,Alike,Unlike' && mine.own === B && c.unheard(N) && !c.unheard(A) && Math.abs(c.pair(A, B).sound - 0.83 * 0.94) < 1e-6,
-    detail: `ideas ${titles.join(', ')}; pair ${c.pair(A, B).sound.toFixed(3)}`,
-  };
+  const T = (id, name, ear) => ({ id, name, bpm: 124, gridConfidence: 1, key: { camelot: '8A' }, ear });
+  const A = T('a', 'Ada - Night Drive'), B = T('b', 'my recording', { id: 'e1', x: new Float32Array([1, 0.5]) }), C = T('c', 'unknown');
+  return withServer((what, m) => (what === 'hello' ? { id: 'c1', ear: 'e1', songs: 9 }
+    : what === 'know' ? { songs: m.songs.map(s => (s.name === 'unknown' ? null : { heard: !!s.heard, energy: 1 })), sound: m.pairs && [[1, 0.4], [0.4, 1]] }
+    : { known: true, heard: false, list: [{ title: 'my recording', own: 1 }, { title: 'Far Off', own: null }] }), async asked => {
+    const c = new Catalogue('test:'), early = c.unheard(C);
+    await c.connect();
+    const news = await c.learn([A, B, C, A]), again = await c.learn([A, B, C]);
+    const sound = (await c.sounds([A, B]))(A, B), r = await c.ideas(A, { skip: [A], library: [A, B, C] });
+    const sent = asked.find(x => x.what === 'know').body.songs;
+    const back = [...new Float32Array(Uint8Array.from(atob(sent[1].heard), x => x.charCodeAt(0)).buffer)];
+    return {
+      ok: !early && news && !again && asked.length === 4 && sent.length === 3 && !sent[0].heard && back.join() === '1,0.5' && c.entry(A).energy === 1 && c.entry(B).heard
+        && c.unheard(C) && !c.unheard(A) && !c.unheard(B) && sound === 0.4 && r.list[0].own === B && r.list[1].own === null && asked[3].body.after === 0,
+      detail: asked.map(x => x.what).join(', '),
+    };
+  });
 });
 
-await test('Ear: resampling keeps a tone and drops what is too high; the network runs in its worker', async () => {
-  const { resample, loadEar, Listener } = await import('../js/ear.js');
+await test('Ideas: a server that is down or updated is noticed, and Seam carries on', async () => {
+  const { Catalogue, serverUrl } = await import('../js/catalogue.js');
+  let id = 'c1', down = false;
+  return withServer(what => (down ? 'down' : what === 'hello' ? { id, ear: 'e' + id } : { songs: [{ heard: false, energy: 0 }] }), async () => {
+    const c = new Catalogue('test:'), A = { id: 'a', name: 'x', bpm: 120 };
+    await c.connect(); await c.learn([A]);
+    const knew = !!c.entry(A);
+    down = true;
+    let failed = false;
+    try { await c.ideas(A); } catch (e) { failed = !c.up; }
+    down = false; id = 'c2';
+    await c.connect();
+    return { ok: knew && failed && c.up && !c.entry(A) && c.ear === 'ec2' && serverUrl('localhost').startsWith('http://127.0.0.1'), detail: `down noticed: ${failed}; asks again after an update: ${!c.entry(A)}` };
+  });
+});
+
+await test('Ear: resampling keeps a tone and drops what is too high; the sound is measured in its worker', async () => {
+  const { resample, Listener } = await import('../js/ear.js');
   const tone = (f, sr, s = 1) => Float32Array.from({ length: sr * s }, (_, i) => 0.5 * Math.sin(2 * Math.PI * f * i / sr));
   const y = resample(tone(1000, 44100), 44100, 24000), z = resample(tone(15000, 44100), 44100, 24000);
   let err = 0, alias = 0;
   for (let i = 200; i < 23000; i++) { err = Math.max(err, Math.abs(y[i] - 0.5 * Math.sin(2 * Math.PI * 1000 * i / 24000))); alias = Math.max(alias, Math.abs(z[i])); }
-  const ear = await loadEar();
-  let heard = 'no ear.json here', ok = true;
-  if (ear) {
-    const sr = 44100, buf = new AudioBuffer({ length: sr * 12, numberOfChannels: 2, sampleRate: sr });
-    for (const c of [0, 1]) buf.copyToChannel(tone(220 * (c + 1), sr, 12), c);
-    const l = new Listener(ear), t = performance.now(), x = await l.listen(buf), p = ear.read(x);
-    l.stop();
-    ok = x.every(Number.isFinite) && Math.abs(Math.hypot(...p.vec) - 1) < 1e-5 && Number.isFinite(p.energy + p.mood);
-    heard = `${x.length} numbers in ${Math.round(performance.now() - t)} ms`;
-  }
-  return { ok: ok && err < 1e-3 && alias < 1e-3, detail: `tone error ${err.toExponential(1)}, alias ${alias.toExponential(1)}; ${heard}` };
+  const sr = 44100, buf = new AudioBuffer({ length: sr * 12, numberOfChannels: 2, sampleRate: sr });
+  for (const c of [0, 1]) buf.copyToChannel(tone(1000, sr, 12), c);
+  const l = new Listener(), t = performance.now(), { m, major } = await l.listen(buf), ms = performance.now() - t;
+  l.stop();
+  const at = Array.from({ length: 64 }, (_, b) => m[b * 248 + 100]), top = at.indexOf(Math.max(...at));
+  const mel = f => 2595 * Math.log10(1 + f / 700), want = Math.round((mel(1000) - mel(30)) / (mel(11000) - mel(30)) * 65) - 1;
+  return { ok: err < 1e-3 && alias < 1e-3 && m.length === 2 * 64 * 248 && Math.abs(top - want) <= 1 && Number.isFinite(major), detail: `tone error ${err.toExponential(1)}, alias ${alias.toExponential(1)}; 1 kHz lands in band ${top} (${want}); ${Math.round(ms)} ms` };
 });
 
 // ---------- tempo while playing ----------
@@ -1024,6 +1037,48 @@ await test('Beat from the drums: a steady drum stem gives the tempo and the 1, n
   const g = drumBeat(x, sr), none = drumBeat({ ...x, drums: x.drums.map(() => (rand() - 0.5) * 0.2) }, sr);
   const off = g && Math.abs(((g.firstBeat - 1.2 + 1.2) % 2.4 + 2.4) % 2.4 - 1.2);
   return { ok: !!g && near(g.bpm, 100, 0.1) && off < 0.06 && none === null, detail: g ? `${g.bpm} BPM, first bar at ${g.firstBeat} s (bars start at 1.2 s + 2.4 s each)` : 'no beat found' };
+});
+
+await test('Beat finder: swung drums under a loud tune, off-beat hats and a late start still give the beat', () => {
+  // 93 BPM with triplet hits, a melody that ignores the beat, and nothing but the melody for 12 s. The old finder locked on to 4:3.
+  const sr = 11025, dur = 90, n = sr * dur, P = 60 / 93, x = new Float32Array(n);
+  const hit = (t, f, g, len) => { const a = Math.round(t * sr); for (let i = 0; i < len && a + i < n; i++) x[a + i] += g * Math.exp(-4 * i / len) * (f ? Math.sin(2 * Math.PI * f * i / sr) : rand()); };
+  for (let b = Math.ceil(12 / P); b * P < dur - 1; b++) { hit(0.2 + b * P, 60, b % 4 ? 0.5 : 0.7, 1500); if (b % 2) hit(0.2 + b * P, 0, 0.3, 900); hit(0.2 + (b + 2 / 3) * P, 0, 0.25, 400); }
+  for (let t = 0, k = 0; t < dur - 1; t += 0.37 + 0.2 * Math.abs(rand()), k++) hit(t, [330, 392, 440, 523][k % 4], 0.35, 4000);
+  const g = findBeat(x, sr), off = ((g.firstBeat - 0.2) / P % 1 + 1) % 1;
+  return { ok: g.conf >= GRID_OK && near(g.bpm, 93, 0.1) && Math.min(off, 1 - off) < 0.05, detail: `${g.bpm} BPM (93), confidence ${g.conf}, beats off by ${(Math.min(off, 1 - off) * P * 1000).toFixed(0)} ms` };
+});
+
+// ---------- the transition picker ----------
+await test('Picker: three different, valid choices per pair, on the songs\' own bars, and not the same for every pair', () => {
+  const song = (id, bpm, camelot, sung) => {                     // 96 bars; sung(bar) says where the voice is
+    const n = 96, bar = 240 / bpm, dur = n * bar + 1, e = Array.from({ length: n }, (_, i) => (i < 8 || i >= 88 ? 0.45 : i % 32 < 8 ? 0.6 : 0.95)), len = Math.round(dur * 100), flat = v => new Float32Array(len).fill(v);
+    const stems = { drums: new Uint8Array(len).fill(200), bass: new Uint8Array(len).fill(180), other: new Uint8Array(len).fill(160), vocals: Uint8Array.from({ length: len }, (_, i) => (sung(Math.floor(i / 100 / bar)) ? 220 : 4)) };
+    return { T: { id, name: id, bpm, firstBeat: 0, gridConfidence: 1, duration: dur, key: { camelot }, peaks: { low: flat(0.6), mid: flat(0.5), high: flat(0.4) }, phrases: [],
+      bars: { energy: e, low: e.map(v => v * 0.5), mid: e.map((v, i) => (sung(i) ? 0.35 : 0.2)), high: e.map(v => v * 0.2), density: e } }, stems };
+  };
+  const always = song('always', 124, '8A', i => i > 3), gaps = song('gaps', 126, '8A', i => i % 16 < 8), far = song('far', 125, '3B', i => i > 15), slow = song('slow', 88, '1A', () => false), all = [always, gaps, far, slow];
+  const stems = T => all.find(s => s.T === T).stems, bad = [], first = new Set(), i = k => FEATURES.indexOf(k);
+  for (const a of all) for (const b of all) if (a !== b) {
+    const r = pickTransitions(a.T, b.T, { stems, sync: true }), at = `${a.T.id}>${b.T.id}`;
+    if (r.length !== 3 || new Set(r.map(o => o.kind)).size !== 3) bad.push(`${at}: ${r.map(o => o.kind)}`);
+    for (const o of r) { const errs = validateTransition(o.tr); if (errs.length) bad.push(`${at}: ${errs}`); if (!o.why || !title(o.tr)) bad.push(`${at}: no words`); }
+    if (r[0]?.x[i('voices')] > 0.1) bad.push(`${at}: two voices at once`);
+    first.add(JSON.stringify(r[0]?.tr.styles));
+  }
+  return { ok: !bad.length && first.size >= 3, detail: bad.join('; ') || `12 pairs, ${first.size} different first choices` };
+});
+
+await test('Picker taste: nothing changes without saves, a few saves nudge it, and it is kept and forgotten', () => {
+  const kept = new Map(), store = { getItem: k => kept.get(k) ?? null, setItem: (k, v) => kept.set(k, v) }, n = FEATURES.length, L = FEATURES.indexOf('length');
+  const x = () => FEATURES.map(() => (rand() + 1) / 2), t = new Taste(judge, n, store), zero = t.score(x());
+  const pair = () => { const p = [x(), x(), x()].sort((a, b) => b[L] - a[L]); return { win: p[0], lose: p.slice(1) }; };   // someone who likes long mixes
+  const unseen = Array.from({ length: 80 }, pair), before = hits(unseen, judge);
+  for (let i = 0; i < 40; i++) { const p = pair(); t.add('p' + i, p.win, p.lose, i < 39); }
+  t.add('p39', t.picks[39].win, t.picks[39].lose);
+  const after = hits(unseen, v => judge(v) + t.score(v)), again = new Taste(judge, n, store), same = again.count === 40 && near(again.score(unseen[0].win), t.score(unseen[0].win), 1e-9);
+  again.forget();
+  return { ok: zero === 0 && after > before + 0.1 && same && again.score(unseen[0].win) === 0 && new Taste(judge, n, store).count === 0, detail: `on pairs it was not shown, it guesses ${(100 * before).toFixed(0)}% → ${(100 * after).toFixed(0)}% after 40 saves` };
 });
 
 await test('Low to high: the set never steps down in energy, and near-equal songs swap for a better fit', () => {

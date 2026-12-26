@@ -8,8 +8,11 @@ ahead, saved with the playlist and rendered live when it plays. Your audio files
 - Upload songs (MP3, M4A, WAV, FLAC, OGG). Each one is analysed for a 3-band waveform, BPM and beat
   grid (with a confidence score), key (shown as a Camelot code like 8A), loudness (LUFS), and per-bar
   energy and phrase boundaries.
-- Each row shows BPM and key. A red **!** means the song has no clear beat grid, so its transitions are
-  short crossfades instead of beat-matched ones.
+- The beat is found from how 24 bands of the sound repeat through the whole song (`js/beat.js`), so swung,
+  live or vocal-heavy songs get one too. Songs added before are listened to again once, in the background;
+  a tempo or grid you set by hand is kept.
+- Each row shows BPM and key. A red **!** means Seam found no steady beat, so its transitions are
+  short crossfades instead of beat-matched ones. If AI stems are on, it tries once more on the drums alone.
 - A chip between two songs shows the transition (**Auto** or **Custom**) and its length.
   Click it to edit.
 - **Mix** switch: off plays the songs back to back with no gap; on brings the saved transitions back.
@@ -19,6 +22,22 @@ ahead, saved with the playlist and rendered live when it plays. Your audio files
   set never steps down; songs at the same level may trade places for a better fit in tempo, key and sound.
 - **Shuffle** plays a new order using Auto transitions only. **⏭** skips to the next song (during a
   transition it jumps to just after it).
+
+## The transition picker
+
+For every two neighbouring songs, Seam builds many different transitions, plays each one through on
+paper and offers the best three that differ. **Auto** takes the first; tap another to try it, then **Save**.
+
+- **Options** (`js/picker.js`): where the first song leaves, where the next comes in, how long, and how
+  (volume, EQ, filter, effect, loop, stems). The best of each kind is then fine-tuned for the pair.
+- **Measured**, bar by bar: two voices at once, two basses, keys that rub, holes in the energy, a sung
+  line cut off, whether a part ends and a new one starts, songs that sound too unlike to be cut together.
+  With AI stems it hears the voices themselves; without them it guesses from the mids.
+- **Learns** (`js/taste.js`): each save says "for this pair, this one over the others offered". A small
+  network (30 measurements, 16 units, 1 score) learns from that in your browser and corrects the scores.
+  It weighs little after a few saves. From 15 it must also guess saves it wasn't shown at least as well
+  as the plain scores do, or it isn't used. **Forget** clears it. Nothing is sent anywhere.
+- Transitions you already have stay as they are, unless they are Auto and a song's beat is found anew.
 
 ## Beat sync
 
@@ -46,15 +65,17 @@ another song already follows, the ideas fit between the two.
   one, add its audio file.
 - **Smart Reorder** also puts songs that sound alike next to each other.
 - Songs are recognised by file name, best as "Artist - Title".
-- **A song that isn't in the catalogue is listened to.** Seam runs a small network on 90 seconds of its
-  audio, in this browser (about a second per song, once), and gets the same kind of fingerprint, energy
-  and mood. So it gets sound matches as a playing song, and is suggested from your library like any
-  other. These matches are close but less exact than the catalogue's own.
+- **A song that isn't in the catalogue is listened to.** Seam measures 90 seconds of it in this browser
+  (once per song) and the server's model turns that into the same kind of fingerprint, energy and mood. So
+  it gets sound matches as a playing song, and is suggested from your library like any other. These matches
+  are close but less exact than the catalogue's own.
 
-The catalogue is `catalogue/catalogue.json`, and the listener's weights are `catalogue/ear.json` (neither
-is in git). The recommender rewrites both after every run (`python -m songrec.cli seam`), and they only
-work as a pair. Without the catalogue the button is hidden and Seam works as before; without the
-listener, songs outside the catalogue get ideas from tempo and key only.
+The catalogue and the model are on a small server, the recommender's `ideas-server`, and never reach the
+browser: Seam asks a question and gets back up to 8 songs. It sends the names, BPM and keys of the songs in your
+library, and for songs it measured, how loud each pitch band is over time. It never sends audio, and the server
+stores nothing. The server's address is `LIVE` in `js/catalogue.js`; while that is empty the live site has no
+Ideas button. Seam on this computer uses `http://127.0.0.1:8130`. If the server can't be reached, everything
+else in Seam works as before.
 
 ## A transition
 
