@@ -4,21 +4,19 @@ import { analyze, keyFromSamples, camelot, loudness, fft, GRID_OK } from '../js/
 import { renderOffline, loopBuffer, TARGET_LUFS, stemRegions } from '../js/engine.js';
 import { splitRegion, regionSlice, STEMS } from '../js/stems.js';
 import { AiStems, stemPeaks } from '../js/aistems.js';
-import { matchSet, splitRequest, energyArc, songEnergy, pairMode } from '../js/setbuilder.js';
-import { parseLrc, sectionsFromLines, queriesFor } from '../js/lyricsmap.js';
-import { alignBeats } from '../js/auto.js';
-import { radioTransition, vocalBarsFrom } from '../js/dj.js';
-import { buildTimeline, transitionTiming, posAt, rateAt, timeAtPos, syncRate } from '../js/timeline.js';
+import { buildTimeline, transitionTiming, posAt, rateAt, timeAtPos, syncMatch, keyShift, syncRatios, keepPlace } from '../js/timeline.js';
 import {
-  evalCurve, applyPreset, setStyle, transitionLabel, validateTransition, migrateTransition, resolveCurves, PRESETS, setCurve, STEM_KEYS,
+  evalCurve, applyPreset, setLoop, loopOf, loopPlan, setStyle, transitionLabel, validateTransition, migrateTransition, resolveCurves, PRESETS, setCurve, STEM_KEYS,
 } from '../js/curves.js';
 import { PRESETS as LEGACY } from '../js/legacy-presets.js';
 import { autoTransition, smartReorder, camelotDistance, pathCost } from '../js/auto.js';
 import { Editor, NUDGE } from '../js/editor.js';
-import { structure, candidates, rulePlan, planMix, TECHNIQUES, firstVerse, chorusEnds, phraseOffset, researchCandidates, researchPoints, RESEARCH_TYPES, overlapSeconds, phrase32, phraseCandidates, songMap } from '../js/dj.js';
-import { exampleOf, collectExamples, learnStyle, isMine } from '../js/style.js';
-import { wordplayPoints, wordplayTransition } from '../js/wordplay.js';
-import { train as trainModel, modelPick, examplesFrom } from '../js/learn.js';
+import { structure, cuePoints, phraseOffset } from '../js/sections.js';
+import { lowToHigh, energyOf, energyLevel } from '../js/auto.js';
+import { drumBeat } from '../js/drumbeat.js';
+import { StemService } from '../js/stemsvc.js';
+
+import { pulseOf, pulseAt } from '../js/pulse.js';
 
 const SR = 44100;
 const results = [];
@@ -31,7 +29,11 @@ function report(name, ok, detail = '') {
   d.querySelector('small').textContent = detail;
   out.appendChild(d);
 }
+// ?part=1/3 runs every third test, so the suite can run in several tabs at once.
+const [part, parts] = (new URLSearchParams(location.search).get('part') || '1/1').split('/').map(Number);
+let seen = 0;
 async function test(name, fn) {
+  if (seen++ % parts !== part - 1) return;
   try {
     const r = await fn();
     report(name, r.ok, r.detail);
@@ -80,6 +82,12 @@ async function render(tracks, trans, bufs, from, dur) {
   const voices = buildTimeline(tracks, trans);
   const map = new Map(tracks.map((T, i) => [T.id, bufs[i]]));
   const r = await renderOffline(voices, map, { from, dur, sampleRate: SR });
+  return { x: r.getChannelData(0), voices };
+}
+// Same with Beat sync on, timed from the start of the second song.
+async function renderSync(tracks, trans, bufs, from, dur) {
+  const voices = buildTimeline(tracks, trans, { sync: true });
+  const r = await renderOffline(voices, new Map(tracks.map((T, i) => [T.id, bufs[i]])), { from: voices[1].Ts + from, dur, sampleRate: SR });
   return { x: r.getChannelData(0), voices };
 }
 const rms = (x, a, b) => { let s = 0; const i0 = Math.round(a * SR), i1 = Math.round(b * SR); for (let i = i0; i < i1; i++) s += x[i] * x[i]; return Math.sqrt(s / Math.max(1, i1 - i0)); };
@@ -184,20 +192,17 @@ await test('4. 126 → 120 BPM: B on A\'s grid (±5 ms), back at 126 BPM after 1
   };
 });
 
-await test('5. Big tempo gaps: B is beat-matched to A in the window, then eases back slowly; only very far tempos fade', async () => {
-  const A = gridded(makeBuf(30, () => 0), 120), B = gridded(makeBuf(30, () => 0), 140), C = gridded(makeBuf(30, () => 0), 120), F = gridded(makeBuf(30, () => 0), 88);
-  const tm = transitionTiming(A, B, { ...tr(), tempoMatch: true });
-  const small = transitionTiming(A, gridded(makeBuf(30, () => 0), 123), { ...tr(), tempoMatch: true });
-  const far = transitionTiming(C, F, tr());
-  const beats = x => Math.round(x.R / x.beat);
-  return { ok: tm.matched && Math.abs(tm.r - 120 / 140) < 1e-9 && beats(tm) >= 40 && beats(small) === 20 && !far.matched && far.r === 1,
-    detail: `140 → 120 BPM: B at ${(tm.r * 100).toFixed(1)}%, eases back over ${beats(tm)} beats; a 2.5% nudge eases back over ${beats(small)}; 120 vs 88 (36%): ${far.matched ? 'matched' : 'fade'}` };
+await test('5. ΔBPM > 10%: no stretch, no bar lengths, short crossfade', async () => {
+  const A = gridded(makeBuf(30, () => 0), 120), B = gridded(makeBuf(30, () => 0), 140);
+  const tm = transitionTiming(A, B, tr());
+  const auto = autoTransition(A, B);
+  return { ok: !tm.matched && tm.r === 1 && tm.D >= 3 && tm.D <= 6 && auto.bars == null, detail: `matched=${tm.matched}, rate=${tm.r}, ${tm.D} s, auto bars=${auto.bars}, reason: ${tm.why}` };
 });
 
 await test('6. Dragging snaps to beats, a nudge moves exactly 10 ms, drags stop at the bounds', async () => {
   const host = document.getElementById('hidden');
-  host.innerHTML = '<div id="ed"><div class="deckhead" id="headA"></div><div class="canvasWrap"><canvas id="edCanvas"></canvas><canvas id="edOverlay"></canvas></div><div class="deckhead" id="headB"></div></div>';
-  const ed = new Editor(host.querySelector('#ed'), { onChange() {}, onTrackChange() {}, onSeek() {} });
+  host.innerHTML = '<div id="ed"><div class="overs"></div><div id="deck1"></div><div id="deck2"></div><div id="deck3"></div><div class="canvasWrap"><canvas id="edCanvas"></canvas><canvas id="edOverlay"></canvas></div></div>';
+  const ed = new Editor(host.querySelector('#ed'), { onChange() {}, onTrackChange() {} });
   const bA = noiseBuf(60, 0.1, 3);
   const A = gridded(bA), B = gridded(bA);
   const t = tr({ aOut: 20, bIn: 10 });
@@ -215,6 +220,77 @@ await test('6. Dragging snaps to beats, a nudge moves exactly 10 ms, drags stop 
     ok: snapped === 10 && Math.abs(moved - NUDGE) < 1e-9 && near(t.bIn, hiB, 1e-9) && lo > 0,
     detail: `10.13 s snaps to ${snapped}; nudge moved ${(moved * 1000).toFixed(3)} ms; A can't go before ${lo.toFixed(2)} s; B stops at ${t.bIn.toFixed(2)} s`,
   };
+});
+
+await test('Marker: stays inside the two songs, starts 4 s before a new transition, and zooming keeps the point under the pointer', async () => {
+  const host = document.getElementById('hidden');
+  host.innerHTML = '<div id="ed"><div class="overs"></div><div id="deck1"></div><div id="deck2"></div><div id="deck3"></div><div class="canvasWrap" style="width:800px"><canvas id="edCanvas"></canvas><canvas id="edOverlay"></canvas></div></div>';
+  const ed = new Editor(host.querySelector('#ed'), { onChange() {}, onTrackChange() {} }), b = noiseBuf(60, 0.1, 3), t = tr({ aOut: 20, bIn: 10 });
+  ed.set(gridded(b), gridded(b), t);
+  const first = ed.mark;
+  ed.setMark(6); ed.set(ed.A, ed.B, t, { keepView: true });
+  const kept = ed.mark;
+  ed.setMark(-Infinity); const start = ed.base + ed.mark;
+  ed.setMark(Infinity); const end = ed.base + ed.mark, stop = ed.vB.end;
+  ed.cssW = 800; ed.fit();
+  const at = ed.tAt(300); ed.zoomAt(3, 300);
+  const drift = Math.abs(ed.tAt(300) - at);
+  ed.setZoomLevel(1); const zin = ed.pps; ed.setZoomLevel(0); const zout = ed.pps;
+  return { ok: first === -4 && kept === 6 && near(start, 0, 1e-6) && end < stop && end > stop - 1 && drift < 1e-9 && near(zin, 600, 0.01) && near(zout, 2, 0.01), detail: `new ${first} s, kept ${kept} s, limits ${start.toFixed(2)} to ${end.toFixed(1)} of ${stop.toFixed(1)} s; zoom ${zout.toFixed(0)} to ${zin.toFixed(0)} px/s` };
+});
+
+await test('Mix window: either edge drags to any length, and both songs stay where they are', async () => {
+  const host = document.getElementById('hidden');
+  host.innerHTML = '<div id="ed"><div class="overs"></div><div id="deck1"></div><div id="deck2"></div><div id="deck3"></div><div class="canvasWrap" style="width:800px"><canvas id="edCanvas"></canvas><canvas id="edOverlay"></canvas></div></div>';
+  const b = noiseBuf(120, 0.1, 3), out = [];
+  for (const [name, t, bpmB, sync] of [['beat-matched', tr({ aOut: 60, bIn: 20, bars: 4 }), 120, false], ['Beat sync', tr({ aOut: 60, bIn: 20, bars: 4 }), 126, true], ['seconds', tr({ aOut: 60, bIn: 3, bars: null, seconds: 4 }), 150, false]]) {
+    const ed = new Editor(host.querySelector('#ed'), { onChange() {}, onTrackChange() {}, sync: () => sync });
+    ed.cv.setPointerCapture = () => {};
+    ed.set(gridded(b), gridded(b, bpmB), t); ed.size(800, ed.cssH); ed.fit();
+    const ev = x => { const r = ed.cv.getBoundingClientRect(); return { button: 0, type: 'pointerup', pointerId: 1, pointerType: 'mouse', clientX: r.left + x, clientY: r.top + 180 }; };
+    const gap = () => ed.pos(ed, 'b', 0.01) - ed.pos(ed, 'a', 0.01) * ed.timing.r / ed.ra;   // where B sits against A
+    const drag = (from, dx) => { const x = ed.x(from); ed.down(ev(x)); ed.move(ev(x + dx)); ed.up(ev(x + dx)); };
+    const D0 = ed.timing.D, g0 = gap(), pps = ed.view.pps;
+    drag(D0, 1.37 * pps); const D1 = ed.timing.D, g1 = gap();
+    drag(0, -3.21 * pps); const D2 = ed.timing.D, g2 = gap();
+    drag(0, 500 * pps); const D3 = ed.timing.D;
+    out.push({ name, D0, D1, D2, D3, slip: Math.max(Math.abs(g1 - g0), Math.abs(g2 - g0)), bIn: t.bIn, ok: near(D1, D0 + 1.37, 0.01) && near(D2, D1 + 3.21, 0.01) && D3 >= 0.4 && D3 <= 0.6 && validateTransition(t).length === 0 });
+  }
+  // The third pair's window now opens before song 2 does, so song 2 comes in partway.
+  const t = tr({ aOut: 60, bIn: -1.5, bars: null, seconds: 6 }), v = buildTimeline([gridded(b), gridded(b, 150)], [t])[1];
+  return { ok: out.every(o => o.ok && o.slip < 0.02) && near(v.Ts, 61.5, 1e-6) && v.p0 === 0, detail: out.map(o => `${o.name}: ${o.D0.toFixed(2)} → ${o.D1.toFixed(2)} → ${o.D2.toFixed(2)} s, songs slipped ${(o.slip * 1000).toFixed(1)} ms, shortest ${o.D3.toFixed(2)} s`).join('; ') };
+});
+
+await test('Tempo sliders: each deck sets its song, and Beat sync eases between the new tempos', async () => {
+  const host = document.getElementById('hidden');
+  host.innerHTML = '<div id="ed"><div class="overs"></div><div id="deck1"></div><div id="deck2"></div><div id="deck3"></div><div class="canvasWrap" style="width:800px"><canvas id="edCanvas"></canvas><canvas id="edOverlay"></canvas></div></div>';
+  const b = noiseBuf(120, 0.1, 3), A = gridded(b, 120), B = gridded(b, 126), t = tr({ aOut: 60, bIn: 20, bars: 4 });
+  let done = 0;
+  const ed = new Editor(host.querySelector('#ed'), { onChange() {}, onTrackChange() {}, sync: () => true, onTempo: (T, r) => { T.rho = r; }, onTempoDone: () => done++ });
+  ed.set(A, B, t);
+  const slide = (n, pct) => { const s = host.querySelector(`#deck${n} .pitch`); s.value = pct; s.dispatchEvent(new Event('input')); s.dispatchEvent(new Event('change')); };
+  const read = () => { const [v, w] = buildTimeline([A, B], [t], { sync: true }); return { from: 120 * rateAt(v, 1), to: 120 * rateAt(v, v.out.start + 0.1), next: 126 * rateAt(w, w.Ts + 1), lock: v.out.sync }; };
+  slide(1, 5); const one = read(); slide(2, -4); const two = read();
+  const shown = [1, 2].map(n => host.querySelector(`#deck${n} .tmeta b`).textContent).join(' / ');
+  host.querySelector('#deck1 .pct').click(); host.querySelector('#deck2 .pct').click(); const back = read();
+  const good = (r, a, b) => r.lock && near(r.from, a, 0.01) && near(r.next, b, 0.01) && near(r.to, b, 0.01);
+  return { ok: good(one, 126, 126) && good(two, 126, 120.96) && good(back, 120, 126) && shown === '126.0 / 121.0' && done === 4, detail: [one, two, back].map(r => `${r.from.toFixed(1)} eases to ${r.to.toFixed(1)}, next at ${r.next.toFixed(1)}`).join('; ') + `; decks show ${shown}` };
+});
+
+await test('A tempo change keeps a swap on the same moment of both songs, and holds through the window', async () => {
+  const b = noiseBuf(120, 0.1, 3), out = [];
+  for (const sync of [false, true]) {
+    const A = gridded(b, 120), B = gridded(b, 150), t = tr({ aOut: 60, bIn: 16.03125, bars: null, seconds: 4 });
+    t.styles.volume = 'swapEnd';
+    const at = () => { const [v, w] = buildTimeline([A, B], [t], { sync }), h = v.out.start + v.out.dur * 127 / 128; return [posAt(v, h), posAt(w, h), rateAt(w, v.out.start + 0.1), rateAt(w, h + 5)]; };
+    const p0 = at();
+    keepPlace(t, 'a', 1, 0.94, 1); A.rho = 0.94; const p1 = at();
+    keepPlace(t, 'b', 1, 1.08); B.rho = 1.08; const p2 = at();
+    keepPlace(t, 'a', 0.94, 1, 1.08); delete A.rho; keepPlace(t, 'b', 1.08, 1); delete B.rho; const p3 = at();
+    out.push({ sync, p0, p1, p2, p3 });
+  }
+  const same = (p, q, sync) => near(p[0], q[0], sync ? 0.26 : 0.01) && near(p[1], q[1], 0.01);   // Beat sync moves A by up to half a beat, onto B's bar line
+  return { ok: out.every(o => [o.p1, o.p2, o.p3].every(p => same(p, o.p0, o.sync)) && near(o.p2[2], 1.08, 1e-6) && near(o.p2[3], 1.08, 1e-6)), detail: out.map(o => `${o.sync ? 'Beat sync' : 'plain'}: A ${[o.p0, o.p1, o.p2, o.p3].map(p => p[0].toFixed(3)).join(' ')}, B ${[o.p0, o.p1, o.p2, o.p3].map(p => p[1].toFixed(3)).join(' ')}`).join('; ') };
 });
 
 await test('7. Presets keep position and length, Auto resets, labels show the preset or Custom', async () => {
@@ -236,17 +312,42 @@ await test('7. Presets keep position and length, Auto resets, labels show the pr
   };
 });
 
-await test('8. Echo/reverb "out" styles ring on after the window; "cut" styles are silent within 60 ms', async () => {
-  const bA = noiseBuf(60, 0.3, 21), silent = makeBuf(60, () => 0);
-  const A = gridded(bA), B = gridded(silent);
-  const end = 16;
-  const lv = {};
-  for (const fx of ['reverbOutEnd', 'reverbCutEnd', 'echoOneOut', 'echoOneCut', 'echoHalfCut']) {
-    const r = await render([A, B], [tr({ styles: { volume: 'overlap', effect: fx } })], [bA, silent], 20, end + 1.5);
-    lv[fx] = db(rms(r.x, end + 0.06, end + 0.5)) - db(rms(bA.getChannelData(0), 0, 10));
+await test('8. Effects stay clear of the song: quiet, no bass, one beat long, gone within a second; older mixes get the same', async () => {
+  const hiss = noiseBuf(60, 0.3, 21), low = sineBuf(60, 60, 0.5), silent = makeBuf(60, () => 0), end = 16, lv = {};
+  // The window ends at 16 s of this render; A plays at full level until then.
+  const run = async (b, fx) => (await render([gridded(b), gridded(silent)], [tr({ styles: { volume: 'fadeInCutOut', ...fx } })], [b, silent], 20, end + 2.5)).x;
+  const plain = await run(hiss, {}), src = db(rms(plain, 4, 12));
+  for (const fx of ['echo', 'room', 'reverbOutEnd', 'echoOneOut']) {
+    const x = await run(hiss, { effect: fx }), l = await run(low, { effect: fx });
+    let during = 0; for (let i = Math.round(1 * SR); i < 14 * SR; i++) during = Math.max(during, Math.abs(x[i] - plain[i]));
+    lv[fx] = { ring: db(rms(x, end + 0.02, end + 0.45)) - src, gone: db(rms(x, end + 1.6, end + 2.4)) - src, bass: db(rms(l, end + 0.02, end + 0.6)) - db(0.5 / Math.SQRT2), during };
   }
-  const ok = lv.reverbOutEnd > -30 && lv.echoOneOut > -30 && lv.reverbCutEnd < -60 && lv.echoOneCut < -60 && lv.echoHalfCut < -60;
-  return { ok, detail: Object.entries(lv).map(([k, v]) => `${k} ${v.toFixed(1)} dB`).join(', ') + ' (60–500 ms after the window, vs input)' };
+  const ok = Object.values(lv).every(v => v.ring < -8 && v.ring > -45 && v.gone < -45 && v.bass < -40 && v.during < 1e-3);
+  return { ok, detail: Object.entries(lv).map(([k, v]) => `${k}: tail ${v.ring.toFixed(1)} dB, after 1.6 s ${v.gone.toFixed(0)} dB, from a 60 Hz bass ${v.bass.toFixed(0)} dB, earlier in the mix ${v.during.toExponential(0)}`).join('; ') };
+});
+
+await test('Beat gate: chops in time with the beat, deeper as it comes in, without clicks', async () => {
+  const b = sineBuf(60, 500, 0.5), silent = makeBuf(60, () => 0);
+  const x = (await render([gridded(b), gridded(silent)], [tr({ fx: { amount: 0.5, beats: 0.5 }, styles: { volume: 'fadeInCutOut', effect: 'gate' } })], [b, silent], 20, 16)).x;
+  const on = rms(x, 14.02, 14.10), off = rms(x, 14.15, 14.23), early = db(rms(x, 1.15, 1.23) / rms(x, 1.02, 1.10));
+  let jump = 0; for (let i = 14 * SR; i < 15 * SR; i++) jump = Math.max(jump, Math.abs(x[i] - x[i - 1]));
+  return { ok: db(off / on) < -40 && Math.abs(early) < 0.5 && jump < 0.5 * 2 * Math.PI * 500 / SR * 1.4, detail: `second half of each half beat ${db(off / on).toFixed(0)} dB at the end, ${early.toFixed(1)} dB at the start` };
+});
+
+await test('Custom loops: any length, starting partway, a set number of times, then the song plays on', async () => {
+  // a rising tone, so what's playing says where in the song it is
+  const bA = makeBuf(60, t => 0.4 * Math.sin(2 * Math.PI * (200 * t + 5 * t * t))), silent = makeBuf(60, () => 0), A = gridded(bA), B = gridded(silent);
+  const at = (x, t) => { let c = 0, n = Math.round(0.1 * SR), i0 = Math.round(t * SR); for (let i = i0 + 1; i < i0 + n; i++) if (x[i - 1] < 0 && x[i] >= 0) c++; return (c / 0.1 - 200) / 10 - 0.05; }; // song seconds
+  const t = tr({ styles: { volume: 'fadeInCutOut' } });
+  setLoop(t, { beats: 3, start: 4, times: 4 });
+  const x = (await render([A, B], [t], [bA, silent], 20, 16)).x;                   // beats are 0.5 s
+  const got = [1, 2.2, 3.7, 5.2, 6.7, 8.2, 10].map(z => at(x, z)), want = [21, 22.2, 22.2, 22.2, 22.2, 23.7, 25.5];
+  const old = tr(); setLoop(old, { beats: 8 });
+  const none = JSON.parse(JSON.stringify(t)); setLoop(none, null);
+  const bad = { ...t, loop: { beats: 0 } };
+  const frac = tr(); setLoop(frac, { beats: 0.5, halving: true });
+  const ok = got.every((g, i) => near(g, want[i], 0.6)) && validateTransition(t).length === 0 && validateTransition(bad).length === 1 && old.styles.loop === 'l8' && !old.loop && loopOf(none) === null && loopPlan(loopOf(frac), 8).every(p => p[2] >= 0.25);
+  return { ok, detail: `3 beats from beat 5, 4 times: song seconds ${got.map(g => g.toFixed(1)).join(', ')} (expected ${want.join(', ')}); a plain 8-beat loop is saved as before` };
 });
 
 await test('9. A 4-beat loop (and loop halving) repeats with no clicks', async () => {
@@ -352,23 +453,153 @@ await test('Tempo: a song set to +10% plays its beats 10% faster in the same key
   return { ok: near(bpm, 132, 0.5) && cc >= 0.95 && near(len, 40 / 1.1, 0.01), detail: `${bpm.toFixed(2)} BPM (expected 132), chroma correlation ${cc.toFixed(3)}, song lasts ${len.toFixed(2)} s instead of 40` };
 });
 
-await test('Beat sync: songs at one tempo join on the beat with no stretch or ramp', async () => {
-  const bA = clickBuf(60, 124, [220]), bB = clickBuf(60, 128, [330]);
-  const A0 = track(bA, { name: 'A124' }), B0 = track(bB, { name: 'B128' });
-  const A = { ...A0, rho: syncRate(A0, 126) }, B = { ...B0, rho: syncRate(B0, 126) };
-  const t = tr({ aOut: A.firstBeat + 32 * 60 / A.bpm, bIn: B.firstBeat, styles: { volume: 'cutInFadeOut' } });
-  const tm = transitionTiming(A, B, t);
-  const silent = makeBuf(60, () => 0);
-  const vs = buildTimeline([A, B], [t]);
-  const r = await render([A, B], [t], [silent, bB], vs[1].Ts, 20);
-  const on = onsets(r.x, 0.2, 19.5), beat = 60 / 126;
-  const errs = on.map(o => Math.abs(o - Math.round(o / beat) * beat)) ;
-  const maxErr = Math.max(...errs) * 1000;
-  const half = syncRate({ ...B0, bpm: 64 }, 126); // half-time songs sync at double speed of their own grid
-  return {
-    ok: tm.matched && near(tm.r, B.rho, 1e-9) && tm.R === 0 && on.length >= 30 && maxErr <= 5 && near(64 * half, 63, 0.01) && syncRate(B0, 100) === 1,
-    detail: `A ×${A.rho.toFixed(4)}, B ×${B.rho.toFixed(4)}; B's window rate ${tm.r.toFixed(4)}, ramp ${tm.R} s; ${on.length} beats after the join, worst offset ${maxErr.toFixed(2)} ms; 64 BPM syncs to ${(64 * half).toFixed(1)}; 128 → 100 is too far, left alone`,
+await test('Beat sync: finds the ratio that moves the outgoing song least', async () => {
+  const T = bpm => ({ name: 'x', bpm, gridConfidence: 1 });
+  const want = [[152, 102, 3, 2], [102, 104, 1, 1], [140, 70, 2, 1], [80, 160, 1, 2], [128, 96, 4, 3], [100, 150, 2, 3], [128, 174, 3, 4], [120, 126, 1, 1]];
+  const bad = want.filter(([a, b, x, y]) => { const m = syncMatch(T(a), T(b)); return !m.ok || m.ratio.a !== x || m.ratio.b !== y || !near(a * m.rateA * y / x, b, 1e-9); });
+  let worst = 0, miss = 0;
+  for (let a = 60; a <= 180; a += 3) for (let b = 60; b <= 180; b += 3) { if (Math.max(a / b, b / a) > 2.3) continue; const m = syncMatch(T(a), T(b)); if (!m.ok) miss++; else worst = Math.max(worst, Math.abs(m.gap)); }
+  const none = syncMatch(T(120), { ...T(120), gridConfidence: 0.2 }).ok;
+  return { ok: !bad.length && !miss && worst <= 0.16 && !none, detail: `${want.length - bad.length}/${want.length} known pairs; ${miss} pairs from 60 to 180 BPM, up to 2.3 times apart, fail to lock; worst change ${(worst * 100).toFixed(1)}%; no grid, no sync` };
+});
+
+for (const [bpmA, bpmB, q, o] of [[152, 102, 2, {}], [120, 126, 1, {}], [130, 96, 3, { bars: null, seconds: 8 }], [104, 152, 3, {}], [152, 102, 2, { bIn: 5.03 }]]) {
+  await test(`Beat sync: ${bpmA} into ${bpmB} BPM, only the outgoing song moves and the beats land together`, async () => {
+    const bA = clickBuf(70, bpmA, [220, 330]), bB = clickBuf(60, bpmB, [262]), quiet = makeBuf(70, () => 0);
+    const A = { ...track(bA, { name: 'A' }), bpm: bpmA, firstBeat: 0, gridConfidence: 1 }, B = { ...track(bB, { name: 'B' }), bpm: bpmB, firstBeat: 0, gridConfidence: 1 };
+    const t = tr({ aOut: 96 * 60 / bpmA + (o.bars === null ? 0.11 : 0), bIn: 8 * 60 / bpmB, bars: 4, ...o, styles: { volume: 'overlap' } });
+    const vs = buildTimeline([A, B], [t], { sync: true }), [a, b] = vs, w = b.Ts, D = b.in.dur;
+    // each run gets its own song ids, as stretched audio is cached by id
+    const one = async bufs => (await renderOffline(buildTimeline([A, B].map((T, i) => ({ ...T, id: T.id + (bufs[i] === quiet ? 'q' : '') })), [t], { sync: true }), new Map([[A.id + (bufs[0] === quiet ? 'q' : ''), bufs[0]], [B.id + (bufs[1] === quiet ? 'q' : ''), bufs[1]]]), { from: a.G.t0 - 4, dur: w - a.G.t0 + 4 + D, sampleRate: SR })).getChannelData(0);
+    const xa = await one([bA, quiet]), xb = await one([quiet, bB]), at = w - a.G.t0 + 4;
+    // overlap fades fast at both ends of the window, so look at the middle of it
+    const oa = onsets(xa, at, at + D * 0.8, 0.08), ob = onsets(xb, at + D * 0.2, at + D * 0.8, 0.08);
+    const gap = ob.map(p => Math.min(...oa.map(z => Math.abs(z - p)))), hits = gap.filter(g => g < 0.012).length;
+    const before = onsets(xa, 0.05, 4), ivA = (before.at(-1) - before[0]) / (before.length - 1);
+    const all = onsets(xa, 0.05, at), iv = all.slice(1).map((p, i) => p - all[i]), jump = Math.max(...iv.slice(1).map((d, i) => Math.abs(d - iv[i])));
+    const cc = corr(chroma(xa, at + 0.2, at + D * 0.7), chroma(bA.getChannelData(0), 5, 15));
+    const inv = [a.G.t0 - 1, a.G.t0 + a.G.R / 3, w - 0.01, w + 1].every(z => near(timeAtPos(a, posAt(a, z)), z, 1e-6));
+    return {
+      ok: Math.abs(hits - ob.length / q) < 1 && hits > 0 && near(ob.length, D * 0.6 * bpmB / 60, 1.5) && b.r0 === 1 && b.R === 0 && near(ivA, 60 / bpmA, 0.002) && jump < 0.035 && cc > 0.95 && inv,
+      detail: `A ${bpmA} → ${(bpmA * a.G.r1).toFixed(1)} over ${a.G.R.toFixed(1)} s; ${hits} of ${ob.length} B beats land on an A beat (1 in ${q} expected), closest ${(Math.min(...gap) * 1000).toFixed(1)} ms; beat spacing never jumps over ${(jump * 1000).toFixed(0)} ms; chroma ${cc.toFixed(3)}`,
+    };
+  });
+}
+
+await test('Beat sync: a straight swap still leaves at the same moment, a stop & restart is untouched', async () => {
+  const mk = (n, bpm) => ({ ...track(clickBuf(70, bpm), { name: n }), bpm, firstBeat: 0, gridConfidence: 1 });
+  const A = mk('A', 152), B = mk('B', 132), h = 4 * 127 / 128;
+  const sw = tr({ aOut: 80 * 60 / 152 - h, bIn: 32 * 60 / 132 - h, bars: null, seconds: 4, styles: { volume: 'swapEnd' } });
+  const on = buildTimeline([A, B], [sw], { sync: true }), t = on[1].Ts + h;
+  const leave = posAt(on[0], t) - 80 * 60 / 152, enter = posAt(on[1], t) - 32 * 60 / 132;
+  const st = tr({ aOut: 20, bIn: 0, bars: null, seconds: 4, styles: { volume: 'stopRestart' } });
+  const x = buildTimeline([A, B], [st], { sync: true }), y = buildTimeline([A, B], [st]);
+  const off = buildTimeline([A, B], [{ ...sw, tempoMatch: false }], { sync: true }), plain = buildTimeline([A, B], [sw]);
+  const same = (p, r) => p[1].Ts === r[1].Ts && p[1].end === r[1].end && !p[0].G;
+  return { ok: near(leave, 0, 1e-6) && near(enter, 0, 1e-6) && !!on[0].G && same(x, y) && same(off, plain), detail: `hand-over off by ${(leave * 1000).toFixed(3)} / ${(enter * 1000).toFixed(3)} ms; stop & restart and Tempo match off play exactly as without Beat sync` };
+});
+
+await test('Beat sync: a loop in the mix keeps the new tempo and the key', async () => {
+  const bA = clickBuf(70, 140, [220, 330]), A = { ...track(bA, { name: 'A' }), bpm: 140, firstBeat: 0, gridConfidence: 1 }, B = { ...track(makeBuf(60, () => 0), { name: 'B' }), bpm: 126, firstBeat: 0, gridConfidence: 1 };
+  const t = tr({ aOut: 96 * 60 / 140, bIn: 0, bars: null, seconds: 8, styles: { volume: 'cutInFadeOut', loop: 'l2' } });
+  const r = await renderSync([A, B], [t], [bA, makeBuf(60, () => 0)], 0, 7), on = onsets(r.x, 0.1, 4, 0.05), iv = (on.at(-1) - on[0]) / (on.length - 1);
+  const cc = corr(chroma(r.x, 0.2, 4), chroma(bA.getChannelData(0), 5, 15));
+  return { ok: !!r.voices[0].out.loop && near(iv, 60 / 126, 0.003) && cc > 0.95, detail: `looped beats at ${(60 / iv).toFixed(1)} BPM (expected 126), chroma ${cc.toFixed(3)}` };
+});
+
+await test('Beat sync: a short song eases in the room it has, and three songs in a row stay in order', async () => {
+  const mk = (n, bpm) => ({ ...track(clickBuf(40, bpm), { name: n }), bpm, firstBeat: 0, gridConfidence: 1 });
+  const L = [mk('A', 128), mk('B', 110), mk('C', 98)], ts = [tr({ aOut: 15, bIn: 0, bars: 4 }), tr({ aOut: 60 / 110 * 32, bIn: 0, bars: 4 })];
+  const v = buildTimeline(L, ts, { sync: true });
+  const ok = v[1].G.t0 >= v[1].Ts + v[1].D0 - 1e-9 && v[0].G.t0 >= 0 && near(rateAt(v[1], v[2].Ts), v[1].G.r1, 1e-9) && near(posAt(v[1], v[2].Ts), ts[1].aOut, 1e-6) && v[2].end > v[1].end;
+  return { ok, detail: `B is free from ${(v[1].Ts + v[1].D0).toFixed(1)} s, starts easing at ${v[1].G.t0.toFixed(1)} s and is at C's tempo by ${v[2].Ts.toFixed(1)} s` };
+});
+
+await test('Beat sync: hears where the drums really land, and lines those up through a drifting song', async () => {
+  // Both grids say 120 BPM from 0. A's drums start 30 ms late and drift to 45; B's are 20 ms early.
+  const click = (t, on) => { const d = t - on; return d >= 0 && d < 0.02 ? 0.6 * Math.sin(2 * Math.PI * 2000 * d) * Math.exp(-d * 200) + 0.5 * Math.sin(2 * Math.PI * 70 * d) : 0; };
+  const late = t => 0.03 + 0.015 * t / 90, song = off => makeBuf(90, t => { const k = Math.round((t - off(t)) / 0.5 - 0.02); return click(t, k * 0.5 + off(k * 0.5)); });
+  const bA = song(late), bB = song(() => -0.02), silent = makeBuf(90, () => 0);
+  const A = gridded(bA), B = gridded(bB);
+  A.pulse = pulseOf(bA, 120, 0); B.pulse = pulseOf(bB, 120, 0);
+  const err = [10, 45, 80].map(p => 1000 * ((pulseAt(A, p) - pulseAt(B, p)) - (late(p) + 0.02)));
+  const t = tr({ aOut: 40, bIn: 8, bars: 8, styles: { volume: 'overlap' } }), gaps = {};
+  for (const sync of [false, true]) {
+    const run = async (x, y, n) => { const T = [{ ...A, id: 'pa' + n + sync }, { ...B, id: 'pb' + n + sync }], v = buildTimeline(T, [t], { sync }); return onsets((await renderOffline(v, new Map([[T[0].id, x], [T[1].id, y]]), { from: v[1].Ts, dur: 15, sampleRate: SR })).getChannelData(0), 2, 13, 0.05); };
+    const a = await run(bA, silent, 1), b = await run(silent, bB, 2);
+    gaps[sync] = Math.max(...b.map(p => Math.min(...a.map(q => Math.abs(q - p))))) * 1000;
+  }
+  const quiet = pulseOf(noiseBuf(40, 0.2, 4), 120, 0).ms, hand = pulseAt({ ...A, gridBy: 'hand' }, 40);
+  return { ok: err.every(e => Math.abs(e) < 3) && gaps.true < 14 && gaps.false < 14 && quiet === null && hand === 0, detail: `offset heard within ${Math.max(...err.map(Math.abs)).toFixed(1)} ms; drums that were ~57 ms apart now land within ${gaps.true.toFixed(1)} ms (${gaps.false.toFixed(1)} with Beat sync off); noise gives none, and a grid set by hand is left alone` };
+});
+
+await test('Beat sync: says when the 1s are apart, and keeps a ratio and ease length you pick', async () => {
+  const T = (n, bpm) => ({ id: n, name: n, bpm, firstBeat: 0, duration: 200, gridConfidence: 1 }), A = T('a', 120), B = T('b', 126);
+  const at = (aOut, o = {}, b = B) => transitionTiming(A, b, tr({ aOut, bIn: 0, ...o }), 1, true).sync;
+  const apart = [0, 1, 2, 3].map(k => at(20 + k * 0.5).ones), fixed = at(20 + 3 * 0.5 - at(20 + 3 * 0.5).ones * 0.5).ones;
+  const C = T('c', 170), r = syncRatios(A, C).map(q => q.key), pick = at(20, { ratio: '2:3' }, C), ease = at(20, { ease: 8 }).beats, bad = at(20, { ratio: '2:1' }).ratio;
+  return { ok: apart.join() === '0,1,2,-1' && fixed === 0 && r.includes('2:3') && pick.ratio.a === 2 && pick.ratio.b === 3 && ease === 8 && bad.a === 1 && bad.b === 1, detail: `one to three beats off reads ${apart.join(', ')}; lining up gives ${fixed}; 120 into 170 can lock at ${r.join(' or ')}; a ratio out of reach is ignored` };
+});
+
+await test('Deck 3: a clip plays on top, on the beat of the song under it, through a tempo change, with its stems off', async () => {
+  const bA = clickBuf(80, 120, [220]), bB = clickBuf(60, 130), bC = clickBuf(60, 124), silent = makeBuf(80, () => 0);
+  const mk = (b, bpm, id) => ({ ...track(b), id, bpm, firstBeat: 0, gridConfidence: 1 });
+  const A = mk(bA, 120, 'd3a'), B = mk(bB, 130, 'd3b'), C = mk(bC, 124, 'd3c'), t = tr({ aOut: 48, bIn: 0, bars: 4 });
+  const l = { id: 'x', t: 'd3c', host: 'd3a', at: 30, from: 8 * 60 / 124, beats: 48, gain: 1, fade: 0, track: C };
+  const vs = buildTimeline([A, B], [t], { sync: true, layers: [l] }), v = vs[2], from = v.Ts;
+  const hear = async (a, c, n) => { const T = [{ ...A, id: 'a' + n }, B], w = buildTimeline(T, [t], { sync: true, layers: [{ ...l, host: 'a' + n, track: { ...C, id: 'c' + n } }] }); return (await renderOffline(w, new Map([['a' + n, a], ['d3b', silent], ['c' + n, c]]), { from, dur: v.end - v.Ts, sampleRate: SR })).getChannelData(0); };
+  const oa = onsets(await hear(bA, silent, 1), 0.2, 21, 0.05);
+  const oc = onsets(await hear(silent, bC, 2), 0.2, 21, 0.05), gap = Math.max(...oc.map(p => Math.min(...oa.map(q => Math.abs(q - p)))));
+  const far = buildTimeline([A, B], [t], { layers: [{ ...l, track: { ...C, bpm: 90 } }] }).length, gone = buildTimeline([B], [], { layers: [l] }).length;
+  const off = buildTimeline([A, B], [t], { sync: true, layers: [{ ...l, stems: { drums: 0, bass: 0, vocals: 1, other: 0 } }] })[2];
+  const noSync = buildTimeline([A, B], [t], { layers: [{ ...l, at: 44 }] });
+  return { ok: vs.length === 3 && !!vs[0].G && oc.length > 30 && gap < 0.012 && near(posAt(v, timeAtPos(v, 12)), 12, 1e-6) && stemRegions(off, SR).length === 1 && far === 2 && gone === 1 && noSync[2].end <= noSync[0].end + 1e-9, detail: `${oc.length} beats while the song under it goes from 120 to 130 BPM, worst ${(gap * 1000).toFixed(1)} ms off; too far in tempo, or its song gone: left out` };
+});
+
+await test('Loop key: finds the shortest shift into the incoming key', async () => {
+  const T = c => ({ key: c && { camelot: c } });
+  const want = [['8B', '8B', 0], ['8A', '8B', 0], ['8B', '3B', 1], ['8B', '1B', -1], ['10A', '1B', -3], ['8B', '10B', 2], ['8B', '2B', 6], ['1A', '12A', 5]];
+  const bad = want.filter(([a, b, n]) => keyShift(T(a), T(b)) !== n);
+  return { ok: !bad.length && keyShift(T(null), T('8B')) === null, detail: bad.length ? JSON.stringify(bad.map(([a, b]) => [a, b, keyShift(T(a), T(b))])) : `${want.length} pairs, such as 8B → 3B up 1 (C to D flat), 10A → 1B down 3; unknown keys give none` };
+});
+
+for (const sync of [false, true]) {
+  await test(`Loop key: the loop slides to the new key and keeps its beat${sync ? ', with Beat sync moving the tempo too' : ''}`, async () => {
+    const bA = clickBuf(70, 120, [440]), quiet = makeBuf(60, () => 0), bpmB = sync ? 126 : 120;
+    const mk = (b, o) => ({ ...track(b), firstBeat: 0, gridConfidence: 1, ...o });
+    const A = mk(bA, { bpm: 120, key: { camelot: '8B' } }), B = mk(quiet, { bpm: bpmB, key: { camelot: '5B' } }); // 3 semitones up
+    const go = async o => {
+      const vs = buildTimeline([A, B], [tr({ aOut: 32, bIn: 0, bars: 8, ...o, styles: { volume: 'cutInFadeOut', loop: 'l4' } })], { sync });
+      const r = await renderOffline(vs, new Map([[A.id, bA], [B.id, quiet]]), { from: vs[1].Ts, dur: vs[1].in.dur, sampleRate: SR });
+      return { x: r.getChannelData(0), v: vs[0] };
+    };
+    const on = await go({ loopKey: true }), off = await go({}), D = on.v.out.dur, k = on.v.out.loopKey;
+    const pitch = (x, a) => { let bf = 0, bv = -1; for (let f = 420; f <= 560; f += 0.5) { const p = goertzel(x, f, a, a + 0.35); if (p > bv) { bv = p; bf = f; } } return 12 * Math.log2(bf / 440); };
+    const at = [0.03, 0.5 * k.reach, k.reach + 0.02, 0.85].map(u => pitch(on.x, u * D + 0.02)), flat = pitch(off.x, 0.6 * D);
+    // clicks: the same count, each within 12 ms of where the plain loop puts it
+    const oa = onsets(on.x, 0.05, D * 0.6, 0.06), ob = onsets(off.x, 0.05, D * 0.6, 0.06);
+    const late = ob.map(p => Math.min(...oa.map(q => Math.abs(q - p))));
+    return {
+      ok: k.semis === 3 && !off.v.out.loopKey && Math.abs(at[0]) < 0.15 && at[1] > 0.8 && at[1] < 2.4 && near(at[2], 3, 0.12) && near(at[3], 3, 0.12) && Math.abs(flat) < 0.05 && oa.length === ob.length && Math.max(...late) < 0.012,
+      detail: `shift over the mix: ${at.map(a => a.toFixed(2)).join(' → ')} semitones (target 3, there by ${(k.reach * 100).toFixed(0)}%); ${oa.length} of ${ob.length} beats kept, worst offset ${(Math.max(...late) * 1000).toFixed(1)} ms; off: ${flat.toFixed(2)}`,
+    };
+  });
+}
+
+await test('Loop key: split drums keep their pitch, the other stems move, and nothing is lost', async () => {
+  const bA = clickBuf(70, 120, [440]), A = { ...track(bA), bpm: 120, firstBeat: 0, gridConfidence: 1, key: { camelot: '8B' } }, B = { ...track(makeBuf(60, () => 0)), bpm: 120, firstBeat: 0, gridConfidence: 1, key: { camelot: '5B' } };
+  const t = tr({ aOut: 32, bIn: 0, bars: 4, loopKey: true, styles: { volume: 'cutInFadeOut', loop: 'l4', stems: 'vocalSwap' } });
+  const vs = buildTimeline([A, B], [t]), reg = stemRegions(vs[0], SR)[0];
+  if (!reg) return { ok: false, detail: 'this stem style splits nothing' };
+  const cut = (f, on) => { const b = new AudioBuffer({ length: reg.s1 - reg.s0, sampleRate: SR, numberOfChannels: 2 }); if (on) for (let c = 0; c < 2; c++) { const x = b.getChannelData(c); for (let i = 0; i < x.length; i++) x[i] = 0.1 * Math.sin(2 * Math.PI * f * (i + reg.s0) / SR); } return b; };
+  const hear = async name => {
+    const bufs = Object.fromEntries(STEMS.map(k => [k, cut(440, k === name)])), T2 = { ...A, id: A.id + name }, v = buildTimeline([T2, B], [t]);
+    const r = await renderOffline([v[0]], new Map([[T2.id, bA]]), { from: v[1].Ts, dur: 6, sampleRate: SR, stems: new Map([[v[0], [{ ...reg, bufs }]]]) }), x = r.getChannelData(0);
+    let bf = 0, bv = -1; const a = v[0].out.dur * (v[0].out.loopKey.reach + 0.02); for (let f = 420; f <= 560; f += 0.5) { const p = goertzel(x, f, a, a + 0.4); if (p > bv) { bv = p; bf = f; } }
+    return { s: 12 * Math.log2(bf / 440), v: bv };
   };
+  const d = await hear('drums'), o = await hear('other'), b = await hear('bass');
+  return { ok: Math.abs(d.s) < 0.05 && near(o.s, 3, 0.12) && near(b.s, 3, 0.12) && o.v > d.v * 0.7, detail: `drums ${d.s.toFixed(2)}, bass ${b.s.toFixed(2)}, other ${o.s.toFixed(2)} semitones; level after the shift ${(10 * Math.log10(o.v / d.v)).toFixed(1)} dB against the drums` };
 });
 
 await test('Curves: equal-power shape, presets resolve, validation rejects bad input', async () => {
@@ -376,7 +607,7 @@ await test('Curves: equal-power shape, presets resolve, validation rejects bad i
   const c = resolveCurves(t);
   const a = evalCurve(c.vol.a, 0.5), b = evalCurve(c.vol.b, 0.5), q = evalCurve(c.vol.a, 0.25);
   const good = validateTransition(t).length === 0;
-  const badBars = validateTransition({ ...t, bars: 3 }).length > 0;
+  const badBars = [0, -2, NaN].every(bars => validateTransition({ ...t, bars }).length > 0) && validateTransition({ ...t, bars: 3.37 }).length === 0;
   const badCurve = validateTransition({ ...t, curves: { vol: { a: [{ t: 0, v: 1 }, { t: 1, v: 1.4 }] } } }).length > 0;
   const allPresets = PRESETS.every(p => { const x = tr(); applyPreset(x, p.key); return validateTransition(x).length === 0 && transitionLabel(x) === p.label; });
   return { ok: near(a, Math.SQRT1_2, 1e-9) && near(b, Math.SQRT1_2, 1e-9) && near(q, Math.cos(Math.PI / 8), 1e-9) && good && badBars && badCurve && allPresets, detail: `A=${a.toFixed(4)}, B=${b.toFixed(4)} at x=0.5; all ${PRESETS.length} presets valid and named` };
@@ -410,7 +641,7 @@ await test('Auto picks a beat-matched window on downbeats for compatible songs',
   return { ok: t.bars === 8 && onBarA && onBarB && tm.matched && t.aOut > A.duration * 0.6 && (t.aOut + 8 * barA) <= A.duration, detail: `${t.bars} bars, A out at ${t.aOut.toFixed(2)} s of ${A.duration.toFixed(0)}, B in at ${t.bIn.toFixed(2)} s, ${transitionLabel(t)} → ${PRESETS.find(p => Object.entries(p.styles).every(([k, v]) => t.styles[k] === v))?.label}` };
 });
 
-// ---------- AI DJ ----------
+// ---------- the parts of a song ----------
 // Songs described by their bar features: [bars, energy, low, mid, high] per section.
 const INTRO = [16, 0.3, 0.1, 0.28, 0.62], DROP = [32, 1, 0.55, 0.25, 0.2], BREAK = [16, 0.35, 0.05, 0.3, 0.65], OUTRO = [16, 0.3, 0.1, 0.28, 0.62];
 function song(name, bpm, cam, plan) {
@@ -423,51 +654,20 @@ function song(name, bpm, cam, plan) {
 }
 const clubSong = (name, bpm = 124, cam = '8A') => song(name, bpm, cam, [INTRO, DROP, BREAK, DROP, OUTRO]);
 
-await test('DJ: finds intro, drops, breakdown and outro', async () => {
+await test('Song parts: finds intro, drops, breakdown and outro, and flags them', async () => {
   const S = structure(clubSong('x'));
   const labels = S.map(s => `${s.label}@${s.start}`).join(' ');
   const ok = S[0].label === 'intro' && S[S.length - 1].label === 'outro' && S.filter(s => s.label === 'drop').length === 2 && S.some(s => s.label === 'break' && s.start === 48);
-  return { ok, detail: labels };
+  const flags = cuePoints(clubSong('x')).map(c => `${c.label}@${c.bar}`).join(' ');
+  return { ok: ok && flags.startsWith('Intro@0 Drop@16') && flags.endsWith('Outro@96'), detail: `${labels}; flags ${flags}` };
 });
 
-await test('AI DJ: mixes over the last 16 or 32 bars of a 32-bar phrase in A, B from its first phrase', async () => {
-  const A = clubSong('a', 124, '8A'), B = clubSong('b', 125, '8A');
-  const nA = A.bars.energy.length, oA = phrase32(A), oB = phrase32(B);
-  const cs = phraseCandidates(A, B, { max: 20 });
-  const [t] = rulePlan([{ A, B }]);
-  const s0 = Math.round((t.aOut - A.firstBeat) * A.bpm / 240), k = s0 + t.bars, j = Math.round((t.bIn - B.firstBeat) * B.bpm / 240);
-  const clean = ['stemSwap', 'stemVocal', 'stemDrums', 'lift', 'stemKeySafe'];
-  const ok = cs.length > 0 && cs.every(c => (c.k - oA) % 32 === 0 && [16, 32].includes(c.L) && c.score >= 0 && c.score <= 100 && clean.includes(c.technique))
-    && [16, 32].includes(t.bars) && (k - oA) % 32 === 0 && k <= nA && j % 16 === oB % 16 && t.styles.stems !== 'none' && t.styles.effect === 'none' && validateTransition(t).length === 0;
-  return { ok, detail: `32-bar phrases from bar ${oA} (A) and ${oB} (B); plan: A ${s0}-${k} (${t.bars} bars), B in at bar ${j}, stems ${t.styles.stems}; "${t.dj.why}"` };
+await test('Song parts: phrases start after a pickup, and so do the flags', async () => {
+  const A = song('a', 124, '8A', [[2, 0.3, 0.1, 0.28, 0.62], INTRO, DROP, BREAK, DROP, OUTRO]), po = phraseOffset(A), bars = cuePoints(A).slice(1).map(c => c.bar);
+  return { ok: po === 2 && bars.length > 2 && bars.every(b => b % 4 === 2), detail: `phrases start on bar ${po}; flags on bars ${bars.join(', ')}` };
 });
 
-await test('AI DJ (research): overlap length follows tempo and key (8 s, ±2 s, 4–16 s)', async () => {
-  const a = clubSong('a', 124, '8A');
-  const same = overlapSeconds(a, clubSong('b', 124, '8A')), clash = overlapSeconds(a, clubSong('c', 124, '2B')), far = overlapSeconds(a, clubSong('d', 136, '8A'));
-  return { ok: same === 10 && clash === 6 && far === 12, detail: `matching keys ${same} s, clashing ${clash} s, 12 BPM apart ${far} s` };
-});
-
-await test('AI DJ (research): two singing windows get a vocal swap, never two vocals at once', async () => {
-  const A = clubSong('a', 124, '8A'), B = clubSong('b', 124, '8A');
-  A.vocalBars = A.bars.energy.map(() => 1); B.vocalBars = B.bars.energy.map(() => 1);
-  const cs = researchCandidates(A, B, { max: 20 });
-  const [t] = rulePlan([{ A, B }]);
-  return { ok: cs.length > 0 && cs.every(c => !(c.vocA && c.vocB) || c.technique === 'stemVocal') && t.styles.stems === 'vocalSwap', detail: `${cs.filter(c => c.vocA && c.vocB).length} options with both singing; plan stems ${t.styles.stems}` };
-});
-
-await test('DJ finds the phrase grid when a song has a pickup before its first phrase', async () => {
-  const PICK = [2, 0.3, 0.1, 0.28, 0.62];
-  const A = song('a', 124, '8A', [PICK, INTRO, DROP, BREAK, DROP, OUTRO]), B = clubSong('b', 125, '8A');
-  const po = phraseOffset(A), ends = chorusEnds(A);
-  const [t] = rulePlan([{ A, B }]);
-  const k = Math.round((t.aOut - A.firstBeat) * A.bpm / 240) + t.bars;
-  const s0 = Math.round((t.aOut - A.firstBeat) * A.bpm / 240);
-  const ok = po === 2 && ends.join() === '50,98' && (s0 - po) % 4 === 0 && researchPoints(A).every(x => (x.p - po) % 4 === 0);
-  return { ok, detail: `phrases start on bar ${po}; chorus ends ${ends.join(', ')}; the mix starts at bar ${s0} and A leaves at bar ${k}` };
-});
-
-await test('DJ and Auto never mix over trailing silence or an empty lead-in', async () => {
+await test('Auto never mixes over trailing silence or an empty lead-in', async () => {
   const A = clubSong('a', 124, '8A'), B = clubSong('b', 125, '8A');
   const pad = (T, lead, tail) => {
     const bar = 240 / T.bpm, z = (n, v) => new Array(n).fill(v);
@@ -480,53 +680,48 @@ await test('DJ and Auto never mix over trailing silence or an empty lead-in', as
   };
   const A2 = pad(A, 0, 8), B2 = pad(B, 4, 0);
   const lastA = A.bars.energy.length, barA = 240 / A2.bpm, barB = 240 / B2.bpm;
-  const [d] = rulePlan([{ A: A2, B: B2 }]), au = autoTransition(A2, B2);
+  const au = autoTransition(A2, B2);
   const ends = x => (x.aOut - A2.firstBeat) / barA + x.bars, starts = x => (x.bIn - B2.firstBeat) / barB;
-  const ok = ends(d) <= lastA + 1e-6 && ends(au) <= lastA + 1e-6 && starts(d) >= 4 - 0.05 && starts(au) >= 4 - 0.05; // kick alignment may nudge B by a few ms
-  return { ok, detail: `DJ: A out by bar ${ends(d).toFixed(0)}, B in at ${starts(d).toFixed(0)}; Auto: A out by bar ${ends(au).toFixed(0)}, B in at ${starts(au).toFixed(0)} (music ends at bar ${lastA}, B's starts at 4)` };
+  const ok = ends(au) <= lastA + 1e-6 && starts(au) >= 4 - 1e-6;
+  return { ok, detail: `A out by bar ${ends(au).toFixed(0)}, B in at ${starts(au).toFixed(0)} (music ends at bar ${lastA}, B's starts at 4)` };
 });
 
-await test('DJ and Auto: songs at full energy to the last bar still don\'t mix end-to-start', async () => {
+await test('Auto: songs at full energy to the last bar still don\'t mix end-to-start', async () => {
   const FULL = [16, 0.8, 0.5, 0.3, 0.3], CH = [16, 1, 0.55, 0.45, 0.35], VS = [16, 0.75, 0.45, 0.42, 0.3];
   const A = song('a', 124, '8A', [FULL, VS, CH, VS, CH, FULL]), B = song('b', 125, '8A', [FULL, VS, CH, VS, CH, FULL]);
   const n = A.bars.energy.length, bar = 240 / A.bpm, barB = 240 / B.bpm;
-  const [d] = rulePlan([{ A, B }]), au = autoTransition(A, B);
+  const au = autoTransition(A, B);
   const endBar = x => Math.round((x.aOut - A.firstBeat) / bar) + x.bars, inBar = x => Math.round((x.bIn - B.firstBeat) / barB);
-  const ok = [d, au].every(x => endBar(x) <= n - 8) && endBar(au) >= n * 0.75 && endBar(d) >= n * 0.35 && inBar(au) >= 4 && inBar(au) <= n * 0.25 && inBar(d) <= n * 0.25;
-  return { ok, detail: `DJ: A out at bar ${endBar(d)} of ${n}, B in at ${inBar(d)}; Auto: A out at ${endBar(au)}, B in at ${inBar(au)}` };
+  const ok = endBar(au) <= n - 8 && endBar(au) >= n * 0.75 && inBar(au) >= 4 && inBar(au) <= n * 0.25;
+  return { ok, detail: `A out at bar ${endBar(au)} of ${n}, B in at ${inBar(au)}` };
 });
 
-await test('DJ: clashing keys get a key-safe stem swap (no echo or reverb, no two keys at once)', async () => {
-  const A = clubSong('a', 124, '8A'), B = clubSong('b', 124, '2B');
-  const [t] = rulePlan([{ A, B }]);
-  const c = resolveCurves(t), at = (k, side, x) => evalCurve(c[k][side], x);
-  let both = 0;
-  for (let x = 0; x <= 1; x += 0.01) for (const k of ['sBass', 'sVox', 'sOther']) if (at(k, 'a', x) > 0.05 && at(k, 'b', x) > 0.05) both++;
-  return { ok: t.styles.stems === 'keySafe' && t.styles.effect === 'none' && both === 0 && validateTransition(t).length === 0, detail: `${t.bars} bars, stems ${t.styles.stems}, effect ${t.styles.effect}, harmonic overlap at ${both} points` };
+await test('Stop and restart, rendered: A rings out into near-silence, then B starts on its first beat', async () => {
+  // A: loud 440 Hz at 120 BPM. B: 900 Hz pulses from its very first sample, at 90 BPM.
+  const P = 60 / 90, bA = sineBuf(60, 440, 0.4), bB = makeBuf(60, t => (t % P < 0.25 ? 0.4 * Math.sin(2 * Math.PI * 900 * t) : 0));
+  const A = gridded(bA), B = gridded(bB, 90);
+  const [t] = [{ v: 2, auto: false, bars: null, seconds: 4, aOut: 20, bIn: -4 * (1 - 1 / 128), tempoMatch: true, styles: { ...PRESETS.find(p => p.key === 'restart').styles, loop: 'none' }, curves: {} }];
+  const { x, voices } = await render([A, B], [t], [bA, bB], 19, 9);
+  const L = (a, b) => db(rms(x, a - 19, b - 19)), on = [];
+  for (let i = Math.round(4.5 * SR); i < 8.5 * SR; i++) if (Math.abs(x[i]) > 0.15 && (!on.length || i / SR - on[on.length - 1] > 0.5)) on.push(i / SR);
+  const ring = L(22.1, 22.6), before = L(20.2, 21.8), quiet = L(23.2, 23.9), after = L(24.0, 24.2);
+  const steady = on.slice(1).every((v, i) => near(v - on[i], P, 0.01));
+  const ok = validateTransition(t).length === 0 && near(on[0] + 19, 24 - 4 / 128, 0.02) && steady && before - ring > 3 && before - quiet > 25 && after - quiet > 25 && near(voices[1].Ts, 24 - 4 / 128, 1e-6) && voices[1].p0 === 0;
+  return { ok, detail: `A ${before.toFixed(1)} dB, gap ${ring.toFixed(1)} → ${quiet.toFixed(1)} dB, B ${after.toFixed(1)} dB; B's first beat at ${(on[0] + 19).toFixed(3)} s (window ends 24.000), then every ${(on[1] - on[0]).toFixed(3)} s` };
 });
 
-await test('DJ: tempos too far apart get a clean stem handover, never two beats at once', async () => {
-  const A = clubSong('a', 124), B = clubSong('b', 90);
-  const [t] = rulePlan([{ A, B }]);
-  const c = resolveCurves(t), at = (k, side, x) => evalCurve(c[k][side], x);
-  // at every moment, at most one song's drums are up
-  let clash = 0;
-  for (let x = 0; x <= 1; x += 0.01) if (at('sDrums', 'a', x) > 0.05 && at('sDrums', 'b', x) > 0.05) clash++;
-  const pos = (t.aOut - A.firstBeat) / (240 / A.bpm) / A.bars.energy.length;
-  return { ok: t.bars == null && t.seconds >= 6 && t.seconds <= 16 && t.styles.stems === 'handover' && clash === 0 && pos > 0.3 && pos < 0.85 && validateTransition(t).length === 0,
-    detail: `${t.seconds} s ${t.styles.stems}, drums overlap at ${clash} of 100 points, mix starts ${Math.round(pos * 100)}% into A; "${t.dj.why}"` };
-});
-
-await test('DJ brings B in at its intro or just before its first verse, never on its chorus or drop', async () => {
-  // B: 16-bar intro, vocal verse from bar 16, then the chorus/drop at bar 32.
-  const VERSE = [16, 0.6, 0.35, 0.5, 0.3];
-  const A = clubSong('a', 124), B = song('b', 125, '8A', [INTRO, VERSE, DROP, BREAK, VERSE, DROP, OUTRO]);
-  const v = firstVerse(B);
-  const cs = candidates(A, B, { max: 20 });
-  const [t] = rulePlan([{ A, B }]);
-  const j = Math.round((t.bIn - B.firstBeat) * B.bpm / 240);
-  const ok = v === 16 && cs.length > 0 && cs.every(c => c.j === 0 || c.j + c.L === 16) && (j === 0 || j + t.bars === 16);
-  return { ok, detail: `first verse at bar ${v}; entries ${[...new Set(cs.map(c => `${c.j}+${c.L}`))].join(', ')}; plan: B in at bar ${j} for ${t.bars} bars` };
+await test('Swap and pick-up, rendered: no gap, and the pick-up holds the bass back for a bar', async () => {
+  // A: 440 Hz. B: a 60 Hz bass and a 900 Hz tone from its first sample, at 120 BPM (a bar is 2 s).
+  const bA = sineBuf(60, 440, 0.4), bB = makeBuf(60, t => 0.3 * Math.sin(2 * Math.PI * 60 * t) + 0.2 * Math.sin(2 * Math.PI * 900 * t));
+  const A = gridded(bA), B = gridded(bB, 90), st = k => ({ ...PRESETS.find(p => p.key === k).styles, loop: 'none' });
+  const amp = (x, f, a, b) => { let s = 0, c = 0; const i0 = Math.round(a * SR), i1 = Math.round(b * SR); for (let i = i0; i < i1; i++) { s += x[i] * Math.sin(2 * Math.PI * f * i / SR); c += x[i] * Math.cos(2 * Math.PI * f * i / SR); } return 2 * Math.hypot(s, c) / (i1 - i0); };
+  const base = { v: 2, auto: false, bars: null, seconds: 4, aOut: 20, tempoMatch: true, curves: {} };
+  const sw = { ...base, bIn: -4 * (1 - 1 / 128), styles: st('swap') }, pu = { ...base, bIn: 0, styles: st('pickup') };
+  const w = (await render([A, B], [sw], [bA, bB], 19, 9)).x, p = (await render([A, B], [pu], [bA, bB], 19, 9)).x;
+  let dip = 1e9; for (let t = 4.7; t < 5.3; t += 0.02) dip = Math.min(dip, rms(w, t, t + 0.04));
+  const held = amp(p, 60, 3.2, 4.7), land = amp(p, 60, 5.1, 6.6), early = amp(p, 900, 3.2, 4.7), aGone = amp(p, 440, 3.2, 4.7), aFull = amp(w, 440, 3.2, 4.7);
+  const ok = dip > 0.1 && held < 0.05 * land && land > 0.25 && early > 0.15 && aGone < 0.01 && aFull > 0.35 && validateTransition(sw).length === 0 && validateTransition(pu).length === 0;
+  return { ok, detail: `swap: level never under ${db(dip).toFixed(1)} dB; pick-up: B's tone ${early.toFixed(2)} at once, its bass ${held.toFixed(3)} held back, then ${land.toFixed(2)}` };
 });
 
 await test('Bass swap stems: one bassline at a time, swapped on the middle downbeat, highs untouched', async () => {
@@ -537,75 +732,6 @@ await test('Bass swap stems: one bassline at a time, swapped on the middle downb
     && ['sDrums', 'sVox', 'sOther'].every(k => at(k, 'a', 0.7) === 1 && at(k, 'b', 0.3) === 1);
   return { ok, detail: `A bass ${at('sBass', 'a', 0.45)}→${at('sBass', 'a', 0.55)}, B bass ${at('sBass', 'b', 0.45)}→${at('sBass', 'b', 0.55)} across the middle; other stems at full` };
 });
-
-await test('DJ learns your style: copies where you leave A, where you enter B, length and ingredients', async () => {
-  const A = clubSong('a', 124), B = clubSong('b', 125), C = clubSong('c', 124), D = clubSong('d', 125);
-  const nA = A.bars.energy.length, bar = 240 / A.bpm;
-  // You cut A early: 4 bars ending at bar 40 (of 96), low-pass on A, drums out, B from bar 0.
-  const mine = { v: 2, auto: false, aOut: 36 * bar, bIn: 0, bars: 4, tempoMatch: true, styles: { volume: 'linear', eq: 'none', filter: 'lpOut', effect: 'none', stems: 'drumsOut', loop: 'none' }, curves: {} };
-  const tracks = new Map([['a', A], ['b', B]]);
-  const ex = collectExamples([{ id: 'm', trans: { 'a>b': mine, 'b>a': { ...mine, dj: { by: 'ai' } } } }], tracks, []);
-  const style = learnStyle(ex, null);
-  const [t] = rulePlan([{ A: C, B: D }], style);
-  const [plain] = rulePlan([{ A: C, B: D }]);
-  const end = (t.aOut - C.firstBeat) / bar + t.bars, endPlain = (plain.aOut - C.firstBeat) / bar + plain.bars;
-  const inBar = Math.round((t.bIn - D.firstBeat) * D.bpm / 240);
-  let prompt = '';
-  const r = await planMix([{ A: C, B: D }], { style, sample: { json: async p => { prompt = p; return [{ i: 0, option: 0, technique: 'mine', why: 'Like your cut.' }]; } } });
-  const ok = ex.length === 1 && isMine(mine) && !isMine({ ...mine, dj: {} }) && Math.abs(ex[0].exit - 40 / nA) < 0.01
-    && t.bars === 4 && t.styles.volume === 'linear' && t.styles.filter === 'lpOut' && t.styles.stems === 'drumsOut' && t.dj.like && Math.round(end) === 48 && inBar <= 4
-    && validateTransition(t).length === 0
-    && prompt.includes('lpOut') && prompt.includes('- mine:') && r.used === 1 && r.plan[0].styles.filter === 'lpOut';
-  return { ok, detail: `learned exit ${Math.round(ex[0].exit * 100)}%; DJ now leaves at the nearest chorus end, bar ${end.toFixed(0)} of ${nA} (without style: ${endPlain.toFixed(0)}), enters B at ${inBar}, ${t.bars} bars, volume ${t.styles.volume}, filter ${t.styles.filter}, stems ${t.styles.stems}; "${t.dj.why}"` };
-});
-
-await test('DJ copies the transition you picked, including a seconds fade between songs it can\'t beat-match', async () => {
-  const A = clubSong('a', 124), B = clubSong('b', 90), C = clubSong('c', 124), D = clubSong('d', 125);
-  // Your pick: a 4 s fade, overlap volume, bass swapped at the start, low-pass on A (no beat-match).
-  const mine = { v: 2, auto: false, bars: null, seconds: 4, aOut: 44 * 240 / 124, bIn: 10, tempoMatch: true, styles: { volume: 'overlap', eq: 'startSwap', filter: 'lpOut', effect: 'none', stems: 'none', loop: 'none' }, curves: {} };
-  const ex = exampleOf(A, B, mine, 'pin');
-  const style = learnStyle([], ex);
-  const [u] = rulePlan([{ A: C, B: clubSong('e', 90) }], style); // can't beat-match: a fade like yours
-  const [m] = rulePlan([{ A: C, B: D }], style);                 // beat-matched: your sound over a phrase
-  const uEnd = Math.round((u.aOut + u.seconds - C.firstBeat) * C.bpm / 240);
-  const same = t => t.styles.volume === 'overlap' && t.styles.eq === 'startSwap' && t.styles.filter === 'lpOut';
-  const ok = isMine(mine) && ex && ex.seconds === 4 && ex.aBar === 46 && u.seconds === 4 && same(u) && same(m) && [48, 96].includes(uEnd)
-    && validateTransition(u).length === 0 && validateTransition(m).length === 0 && m.bars >= 4;
-  return { ok, detail: `pick learned: ${ex?.seconds} s fade ending at bar ${ex?.aBar}; unmatched pair → ${u.seconds} s fade ending at chorus end bar ${uEnd}, ${u.styles.volume}/${u.styles.eq}/${u.styles.filter}; matched pair → ${m.bars} bars, ${m.styles.volume}/${m.styles.eq}/${m.styles.filter}` };
-});
-
-await test('DJ learns several transitions: picks the one that fits each pair and varies them', async () => {
-  const st = (vol, eq, filter) => ({ volume: vol, eq, filter, effect: 'none', stems: 'none', loop: 'none' });
-  const base = { aSec: 'drop', bSec: 'intro', exit: 0.43, entry: 0, aBar: 48, bBar: 0, dKey: 0, bpmGap: 0.01, rise: -0.6, onEdge: true, curves: null };
-  const exs = [
-    { ...base, key: 'x1', a: 'One', b: 'Two', bars: 4, seconds: null, matched: true, styles: st('linear', 'none', 'lpOut') },
-    { ...base, key: 'x2', a: 'Three', b: 'Four', bars: 4, seconds: null, matched: true, styles: st('smooth', 'centerSwap', 'none') },
-    { ...base, key: 'x3', a: 'Five', b: 'Six', bars: null, seconds: 4, matched: false, bpmGap: 0.3, styles: st('overlap', 'startSwap', 'lpOut') },
-  ];
-  const style = learnStyle(exs, null);
-  const A = clubSong('a', 124), B = clubSong('b', 125), C = clubSong('c', 124), D = clubSong('d', 90);
-  const plan = rulePlan([{ A, B }, { A: B, B: C }, { A: C, B: D }], style);
-  const names = plan.map(t => t.dj.like);
-  const ok = names[0] !== names[1] && ['One → Two', 'Three → Four'].includes(names[0]) && ['One → Two', 'Three → Four'].includes(names[1])
-    && names[2] === 'Five → Six' && plan[2].seconds === 4 && plan[2].styles.eq === 'startSwap' && plan.every(t => validateTransition(t).length === 0);
-  return { ok, detail: plan.map((t, i) => `pair ${i + 1}: like ${t.dj.like} (${t.styles.volume}/${t.styles.eq}/${t.styles.filter})`).join('; ') };
-});
-
-await test('DJ: uses Claude\'s choices, ignores bad ones, falls back to rules when Claude is off', async () => {
-  const A = clubSong('a', 124), B = clubSong('b', 125), C = clubSong('c', 126);
-  const pairs = [{ A, B }, { A: B, B: C }];
-  let prompt = '';
-  const fake = { json: async p => { prompt = p; return [{ i: 0, option: 1, technique: 'lift', why: 'Filter B up out of the outro.' }, { i: 1, option: 99, technique: 'nonsense', why: 'x' }]; } };
-  const r = await planMix(pairs, { sample: fake });
-  const cs = researchCandidates(A, B);
-  const off = await planMix(pairs, { sample: { json: async () => { throw { code: 'not_granted' }; } } });
-  const none = await planMix(pairs, { sample: null });
-  const ok = r.by === 'ai' && r.used === 1 && r.plan[0].dj.by === 'ai' && r.plan[0].styles.filter === 'lpInHpOut' && Math.abs(r.plan[0].bIn - cs[1].j * 240 / B.bpm) < 1e-9
-    && r.plan[1].dj.by === 'rules' && off.by === 'rules' && off.note === 'not_granted' && none.note === 'no-ai'
-    && Object.keys(TECHNIQUES).every(k => prompt.includes(`- ${k}:`)) && prompt.length < 60000;
-  return { ok, detail: `AI used for ${r.used}/2; prompt ${prompt.length} chars; refused → ${off.by}; no AI → ${none.by}` };
-});
-
 
 // ---------- stems ----------
 // Split the stem windows of every voice, as the live engine does (but on this thread).
@@ -676,6 +802,35 @@ await test('Stems: with every stem up, a stem window sounds the same as the plai
   return { ok: out.every(d => d < -50), detail: `difference ${out.map(d => d.toFixed(0) + ' dB').join(' (no loop), ')} (4-beat loop), stretched 128→120` };
 });
 
+await test('Stems: a stem off on a deck is gone from the whole song, alone and in the mix, and the rest is untouched', async () => {
+  const mk = f => makeBuf(24, f), full = t => SRC.kick(t) + SRC.bass(t) + SRC.vox(t), bA = mk(full), bB = mk(t => SRC.pad(t)), svc = new StemService();
+  const T = (id, stems) => ({ id, name: id, bpm: 120, firstBeat: 0, duration: 24, gridConfidence: 1, lufs: null, stems });
+  const without = async off => { const [L, R] = await svc.without('x', bA, off), b = new AudioBuffer({ length: bA.length, sampleRate: SR, numberOfChannels: 2 }); b.copyToChannel(L, 0); b.copyToChannel(R, 1); return b; };
+  const noBass = await without(['bass']), all = await without([]), none = await without([...STEMS]), peak = b => b.getChannelData(0).reduce((m, x) => Math.max(m, Math.abs(x)), 0);
+  let sum = 0; for (let i = 0; i < bA.length; i++) sum = Math.max(sum, Math.abs(all.getChannelData(0)[i] - bA.getChannelData(0)[i]));
+  // In the window, a stem style brings A's stems in as separate parts: the one that is off stays off there too.
+  const t = tr({ aOut: 14, bIn: 0, bars: 4, styles: { stems: 'drumsOut' } }), A = T('mute', { bass: 0 }), B = T('pad'), out = [];
+  for (const [a, buf] of [[T('all'), bA], [A, noBass]]) {
+    const voices = buildTimeline([a, B], [t]), whole = new Map([[a.id, bA], ['pad', bB]]), map = new Map([[a.id, buf], ['pad', bB]]);
+    out.push((await renderOffline(voices, map, { from: 4, dur: 14, sampleRate: SR, stems: stemsMap(voices, whole) })).getChannelData(0));
+  }
+  const drop = (f, a, b) => 10 * Math.log10(goertzel(out[0], f, a, b) / goertzel(out[1], f, a, b)), alone = drop(55, 1, 9), mix = drop(55, 10.2, 11.8), vox = drop(330, 1, 9);
+  return { ok: sum < 1e-5 && peak(none) === 0 && alone > 12 && mix > 12 && Math.abs(vox) < 1, detail: `bass off: 55 Hz down ${alone.toFixed(0)} dB alone, ${mix.toFixed(0)} dB in the mix; voice changes ${vox.toFixed(2)} dB; all on is the song itself (error ${sum.toExponential(1)}), all off is silence` };
+});
+
+await test('Stem buttons: each deck switches its own song\'s stems and shows which are off', async () => {
+  const host = document.getElementById('hidden');
+  host.innerHTML = '<div id="ed"><div class="overs"></div><div id="deck1"></div><div id="deck2"></div><div id="deck3"></div><div class="canvasWrap" style="width:800px"><canvas id="edCanvas"></canvas><canvas id="edOverlay"></canvas></div></div>';
+  const b = noiseBuf(60, 0.1, 3), A = gridded(b, 120), B = gridded(b, 120);
+  const ed = new Editor(host.querySelector('#ed'), { onChange() {}, onTrackChange() {}, onStem: (T, k) => { T.stems = { ...T.stems, [k]: T.stems?.[k] === 0 ? 1 : 0 }; } });
+  ed.set(A, B, tr({ aOut: 30, bIn: 0, bars: 4 }));
+  const btn = (n, k) => host.querySelector(`#deck${n} [data-stem="${k}"]`), lit = n => [...host.querySelectorAll(`#deck${n} [data-stem]`)].map(x => (x.classList.contains('on') ? 1 : 0)).join('');
+  const before = lit(1) + lit(2);
+  btn(1, 'vocals').click(); btn(2, 'drums').click(); const off = lit(1) + lit(2), v = buildTimeline([A, B], [ed.tr]);
+  btn(1, 'vocals').click(); const back = lit(1) + lit(2);
+  return { ok: before === '11111111' && off === '11010111' && back === '11110111' && v[0].stems.vocals === 0 && v[1].stems.drums === 0, detail: `${before} → ${off} → ${back}` };
+});
+
 await test('Stems: Acapella takes A\'s beat away and keeps its voice; Instrumental in holds B\'s voice back', async () => {
   const bA = makeBuf(30, t => SRC.kick(t) + SRC.vox(t)), bB = makeBuf(30, t => SRC.vox(t * 1.5) * 0.8 + SRC.bass(t));
   const A = { id: 'aa', name: 'A', bpm: 120, firstBeat: 0, duration: 30, gridConfidence: 1, lufs: null };
@@ -715,147 +870,78 @@ await test('AI stems: a stored split resamples to the playing rate, and its peak
   return { ok, detail: `48 kHz region error ${err.toFixed(4)}; peaks: vocals ${mean(peaks.vocals).toFixed(0)}, other ${mean(peaks.other).toFixed(0)}, drums ${mean(peaks.drums)}` };
 });
 
-
-await test('Deck stems: a song played in stem chunks sounds the same as plain with every stem up, and a muted stem is gone', async () => {
-  // A: kick + 55 Hz bass + voice; B at another tempo; transition with a 4-beat loop. A plays in ~8 s chunks.
-  const bA = makeBuf(40, t => SRC.kick(t) + SRC.bass(t) + SRC.vox(t)), bB = makeBuf(40, t => SRC.pad(t) + SRC.kick(t * 128 / 120));
-  const A = { id: 'ca', name: 'A', bpm: 120, firstBeat: 0, duration: 40, gridConfidence: 1, lufs: null };
-  const B = { id: 'cb', name: 'B', bpm: 128, firstBeat: 0, duration: 40, gridConfidence: 1, lufs: null };
-  const voices = buildTimeline([A, B], [tr({ aOut: 20, bIn: 1, styles: { loop: 'l4' } })]);
-  const map = new Map([[A.id, bA], [B.id, bB]]);
-  const vA = voices[0];
-  const spansFor = () => {
-    const out = [], ends = [];
-    for (let a = 4; a < vA.end - 1e-6;) {
-      let b = Math.min(vA.end, a + 8);
-      if (vA.out && vA.out.start < b && vA.out.start + vA.out.dur > b) b = vA.out.start + vA.out.dur;  // never split a window
-      ends.push([a, b]); a = b;
-    }
-    for (const [a, b] of ends) {
-      let lo = posAt(vA, a), hi = posAt(vA, b);
-      if (vA.out?.loop && vA.out.start < b && vA.out.start + vA.out.dur > a) { const pl = posAt(vA, vA.out.start); lo = Math.min(lo, pl); hi = Math.max(hi, pl + vA.out.dur + 0.5); }
-      const s0 = Math.max(0, Math.floor((lo - 0.2) * SR)), s1 = Math.min(bA.length, Math.ceil((hi + 0.3) * SR));
-      const sl = regionSlice([bA.getChannelData(0), bA.getChannelData(1)], SR, s0, s1);
-      const st = splitRegion(sl.L, sl.R, SR, sl.offset, s0, s1);
-      const bufs = {};
-      for (const k of STEMS) { const x = new AudioBuffer({ length: s1 - s0, sampleRate: SR, numberOfChannels: 2 }); x.copyToChannel(st[k].L, 0); x.copyToChannel(st[k].R, 1); bufs[k] = x; }
-      out.push({ a, b, s0, s1, bufs });
-    }
-    return out;
+await test('Catalogue: finds songs by file name, ranks ideas by sound, tempo and key, and stays out of the way when absent', async () => {
+  const { Catalogue, loadCatalogue } = await import('../js/catalogue.js');
+  const row = (t, a, bpm, key, e = 0, m = 0, grid = 1) => [t, a, bpm, grid, key, e, m, ''];
+  const songs = [row('Night Drive', 'Ada, Bo', 124, '8A'), row('Night Drive', 'Other', 90, '2B'), row('Close Friend', 'Cy', 125, '8A'),
+    row('Far Off', 'Di', 125, '8A'), row('Too Fast', 'Ed', 165, '8A'), row('Bigger', 'Fi', 124, '9A', 1.2), row('夜に駆ける', 'YOASOBI', 130, '8A')];
+  const v = [[127, 0], [0, 127], [120, 40], [0, 127], [120, 40], [115, 50], [0, 127]].flat();
+  const c = new Catalogue({ v: 1, dims: 2, songs, sound: btoa(String.fromCharCode(...Int8Array.from(v).map(x => x))) });
+  const f = n => c.find(n)?.i ?? null;
+  const found = [f('01 Ada - Night Drive (Official Audio)'), f('Night Drive - Other'), f('Night Drive'), f('Ada - Night Drive (Remix)'), f('Close Friend'), f('YOASOBI - 夜に駆ける'), f('Unknown')];
+  const A = { name: 'Ada - Night Drive', bpm: 124, gridConfidence: 1, key: { camelot: '8A' } };
+  const keep = c.ideas(A).list.map(o => o.s.title), lift = c.ideas(A, { dir: 'lift' }).list.map(o => o.s.title);
+  const none = await loadCatalogue('./no-such-file.json');
+  const order = smartReorder([{ name: 'Ada - Night Drive', bpm: 124, id: 1 }, { name: 'Di - Far Off', bpm: 124, id: 2 }, { name: 'Cy - Close Friend', bpm: 124, id: 3 }], (x, y) => c.pair(x, y)?.sound ?? null).map(t => t.id);
+  return {
+    ok: JSON.stringify(found) === '[0,1,null,null,2,6,null]' && keep[0] === 'Close Friend' && keep.indexOf('Too Fast') > keep.indexOf('Bigger') && lift.join() === 'Bigger' && none === null && order.join() === '1,3,2',
+    detail: `found ${JSON.stringify(found)}; ideas ${keep.join(', ')}; lift ${lift.join(', ')}; order ${order}`,
   };
-  const spans = spansFor();
-  const plain = (await renderOffline(voices, map, { from: 4, dur: 26, sampleRate: SR })).getChannelData(0);
-  const up = (await renderOffline(voices, map, { from: 4, dur: 26, sampleRate: SR, chunks: new Map([[vA, { spans, levels: {} }]]) })).getChannelData(0);
-  const noBass = (await renderOffline(voices, map, { from: 4, dur: 26, sampleRate: SR, chunks: new Map([[vA, { spans, levels: { bass: 0 } }]]) })).getChannelData(0);
-  let e = 0, s = 0;
-  for (let i = 0; i < plain.length; i++) { e += (plain[i] - up[i]) ** 2; s += plain[i] ** 2; }
-  const dbp = v => 10 * Math.log10(v + 1e-20);
-  const bassDrop = dbp(goertzel(noBass, 55, 2, 12) / goertzel(plain, 55, 2, 12));
-  const voxKeep = dbp(goertzel(noBass, 330, 2, 12) / goertzel(plain, 330, 2, 12));
-  return { ok: db(Math.sqrt(e / s)) < -50 && bassDrop < -15 && voxKeep > -3, detail: `${spans.length} chunks: ${db(Math.sqrt(e / s)).toFixed(0)} dB from plain; bass muted ${bassDrop.toFixed(1)} dB, voice ${voxKeep.toFixed(1)} dB` };
 });
 
-
-// ---------- ideas from the AI DJ Mixing System (github.com/kckDeepak/AI-DJ-Mixing-System) ----------
-await test('Build a set: plain English picks songs from the library in order', async () => {
-  const lib = ['Why This Kolaveri Di - 3 Movie Song Lyrics', 'Bhaag D.K. Bose - Ram Sampath (Lyrics) 7clouds Hindi', 'Kajra Re Full Song Bunty Aur Babli', '@user – Taylor Swift - Cruel Summer (Official Audio) [ic8j13piAhQ]', 'Tems - Love Me JeJe (Lyrics)'].map((name, i) => ({ id: 'L' + i, name }));
-  const m = matchSet('start with love me jeje, then cruel sumer -> dk bose, kajra re and finally something by drake', lib);
-  const got = m.map(x => x.T ? x.T.id : null).join(',');
-  const px = matchSet('kajra re x dk bose', lib).map(x => x.T?.id).join(','), pm = pairMode('kajra re x dk bose'), pi = pairMode('love story into kolaveri');
-  return { ok: got === 'L4,L3,L1,L2,' && splitRequest('tum hi ho, then levels and finally believer').length === 3 && px === 'L2,L1' && pm && !pm.fixed && pi?.fixed && !pairMode('kolaveri'), detail: m.map(x => `${x.q} → ${x.T ? x.T.name.slice(0, 22) : '(none)'}`).join('; ') };
-});
-
-await test('Energy arc: builds to the most energetic songs in the middle', async () => {
-  const ts = [70, 160, 100, 140, 120, 90, 150].map((bpm, i) => ({ id: 'E' + i, name: 'E' + i, bpm, lufs: -10, bars: { density: [0.5] } }));
-  const e = energyArc(ts).map(songEnergy);
-  const top = e.indexOf(Math.max(...e));
-  const up = e.slice(0, top + 1).every((x, i, a) => i === 0 || x >= a[i - 1]), down = e.slice(top).every((x, i, a) => i === 0 || x <= a[i - 1]);
-  return { ok: up && down && top > 0 && top < e.length - 1, detail: `BPMs in order: ${energyArc(ts).map(t => t.bpm).join(' ')}` };
-});
-
-await test('Phase alignment nudges B so its kicks land on A, and leaves aligned songs alone', async () => {
-  const mk = (bpm, off) => { const secs = 60, n = secs * 100, low = new Uint8Array(n); for (let t = off; t < secs; t += 60 / bpm) { const i = Math.round(t * 100); for (let k = 0; k < 8 && i + k < n; k++) low[i + k] = Math.max(low[i + k], 255 * Math.exp(-k / 2)); } return { id: 'p' + bpm + off, bpm, firstBeat: 0, duration: secs, gridConfidence: 1, peaks: { low }, bars: { energy: new Array(30).fill(0.8) } }; };
-  const res = [0, 0.03, -0.02].map(off => alignBeats(mk(120, 0), mk(120, off), { aOut: 20, bIn: 4, bars: 8, tempoMatch: true }).aligned || 0);
-  return { ok: res[0] === 0 && Math.abs(res[1] - 30) <= 5 && Math.abs(res[2] + 20) <= 5, detail: `grid off 0 / +30 / -20 ms → moved ${res.join(' / ')} ms` };
-});
-
-await test('Radio edit: A leaves after its first chorus, not near its end', async () => {
-  const A = clubSong('a', 124, '8A'), B = clubSong('b', 125, '8A');
-  const t = radioTransition(A, B), [n] = [A.bars.energy.length];
-  const endBar = Math.round((t.aOut - A.firstBeat) / (240 / A.bpm)) + (t.bars || 0);
-  return { ok: t.radio && t.auto && endBar < n * 0.6 && endBar >= 16 && validateTransition(t).length === 0, detail: `A leaves at bar ${endBar} of ${n} (${t.bars} bars, ${transitionLabel(t)}); "${t.dj?.why?.slice(0, 80)}"` };
-});
-
-await test('AI vocal stem tells the DJ where the singing is', async () => {
-  const A = clubSong('v', 120, '8A'), n = A.bars.energy.length, rate = 100, bar = 2;
-  const vocals = new Uint8Array(n * bar * rate);
-  for (let i = 0; i < vocals.length; i++) { const b = Math.floor(i / (bar * rate)); vocals[i] = b >= 16 && b < 32 ? 200 : 8; } // sings in bars 16-32 only
-  const vb = vocalBarsFrom(A, { vocals });
-  A.vocalBars = vb;
-  const S = structure(A);
-  const sung = S.filter(x => x.vocal).map(x => `${x.start}-${x.end}`);
-  return { ok: vb[20] > 0.9 && vb[5] < 0.1 && S.some(x => x.vocal && x.start <= 16 && x.end >= 32) && !S.some(x => x.vocal && (x.start >= 32 || x.end <= 16)), detail: `vocal sections: ${sung.join(', ') || 'none'}` };
-});
-
-await test('Song map: numbered parts with start and end cues on the 8-bar grid, covering the song', async () => {
-  const T = clubSong('m', 124, '8A');
-  const { sections, markers } = songMap(T);
-  const n = T.bars.energy.length, o = phrase32(T);
-  const contiguous = sections.every((x, i) => i === 0 ? x.startBar === 0 : x.startBar === sections[i - 1].endBar) && sections[sections.length - 1].endBar === n;
-  const names = sections.map(x => x.name);
-  const ends = markers.filter(m => m.kind === 'end').map(m => m.label);
-  const onGrid = sections.slice(1).filter(x => (x.startBar - o) % 8 === 0).length;
-  return { ok: sections.length >= 3 && contiguous && names[0] === 'Intro' && ends.includes('Intro end') && markers.every(m => m.time >= 0 && m.time <= T.duration + 1e-6) && onGrid >= sections.length - 2,
-    detail: names.map((x, i) => `${x} @${sections[i].startBar}`).join(', ') + ` | end cues: ${ends.join(', ')}` };
-});
-
-await test('Lyrics map: repeated lines are the chorus, one-offs the verses, a late one-off the bridge', async () => {
-  // a made-up song (placeholder words): intro, verse, chorus, verse, chorus, bridge, chorus, outro
-  const L = []; let t = 12;
-  const say = (w, n = 4) => { for (let i = 0; i < n; i++) { L.push(`[${String(Math.floor(t / 60)).padStart(2, '0')}:${(t % 60).toFixed(2).padStart(5, '0')}] ${w} ${i}`); t += 4; } };
-  say('verse one line'); say('hook line'); t += 2; say('verse two line'); say('hook line'); t += 14; say('bridge line', 3); say('hook line');
-  const secs = sectionsFromLines(parseLrc(L.join('\n')), t + 20);
-  const types = secs.map(x => x.type).join(' > ');
-  const q = queriesFor({ name: 'Kajra Re Full Song Bunty Aur Babli Aishwarya, Abhishek (Official Video) [4K]' });
-  return { ok: types === 'Intro > Verse > Chorus > Verse > Chorus > Instrumental > Bridge > Chorus > Outro' && q[0].startsWith('Kajra Re'), detail: `${types} | queries: ${q.slice(0, 3).join(' / ')}` };
-});
-
-await test('Wordplay: finds where A ends a line on a word B starts a line with, and cuts exactly there', async () => {
-  const A = clubSong('wa', 124, '8A'), B = clubSong('wb', 126, '8A');
-  const lrc = rows => rows.map(([t, w]) => `[${String(Math.floor(t / 60)).padStart(2, '0')}:${(t % 60).toFixed(2).padStart(5, '0')}] ${w}`).join('\n');
-  // placeholder lyrics: A's chorus line ends on "tonight"; B's verse starts with "tonight"
-  const aRows = []; for (let t = 20; t < A.duration * 0.9; t += 4) aRows.push([t, t > A.duration * 0.6 && t < A.duration * 0.62 + 4 ? 'we keep on dancing all tonight' : `filler line number ${Math.round(t)}`]);
-  const bRows = []; for (let t = 10; t < B.duration * 0.8; t += 4) bRows.push([t, Math.abs(t - 30) < 0.1 ? 'tonight the city lights are on' : `other words here ${Math.round(t)}`]);
-  A.lyricMap = { lines: parseLrc(lrc(aRows)) }; B.lyricMap = { lines: parseLrc(lrc(bRows)) };
-  const noWords = !JSON.stringify(A.lyricMap).includes('tonight');
-  const pts = wordplayPoints(A, B);
-  const c = pts[0];
-  const tr = wordplayTransition(A, B, c);
-  const v = buildTimeline([A, B], [tr]);
-  const cutT = v[1].Ts + v[1].D0 / 2;   // the middle of the window, where the volume cuts
-  const aPos = posAt(v[0], cutT), bPos = posAt(v[1], cutT);
-  const ok = noWords && pts.length >= 1 && c.cutB === 30 && Math.abs(bPos - 30) < 0.02 && Math.abs(aPos - c.cutA) < 60 / 124 / 3 + 0.02 && validateTransition(tr).length === 0 && tr.styles.volume === 'centerCut';
-  return { ok, detail: `${pts.length} found | A cut ${c?.cutA?.toFixed(2)} (A at ${aPos.toFixed(2)} at the cut), B in on ${c?.cutB} (B at ${bPos.toFixed(2)}) | ${c?.partA} > ${c?.partB} | words kept: ${!noWords}` };
-});
-
-await test('Learning: nets trained on your hand-made transitions find the same habit on songs they have not seen', async () => {
-  // Your habit: leave as the second drop starts, mix 8 bars, bring B in 4 bars into its intro.
-  const songs = ['p', 'q', 'r', 's', 't', 'u'].map((n, i) => clubSong(n, 122 + i, ['8A', '9A', '8A', '7A', '8B', '9A'][i]));
-  const tracks = new Map(songs.map(T => [T.id || T.name, T]));
-  songs.forEach(T => { if (!T.id) T.id = T.name; });
-  const habit = (A, B) => {
-    const d = songMap(A).sections.filter(x => x.type === 'Drop')[1] || songMap(A).sections[2];
-    return { auto: false, aOut: A.firstBeat + d.startBar * 240 / A.bpm, bIn: B.firstBeat + 4 * 240 / B.bpm, bars: 8, tempoMatch: true, styles: { volume: 'overlap', stems: 'rhythmSwap' } };
+await test('Heard songs: a song outside the catalogue is matched by its sound, and is suggested from the library', async () => {
+  const { Catalogue } = await import('../js/catalogue.js');
+  const row = (t, bpm, v) => ({ r: [t, 'X ' + t, bpm, 1, '8A', 0, 0, ''], v });
+  const rows = [row('Alike', 124, [100, 78]), row('Unlike', 124, [0, 127]), row('Itself', 124, [127, 0])];
+  const c = new Catalogue({ v: 1, id: 'c1', dims: 2, songs: rows.map(x => x.r), sound: btoa(String.fromCharCode(...rows.flatMap(x => x.v))) });
+  const T = (id, name, x, bpm = 124) => ({ id, name, bpm, gridConfidence: 1, key: { camelot: '8A' }, ear: { id: 'e1', x } });
+  const A = T('a', 'my recording', [1, 0]), B = T('b', 'another one', [0.94, 0.34], 125), N = { ...T('n', 'new'), ear: undefined };
+  const before = c.entry(A);
+  const wrong = c.useEar({ id: 'e1', catalogue: 'other' }), right = c.useEar({ id: 'e1', catalogue: 'c1', read: x => ({ vec: x, energy: 0, mood: 0 }) });
+  const r = c.ideas(A, { skip: [A], library: [A, B, N] }), titles = r.list.map(o => o.s.title);
+  const mine = r.list.find(o => o.own);
+  return {
+    ok: before === null && !wrong && right && r.heard && titles.join() === 'another one,Alike,Unlike' && mine.own === B && c.unheard(N) && !c.unheard(A) && Math.abs(c.pair(A, B).sound - 0.83 * 0.94) < 1e-6,
+    detail: `ideas ${titles.join(', ')}; pair ${c.pair(A, B).sound.toFixed(3)}`,
   };
-  const mk = (id, ids) => ({ id, trackIds: ids, trans: Object.fromEntries(ids.slice(1).map((b, i) => [`${ids[i]}>${b}`, habit(tracks.get(ids[i]), tracks.get(b))])) });
-  const mixes = [mk('m1', ['p', 'q', 'r']), mk('m2', ['r', 's'])];
-  const before = JSON.stringify(mixes);
-  const model = await trainModel(mixes, tracks);
-  const A = tracks.get('t'), B = tracks.get('u'), want = habit(A, B);
-  const p = modelPick(model, A, B);
-  const wantS = Math.round((want.aOut - A.firstBeat) * A.bpm / 240);
-  const ok = p && Math.abs(p.s - wantS) <= 2 && Math.abs(p.j - 4) <= 2 && p.L === 8 && JSON.stringify(mixes) === before && examplesFrom(mixes, tracks).length === 3;
-  return { ok, detail: `trained on ${model.n} | loss exit ${model.loss.exit} entry ${model.loss.entry} | picked A bar ${p?.s} (yours ${wantS}), B bar ${p?.j} (yours 4), ${p?.L} bars` };
+});
+
+await test('Ear: resampling keeps a tone and drops what is too high; the network runs in its worker', async () => {
+  const { resample, loadEar, Listener } = await import('../js/ear.js');
+  const tone = (f, sr, s = 1) => Float32Array.from({ length: sr * s }, (_, i) => 0.5 * Math.sin(2 * Math.PI * f * i / sr));
+  const y = resample(tone(1000, 44100), 44100, 24000), z = resample(tone(15000, 44100), 44100, 24000);
+  let err = 0, alias = 0;
+  for (let i = 200; i < 23000; i++) { err = Math.max(err, Math.abs(y[i] - 0.5 * Math.sin(2 * Math.PI * 1000 * i / 24000))); alias = Math.max(alias, Math.abs(z[i])); }
+  const ear = await loadEar();
+  let heard = 'no ear.json here', ok = true;
+  if (ear) {
+    const sr = 44100, buf = new AudioBuffer({ length: sr * 12, numberOfChannels: 2, sampleRate: sr });
+    for (const c of [0, 1]) buf.copyToChannel(tone(220 * (c + 1), sr, 12), c);
+    const l = new Listener(ear), t = performance.now(), x = await l.listen(buf), p = ear.read(x);
+    l.stop();
+    ok = x.every(Number.isFinite) && Math.abs(Math.hypot(...p.vec) - 1) < 1e-5 && Number.isFinite(p.energy + p.mood);
+    heard = `${x.length} numbers in ${Math.round(performance.now() - t)} ms`;
+  }
+  return { ok: ok && err < 1e-3 && alias < 1e-3, detail: `tone error ${err.toExponential(1)}, alias ${alias.toExponential(1)}; ${heard}` };
+});
+
+// ---------- a beat from the drums, and sets that build ----------
+await test('Beat from the drums: a steady drum stem gives the tempo and the 1, noise gives nothing', () => {
+  // 100 BPM, with the bass changing note on every bar line from 1.2 s on.
+  const sr = 11025, dur = 60, n = sr * dur, beat = 0.6, x = { drums: new Float32Array(n), bass: new Float32Array(n), other: new Float32Array(n) };
+  for (let b = 0; b * beat < dur - 1; b++) for (let i = 0; i < 800; i++) x.drums[Math.round(b * beat * sr) + i] += 0.5 * Math.exp(-i / 200) * Math.sin(2 * Math.PI * 70 * i / sr);
+  for (let i = 0; i < n; i++) { const t = i / sr - 1.2; if (t >= 0) x.bass[i] = 0.12 * Math.sin(2 * Math.PI * [55, 65.4, 73.4, 49][Math.floor(t / 2.4) % 4] * t); }
+  const g = drumBeat(x, sr), none = drumBeat({ ...x, drums: x.drums.map(() => (rand() - 0.5) * 0.2) }, sr);
+  const off = g && Math.abs(((g.firstBeat - 1.2 + 1.2) % 2.4 + 2.4) % 2.4 - 1.2);
+  return { ok: !!g && near(g.bpm, 100, 0.1) && off < 0.06 && none === null, detail: g ? `${g.bpm} BPM, first bar at ${g.firstBeat} s (bars start at 1.2 s + 2.4 s each)` : 'no beat found' };
+});
+
+await test('Low to high: the set never steps down in energy, and near-equal songs swap for a better fit', () => {
+  const T = (id, bpm, key, drive) => ({ id, name: id, bpm, gridConfidence: 1, key: { camelot: key }, drive });
+  const list = [T('party', 128, '8A', 2), T('ballad', 80, '3B', -2.5), T('mid1', 100, '1A', 0.02), T('mid2', 126, '8A', 0), T('groove', 101, '1A', -0.9)];
+  const o = lowToHigh(list, energyOf), lv = o.map(t => energyLevel(energyOf(t)));
+  const mine = energyLevel(energyOf({ ...list[0], energySet: 3 }, 1.2));
+  return { ok: mine === 3 && o.map(t => t.id).join() === 'ballad,groove,mid1,mid2,party' && lv.every((x, i) => !i || x >= lv[i - 1]) && list[0].id === 'party', detail: o.map((t, i) => `${t.id} ${lv[i]}`).join(' → ') };
 });
 
 const pass = results.filter(r => r.ok).length;

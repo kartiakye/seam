@@ -1,6 +1,6 @@
 // Auto transitions and Smart Reorder, from each song's analysis.
 import { DEFAULT_STYLES, presetByKey } from './curves.js';
-import { beatMatchable, pickRate, SHORT_FADE, gridOk, mixGridOk, transitionTiming, rhoOf } from './timeline.js';
+import { beatMatchable, pickRate, SHORT_FADE, gridOk } from './timeline.js';
 import { PEAK_RATE } from './analysis.js';
 
 // ---------- keys ----------
@@ -130,39 +130,10 @@ export function autoTransition(A, B) {
   if (vocal(A, fa) && vocal(B, fb) && L > 4) L = 4;                         // vocal overlap: shorter window
   const aOut = A.firstBeat + (k - L) * barA;
   const bIn = B.firstBeat + j * barB;
-  return alignBeats(A, B, {
+  return {
     v: 2, pv: PLACEMENT_V, auto: true, aOut, bIn, bars: L, tempoMatch: true,
     styles: { ...pickPreset(A, B, m.r, fa, fb, phraseStrength.get(k) || 0).styles, loop: 'none' }, curves: {},
-  });
-}
-
-// ---------- phase alignment ----------
-// Fine-tunes where B comes in, by up to ±60 ms, so its kicks land on A's through the window.
-// Beat grids can be a few ms off; the two songs' bass onsets (from the 10 ms waveform peaks) are
-// cross-correlated over the overlap and B's entry moves to the best lag, the way the AI DJ Mixing
-// System (github.com/kckDeepak/AI-DJ-Mixing-System) aligns waveform phase before it mixes.
-// Only moves it when the match is clearly better, so tight grids stay as they are.
-export const ALIGN_MAX = 0.06;
-export function alignBeats(A, B, tr) {
-  if (!tr || tr.bars == null || !A.peaks?.low || !B.peaks?.low || !mixGridOk(A) || !mixGridOk(B)) return tr;
-  const tm = transitionTiming(A, B, tr);
-  if (!tm?.matched) return tr;
-  const ra = rhoOf(A), r = tm.r, D = Math.min(tm.D, 16);
-  const onset = x => { const o = new Float32Array(x.length); for (let i = 1; i < x.length; i++) o[i] = Math.max(0, x[i] - x[i - 1]); return o; };
-  const oa = onset(A.peaks.low), ob = onset(B.peaks.low);
-  const at = (o, t) => { const f = t * PEAK_RATE, i = Math.floor(f), u = f - i; return i < 0 || i + 1 >= o.length ? 0 : o[i] * (1 - u) + o[i + 1] * u; };
-  const steps = Math.floor(D * PEAK_RATE);
-  const corr = lag => { let s = 0; for (let q = 0; q < steps; q++) { const t = q / PEAK_RATE; s += at(oa, tr.aOut + t * ra) * at(ob, tr.bIn + lag + t * r); } return s; };
-  const lags = [];
-  for (let l = -ALIGN_MAX; l <= ALIGN_MAX + 1e-9; l += 0.005) lags.push(l);
-  const scores = lags.map(corr);
-  const c0 = corr(0);
-  let bi = 0;
-  scores.forEach((v, i) => { if (v > scores[bi]) bi = i; });
-  if (!(scores[bi] > 1.15 * c0 + 1e-6) || Math.abs(lags[bi]) < 0.004) return tr;
-  tr.bIn = Math.max(0, tr.bIn + lags[bi]);
-  tr.aligned = Math.round(lags[bi] * 1000);   // ms moved, shown in the editor
-  return tr;
+  };
 }
 function firstBeatEnd(A, k) { return A.firstBeat + k * 240 / A.bpm; }
 
@@ -222,10 +193,11 @@ export function edgeCost(A, B) {
   return 10 * tempo + 0.5 * key + 1 * Math.abs(eA - eB);
 }
 
-export function smartReorder(tracks) {
+// sound(A, B): optional, how alike two songs sound (1 same, 0 unrelated), or null if unknown.
+export function smartReorder(tracks, sound = null) {
   const n = tracks.length;
   if (n < 3) return tracks.slice();
-  const C = tracks.map(a => tracks.map(b => (a === b ? 0 : edgeCost(a, b))));
+  const C = tracks.map(a => tracks.map(b => (a === b ? 0 : edgeCost(a, b) + soundCost(sound, a, b))));
   const order = [0];
   const left = new Set(tracks.map((_, i) => i).slice(1));
   while (left.size) {
@@ -247,4 +219,45 @@ export function smartReorder(tracks) {
   }
   return order.map(i => tracks[i]);
 }
+// How much energy a song has: about 0 for an average one, up to +3 for a floor-filler, down to -3 for a
+// ballad. Two rough measures averaged: how hard its drums drive (T.drive, which only songs
+// added to earlier versions have) and the catalogue's, or what Seam heard (loud, busy, bright). known: that
+// second one, or null.
+export function energyOf(T, known = null) {
+  if (T.energySet) return (T.energySet - 5.5) / 1.8; // you said so yourself
+  const drive = T.drive ?? null;
+  if (drive != null && known != null) return known + drive / 2;
+  if (known != null) return 1.5 * known;
+  if (drive != null) return drive;
+  const quick = T.bars?.density?.length ? 3 * (mean(T.bars.density, 0, T.bars.density.length) - 0.68) : 0;
+  return quick + 0.8 * Math.max(-1.5, Math.min(1.5, Math.log2((T.bpm || 118) / 118) / 0.3));
+}
+
+// A set that builds: from the calmest song to the one with the most energy. Songs of about the same
+// energy may trade places to sit next to one they fit better in tempo, key and sound.
+// energyLevel is that energy as 1 (calm) to 10 (full on); it never goes down along the set.
+export const energyLevel = e => Math.max(1, Math.min(10, Math.round(5.5 + 1.8 * e)));
+export function lowToHigh(tracks, energy, sound = null) {
+  const list = tracks.map(T => ({ T, e: energy(T) })).sort((a, b) => a.e - b.e);
+  const edge = (a, b) => {
+    const tempo = gridOk(a.T) && gridOk(b.T) ? Math.min(1, 10 * Math.abs(pickRate(a.T.bpm, b.T.bpm).r - 1)) : 1; // out of reach is out of reach
+    return 0.6 * tempo + 0.15 * Math.min(4, camelotDistance(camelotOf(a.T), camelotOf(b.T))) + 0.5 * soundCost(sound, a.T, b.T);
+  };
+  const cost = o => o.slice(1).reduce((s, x, i) => s + edge(o[i], x), 0);
+  const builds = o => o.every((x, i) => !i || energyLevel(x.e) >= energyLevel(o[i - 1].e));
+  let best = list, c = cost(best);
+  for (let pass = 0, moved = true; moved && pass < 20; pass++) {
+    moved = false;
+    for (let i = 0; i < best.length - 1; i++) for (let k = i + 1; k < Math.min(best.length, i + 5); k++) {
+      const o = best.slice();
+      [o[i], o[k]] = [o[k], o[i]];
+      const v = builds(o) ? cost(o) : Infinity;
+      if (v < c - 1e-9) { best = o; c = v; moved = true; }
+    }
+  }
+  return best.map(x => x.T);
+}
+
+// Unknown pairs cost what an average pair does, so they are neither pulled in nor pushed away.
+const soundCost = (sound, a, b) => (sound ? 1 - Math.max(0, sound(a, b) ?? 0.1) : 0);
 export const pathCost = tracks => tracks.slice(1).reduce((s, T, i) => s + edgeCost(tracks[i], T), 0);

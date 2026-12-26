@@ -74,6 +74,9 @@ const swap = (x, e) => ({
   a: [P(0, 1), P(Math.max(0, x - e), 1), P(x, 0), P(1, 0)],
   b: [P(0, 0), P(x, 0), P(Math.min(1, x + e), 1), P(1, 1)],
 });
+const stopAt = c => Math.max(0.25, 1 - 4 * c.beat);  // where a stop-and-restart goes quiet
+// A plays up to x and B is at full level from x on, so B's first beat keeps its punch.
+const landAt = (x, c) => ({ a: [P(0, 1), P(x, 1), P(x + c.beat / 16, 0), P(1, 0)], b: [P(0, 0), P(x - c.beat / 32, 0), P(x, 1), P(1, 1)] });
 const SW = c => Math.min(0.03, c.beat / 8); // a quick, click-free swap
 
 export const INGREDIENTS = {
@@ -87,6 +90,14 @@ export const INGREDIENTS = {
       fadeInCutOut: { label: 'Fade in, cut out', curves: () => ({ vol: { a: [P(0, 1), P(0.995, 1), P(1, 0)], b: [P(0, 0), P(1, 1)] } }) },
       centerCut: { label: 'Center cut', curves: () => ({ vol: { a: [P(0, 1), P(0.497, 1), P(0.503, 0), P(1, 0)], b: [P(0, 0), P(0.497, 0), P(0.503, 1), P(1, 1)] } }) },
       linear: { label: 'Crossfade', curves: () => ({ vol: { a: [P(0, 1), P(1, 0)], b: [P(0, 0), P(1, 1)] } }) },
+      // A plays on, stops dead 4 beats before the window ends, and B hits as it ends.
+      stopRestart: { label: 'Stop, then restart', gap: 'stop & restart', curves: c => {
+        const x = stopAt(c), hit = 1 - c.beat / 16;
+        return { vol: { a: [P(0, 1), P(x, 1), P(x + c.beat / 8, 0), P(1, 0)], b: [P(0, 0), P(hit - c.beat / 32, 0), P(hit, 1), P(1, 1)] } };
+      } },
+      // No pause: B lands where A's next beat would have been, right at the end or halfway.
+      swapEnd: { label: 'Swap at the end', gap: 'straight swap', curves: c => ({ vol: landAt(1 - c.beat / 16, c) }) },
+      swapHalf: { label: 'Swap halfway', gap: 'pick-up', curves: c => ({ vol: landAt(0.5 - c.beat / 16, c) }) },
       fadeInFastOut: { label: 'Fade in, fast out', curves: () => ({ vol: { a: [P(0, 1), P(0.875, 1, 'sinOut'), P(1, 0)], b: [P(0, 0, 'eased'), P(1, 1)] } }) },
     },
   },
@@ -141,21 +152,19 @@ export const INGREDIENTS = {
       none: { label: 'None', curves: () => ({}) },
     },
   },
+  // Effects stay out of the way: no bass in them, well below the song, and gone within about a second.
+  // Echo and Room catch only A's last beat before it drops out (see resolveCurves). `was` marks the
+  // names older mixes use; they play as the new effect of that kind.
   effect: {
     label: 'Effects', color: PURPLE, params: ['fx', 'dry'],
     styles: {
-      reverbOutCenter: { label: 'Reverb out center', fx: { kind: 'reverb', tail: true }, curves: () => ({ fx: { a: [P(0, 0, 'eased'), P(0.5, 1), P(1, 1)] }, dry: { a: [P(0, 1), P(0.497, 1), P(0.503, 0), P(1, 0)] } }) },
-      reverbCutEnd: { label: 'Reverb cut end', fx: { kind: 'reverb', tail: false }, curves: () => ({ fx: { a: [P(0, 0, 'eased'), P(1, 1)] } }) },
-      reverbOutEnd: { label: 'Reverb out end', fx: { kind: 'reverb', tail: true }, curves: () => ({ fx: { a: [P(0, 0, 'eased'), P(1, 1)] } }) },
-      delayHalfCut: { label: 'Delay ½ cut end', fx: { kind: 'delay', beats: 0.5, tail: false }, curves: () => ({ fx: { a: [P(0, 0), P(1, 1)] } }) },
-      delayThreeQCut: { label: 'Delay ¾ cut end', fx: { kind: 'delay', beats: 0.75, tail: false }, curves: () => ({ fx: { a: [P(0, 0), P(1, 1)] } }) },
-      echoHalfCut: { label: 'Echo ½ cut end', fx: { kind: 'echo', beats: 0.5, tail: false }, curves: () => ({ fx: { a: [P(0, 0), P(1, 1)] } }) },
-      echoHalfOut: { label: 'Echo ½ out end', fx: { kind: 'echo', beats: 0.5, tail: true }, curves: () => ({ fx: { a: [P(0, 0), P(1, 1)] } }) },
-      echoThreeQCut: { label: 'Echo ¾ cut end', fx: { kind: 'echo', beats: 0.75, tail: false }, curves: () => ({ fx: { a: [P(0, 0), P(1, 1)] } }) },
-      echoThreeQOut: { label: 'Echo ¾ out end', fx: { kind: 'echo', beats: 0.75, tail: true }, curves: () => ({ fx: { a: [P(0, 0), P(1, 1)] } }) },
-      echoOneCut: { label: 'Echo 1 cut end', fx: { kind: 'echo', beats: 1, tail: false }, curves: () => ({ fx: { a: [P(0, 0), P(1, 1)] } }) },
-      echoOneOut: { label: 'Echo 1 out end', fx: { kind: 'echo', beats: 1, tail: true }, curves: () => ({ fx: { a: [P(0, 0), P(1, 1)] } }) },
-      none: { label: 'None', curves: () => ({}) },
+      none: { label: 'Off', curves: () => ({}) },
+      echo: { label: 'Echo the last beat', fx: { kind: 'echo', beats: 0.5 }, curves: () => ({}) },
+      room: { label: 'Short room', fx: { kind: 'room' }, curves: () => ({}) },
+      gate: { label: 'Beat gate', fx: { kind: 'gate', beats: 0.5 }, curves: () => ({ fx: { a: [P(0, 0), P(0.25, 0, 'eased'), P(0.75, 1), P(1, 1)] } }) },
+      reverbOutCenter: { was: 'room', label: 'Short room', fx: { kind: 'room' }, curves: () => ({ dry: { a: [P(0, 1), P(0.497, 1), P(0.503, 0), P(1, 0)] } }) },
+      ...Object.fromEntries([['reverbCutEnd'], ['reverbOutEnd'], ['reverbLastBeat'], ['delayHalfCut', 0.5], ['delayThreeQCut', 0.75], ['echoHalfCut', 0.5], ['echoHalfOut', 0.5], ['echoThreeQCut', 0.75], ['echoThreeQOut', 0.75], ['echoOneCut', 1], ['echoOneOut', 1]]
+        .map(([k, beats]) => [k, { was: beats ? 'echo' : 'room', label: beats ? 'Echo the last beat' : 'Short room', fx: beats ? { kind: 'echo', beats } : { kind: 'room' }, curves: () => ({}) }])),
     },
   },
   loop: {
@@ -168,6 +177,7 @@ export const INGREDIENTS = {
       l8: { label: '8-beat loop', loop: { beats: 8 }, curves: () => ({}) },
       l16: { label: '16-beat loop', loop: { beats: 16 }, curves: () => ({}) },
       halving: { label: 'Loop halving', loop: { beats: 4, halving: true }, curves: () => ({}) },
+      custom: { label: 'Custom loop', loop: { beats: 4 }, curves: () => ({}) },   // its settings are in tr.loop (see loopOf)
     },
   },
   // Stems: each deck's drums, bass, vocals and other parts get their own volume (see stems.js).
@@ -196,26 +206,6 @@ export const INGREDIENTS = {
       bassSwap: { label: 'Bass swap', curves: c => ({ sBass: swap(0.5, SW(c)) }) }, // A's bass stem out, B's in, on the middle downbeat
       rhythmSwap: { label: 'Drum & bass swap', curves: c => ({ sDrums: swap(0.5, SW(c)), sBass: swap(0.5, SW(c)) }) },
       drumsOut: { label: "A's drums out", curves: () => ({ sDrums: { a: [P(0, 1, 'eased'), P(0.5, 0), P(1, 0)] } }) },
-      // Clashing keys, beat-matched: the drums carry the mix while the harmony hands over with no
-      // overlap. A's bass, vocals and other leave by the middle, B's drums come in early, and
-      // B's bass, vocals and other only arrive once A's are gone.
-      keySafe: {
-        label: 'Key-safe swap', curves: () => {
-          const aOut = [P(0, 1, 'eased'), P(0.45, 0), P(1, 0)], bIn = [P(0, 0), P(0.5, 0, 'eased'), P(0.7, 1), P(1, 1)];
-          return { sBass: { a: aOut, b: bIn }, sVox: { a: aOut, b: bIn }, sOther: { a: aOut, b: bIn },
-            sDrums: { a: [P(0, 1), P(0.6, 1, 'eased'), P(0.85, 0), P(1, 0)], b: [P(0, 0, 'eased'), P(0.3, 1), P(1, 1)] } };
-        },
-      },
-      // For songs that can't be beat-matched: A's drums and bass leave before B's arrive, so two
-      // beats never play over each other; A's vocal hands over to B's at the end.
-      handover: {
-        label: 'Stem handover', curves: () => ({
-          sDrums: { a: [P(0, 1, 'eased'), P(0.35, 0), P(1, 0)], b: [P(0, 0), P(0.5, 0, 'eased'), P(0.62, 1), P(1, 1)] },
-          sBass: { a: [P(0, 1, 'eased'), P(0.4, 0), P(1, 0)], b: [P(0, 0), P(0.55, 0, 'eased'), P(0.67, 1), P(1, 1)] },
-          sVox: { a: [P(0, 1), P(0.5, 1, 'eased'), P(0.78, 0), P(1, 0)], b: [P(0, 0), P(0.8, 0, 'eased'), P(1, 1)] },
-          sOther: { a: [P(0, 1), P(0.55, 1, 'eased'), P(1, 0)], b: [P(0, 0, 'eased'), P(0.5, 1), P(1, 1)] },
-        }),
-      },
     },
   },
 };
@@ -231,16 +221,17 @@ export const PRESETS = [
   { key: 'bloom', label: 'Bloom', styles: { volume: 'overlap', eq: 'centerSwap', filter: 'lpIn', effect: 'none', stems: 'none' } },
   { key: 'thaw', label: 'Thaw', styles: { volume: 'fadeInOut', eq: 'centerSwap', filter: 'hpIn', effect: 'none', stems: 'none' } },
   { key: 'drop', label: 'Drop', styles: { volume: 'centerCut', eq: 'none', filter: 'none', effect: 'none', stems: 'none' } },
-  { key: 'wash', label: 'Wash', styles: { volume: 'smooth', eq: 'threeBand', filter: 'none', effect: 'reverbOutEnd', stems: 'none' } },
+  { key: 'wash', label: 'Wash', styles: { volume: 'smooth', eq: 'threeBand', filter: 'none', effect: 'room', stems: 'none' } },
   { key: 'surge', label: 'Surge', styles: { volume: 'fadeInFastOut', eq: 'endSwap', filter: 'noiseOut', effect: 'none', stems: 'none' } },
-  { key: 'trail', label: 'Trail', styles: { volume: 'fadeInCutOut', eq: 'bassFadeOut', filter: 'none', effect: 'echoThreeQOut', stems: 'none' } },
+  { key: 'trail', label: 'Trail', styles: { volume: 'fadeInCutOut', eq: 'bassFadeOut', filter: 'none', effect: 'echo', stems: 'none' } },
+  { key: 'restart', label: 'Stop & restart', styles: { volume: 'stopRestart', eq: 'none', filter: 'none', effect: 'room', stems: 'none' } },
+  { key: 'swap', label: 'Straight swap', styles: { volume: 'swapEnd', eq: 'none', filter: 'none', effect: 'none', stems: 'none' } },
+  { key: 'pickup', label: 'Pick-up', styles: { volume: 'swapHalf', eq: 'endSwap', filter: 'none', effect: 'none', stems: 'none' } },
   // Stem moves.
   { key: 'stemDrums', stems: true, label: 'Drums first', styles: { volume: 'overlap', eq: 'none', filter: 'none', effect: 'none', stems: 'drumsFirst' } },
   { key: 'stemVocal', stems: true, label: 'Vocal swap', styles: { volume: 'overlap', eq: 'centerSwap', filter: 'none', effect: 'none', stems: 'vocalSwap' } },
   { key: 'stemAcapella', stems: true, label: 'Acapella', styles: { volume: 'overlap', eq: 'none', filter: 'none', effect: 'none', stems: 'acapellaOut' } },
   { key: 'stemSwap', stems: true, label: 'Stem swap', styles: { volume: 'overlap', eq: 'none', filter: 'none', effect: 'none', stems: 'rhythmSwap' } },
-  { key: 'stemKeySafe', stems: true, label: 'Key-safe', styles: { volume: 'overlap', eq: 'none', filter: 'none', effect: 'none', stems: 'keySafe' } },
-  { key: 'stemHandover', stems: true, label: 'Handover', styles: { volume: 'overlap', eq: 'none', filter: 'none', effect: 'none', stems: 'handover' } },
   { key: 'stemInst', stems: true, label: 'Instrumental in', styles: { volume: 'smooth', eq: 'centerSwap', filter: 'none', effect: 'none', stems: 'instrumentalIn' } },
 ];
 export const presetByKey = k => PRESETS.find(p => p.key === k);
@@ -248,7 +239,8 @@ export const presetByKey = k => PRESETS.find(p => p.key === k);
 // The preset whose recipe matches these styles (loop must be off), or null.
 export function matchPreset(styles) {
   if ((styles.loop || 'none') !== 'none') return null;
-  return PRESETS.find(p => ING_KEYS.every(k => k === 'loop' || p.styles[k] === (styles[k] ?? 'none'))) || null;
+  const now = { ...styles, effect: effectKey(styles.effect) };
+  return PRESETS.find(p => ING_KEYS.every(k => k === 'loop' || p.styles[k] === (now[k] ?? 'none'))) || null;
 }
 
 // What the chip between two songs says.
@@ -281,7 +273,15 @@ export function stockCurves(styles, beats = 32) {
 
 // Final curves: stock, with any hand-drawn overrides on top.
 export function resolveCurves(tr) {
-  const out = stockCurves(tr.styles, windowBeats(tr));
+  const beats = windowBeats(tr), out = stockCurves(tr.styles, beats), kind = effectOf(tr)?.kind;
+  if (kind === 'echo' || kind === 'room') {
+    // The send opens for one beat, ending where A drops below half volume.
+    const vol = tr.curves?.vol?.a || out.vol.a, b = 1 / beats;
+    let x = 1;
+    while (x > 0 && evalCurve(vol, x) < 0.5) x -= b / 8;
+    x = Math.max(b / 2, Math.min(1 - b / 16, x));
+    out.fx.a = [P(0, 0), P(Math.max(0, x - 1.1 * b), 0), P(Math.max(0, x - b), 1), P(x, 1), P(Math.min(1, x + b / 16), 0), P(1, 0)];
+  }
   if (tr.curves) {
     for (const [k, sides] of Object.entries(tr.curves)) {
       if (!out[k]) continue;
@@ -297,18 +297,65 @@ export function usesStems(curves, side) {
   return STEM_KEYS.some(k => curves[k][side].some(p => Math.abs(p.v - 1) > 1e-6));
 }
 
-export function effectOf(tr) { return INGREDIENTS.effect.styles[tr.styles.effect]?.fx || null; }
-export function loopOf(tr) { return INGREDIENTS.loop.styles[tr.styles.loop]?.loop || null; }
+// The name of a hand-over where the songs never overlap (A stops, then B starts), or undefined.
+export const gapName = tr => INGREDIENTS.volume.styles[tr?.styles?.volume]?.gap;
+export const hasGap = tr => !!gapName(tr);
+// tr.fx holds your settings: { amount: 0..1, beats: echo or gate step }.
+export const FX_AMOUNT = 0.4;
+export const effectKey = k => INGREDIENTS.effect.styles[k]?.was || k || 'none';
+export function effectOf(tr) {
+  const fx = INGREDIENTS.effect.styles[tr.styles.effect]?.fx;
+  if (!fx) return null;
+  const n = (v, d, lo, hi) => (Number.isFinite(v) ? Math.max(lo, Math.min(hi, v)) : d);
+  return { ...fx, amount: n(tr.fx?.amount, FX_AMOUNT, 0, 1), beats: n(tr.fx?.beats, fx.beats ?? 0, 0.125, 2) };
+}
+
+// ---------- loops ----------
+// A loop on the outgoing song, in its beats: { beats: length, start: where in the window it begins,
+// times: passes before A plays on (null: until the window ends), halving: gets shorter as it goes }.
+export const LOOP_LENGTHS = [0.25, 0.5, 1, 2, 4, 8, 16, 32];
+const NAMED_LOOPS = { 1: 'l1', 2: 'l2', 4: 'l4', 8: 'l8', 16: 'l16' };
+export function loopOf(tr) {
+  if (tr.styles.loop !== 'custom') return INGREDIENTS.loop.styles[tr.styles.loop]?.loop || null;
+  const l = tr.loop || {}, beats = Math.max(0.125, Math.min(64, l.beats || 4));
+  return { beats, start: Math.max(0, l.start || 0), times: l.times > 0 ? Math.round(l.times) : null, halving: !!l.halving };
+}
+export function setLoop(tr, loop) {
+  const plain = loop && !(loop.start > 0) && !loop.times && !loop.halving && NAMED_LOOPS[loop.beats];
+  delete tr.loop;
+  tr.styles = { ...tr.styles, loop: !loop ? 'none' : plain || 'custom' };
+  if (loop && !plain) tr.loop = { beats: loop.beats, start: loop.start || 0, times: loop.times || null, halving: !!loop.halving };
+  tr.auto = false;
+}
+export const beatsLabel = b => ({ 0.125: '⅛', 0.25: '¼', 0.5: '½', 0.75: '¾', 1.5: '1½' }[b] || String(Math.round(b * 100) / 100));
+// What plays through a window of `total` beats: [from, to, length, source] where the song's beat at x
+// is source + (x - from) % length. Outside the loop the length is infinite: A just plays.
+export function loopPlan(loop, total) {
+  const out = [], s = Math.min(loop.start || 0, total), end = loop.times ? Math.min(total, s + loop.times * loop.beats) : total;
+  if (s > 0) out.push([0, s, Infinity, 0]);
+  const min = Math.min(0.25, loop.beats);
+  let a = s, L = loop.beats;
+  while (a < end - 1e-9) {
+    const last = !loop.halving || L <= min + 1e-9, span = last ? end - a : Math.max(L, (end - a) / 2);
+    out.push([a, Math.min(end, a + span), L, s]);
+    a += span; L = Math.max(min, L / 2);
+  }
+  if (end < total - 1e-9) out.push([end, total, Infinity, s + loop.beats]);
+  return out;
+}
 
 // ---------- edits ----------
 export function setStyle(tr, ing, style) {
   tr.styles = { ...tr.styles, [ing]: style };
+  if (ing === 'loop') delete tr.loop;
+  if (ing === 'effect') delete tr.fx;
   if (tr.curves) for (const k of INGREDIENTS[ing].params) delete tr.curves[k]; // a new style drops hand-drawn curves
   tr.auto = false;
 }
 export function applyPreset(tr, key) {
   const p = presetByKey(key);
   tr.styles = { ...p.styles, loop: 'none' };
+  delete tr.loop; delete tr.fx;
   tr.curves = {};
   tr.auto = false;
 }
@@ -319,7 +366,7 @@ export function setCurve(tr, key, side, pts) {
 }
 
 // ---------- validation ----------
-export const BAR_OPTIONS = [1, 2, 4, 8, 12, 16];
+const MAX_WINDOW = 600;   // seconds: longer than any window that fits in a song
 export function validCurve(pts) {
   if (!Array.isArray(pts) || pts.length < 2) return false;
   for (let i = 0; i < pts.length; i++) {
@@ -334,11 +381,12 @@ export function validateTransition(tr) {
   const errs = [];
   if (!tr || typeof tr !== 'object') return ['not an object'];
   if (!Number.isFinite(tr.aOut) || tr.aOut < 0) errs.push('aOut');
-  if (!Number.isFinite(tr.bIn) || tr.bIn < 0) errs.push('bIn');
-  if (tr.bars != null && !BAR_OPTIONS.includes(tr.bars)) errs.push('bars must be one of ' + BAR_OPTIONS.join(', '));
-  if (tr.bars == null && !(tr.seconds > 0 && tr.seconds <= 30)) errs.push('seconds');
-  if (tr.seconds != null && !(tr.seconds > 0 && tr.seconds <= 30)) errs.push('seconds');
+  // Below 0, B's file starts partway through the window.
+  if (!Number.isFinite(tr.bIn) || tr.bIn < -MAX_WINDOW) errs.push('bIn');
+  if (tr.bars != null && !(tr.bars > 0 && tr.bars <= MAX_WINDOW)) errs.push('length');   // any length, also part of a bar
+  if ((tr.bars == null || tr.seconds != null) && !(tr.seconds > 0 && tr.seconds <= MAX_WINDOW)) errs.push('seconds');
   for (const ing of ING_KEYS) if (!INGREDIENTS[ing].styles[tr.styles?.[ing] ?? (ing === 'stems' ? 'none' : undefined)]) errs.push('style ' + ing);
+  if (tr.styles?.loop === 'custom' && !(tr.loop?.beats >= 0.125 && tr.loop.beats <= 64)) errs.push('loop length');
   for (const [k, sides] of Object.entries(tr.curves || {})) {
     if (!PARAMS[k]) { errs.push('curve ' + k); continue; }
     for (const s of ['a', 'b']) if (sides[s] && !validCurve(sides[s])) errs.push(`curve ${k}.${s}`);
@@ -357,8 +405,7 @@ export function migrateTransition(tr) {
     return tr;
   }
   const beats = tr.lengthBeats || 32;
-  const bars = BAR_OPTIONS.reduce((b, n) => (Math.abs(n * 4 - beats) < Math.abs(b * 4 - beats) ? n : b), 8);
-  const out = { v: 2, aOut: tr.aOut, bIn: tr.bIn, bars, tempoMatch: tr.sync !== false, auto: false, styles: { ...DEFAULT_STYLES }, curves: {} };
+  const out = { v: 2, aOut: tr.aOut, bIn: tr.bIn, bars: beats / 4, tempoMatch: tr.sync !== false, auto: false, styles: { ...DEFAULT_STYLES }, curves: {} };
   const p = presetByKey(OLD_PRESET[tr.preset] || 'smooth');
   out.styles = { ...p.styles, loop: 'none' };
   if (tr.lanes) {
@@ -369,7 +416,7 @@ export function migrateTransition(tr) {
       out.curves.lp = { a: map(L.filter.a, v => (v < 0.5 ? v * 2 : 1)), b: map(L.filter.b, v => (v < 0.5 ? v * 2 : 1)) };
       out.curves.hp = { a: map(L.filter.a, v => (v > 0.5 ? (v - 0.5) * 2 : 0)), b: map(L.filter.b, v => (v > 0.5 ? (v - 0.5) * 2 : 0)) };
     }
-    if (L.echo && L.echo.a.some(q => q.v > 0.01)) { out.styles.effect = 'echoThreeQOut'; out.curves.fx = { a: map(L.echo.a, v => v) }; }
+    if (L.echo && L.echo.a.some(q => q.v > 0.01)) { out.styles.effect = 'echo'; out.curves.fx = { a: map(L.echo.a, v => v) }; }
     // The old app always stored lanes. Keep them as hand-drawn curves only if the user had changed them.
     const stock = LEGACY[tr.preset]?.make();
     if (stock && JSON.stringify(stock) === JSON.stringify(L)) out.curves = {};

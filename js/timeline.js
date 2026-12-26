@@ -1,30 +1,49 @@
 // Mix timeline maths: when each song plays, at what speed, and where automation lands.
-import { resolveCurves, effectOf, loopOf } from './curves.js';
+import { resolveCurves, effectOf, loopOf, hasGap, evalCurve, stockCurves, STEM_PARAM } from './curves.js';
 import { GRID_OK } from './analysis.js';
+import { hasPulse, pulseAt } from './pulse.js';
 
-export const RAMP_BEATS = 16;      // after a beat-matched window, ease back to native tempo over at least 16 beats
-export const MAX_STRETCH = 0.33;   // B is sped up or slowed to A's tempo for the window by up to a third (half/double time where closer)
-export const MIX_GRID_OK = 0.25;   // a looser grid is still enough to line beats up for one window
-// How slowly B eases back to its own tempo after the window: the bigger the stretch, the longer
-// the ride back (16 beats for a nudge, up to 64 beats, about half a minute, for a 25%+ jump),
-// like a DJ riding the pitch fader back so nobody hears it.
-export const rampBeats = gap => Math.round(Math.max(RAMP_BEATS, Math.min(64, 16 + 180 * gap)) / 4) * 4;
+export const RAMP_BEATS = 16;      // after a beat-matched window, ease back to native tempo over 16 beats
+export const MAX_STRETCH = 0.10;   // never stretch more than 10%
 export const SHORT_FADE = 4;       // seconds, used when two songs can't be beat-matched
 export const MAX_TEMPO = 0.20;     // a song's own tempo can be set up to 20% either way
 
 // A song's playback speed: 1 = its own tempo. Set per song (T.rho) by the tempo control or Beat sync.
 export const rhoOf = T => T?.rho ?? 1;
 
-// Speed that puts song T at `bpm` (or half/double of it, whichever is nearest), or 1 if that
-// would take it more than MAX_TEMPO from its own tempo or it has no beat grid.
-export function syncRate(T, bpm) {
-  if (!bpm || !mixGridOk(T)) return 1;
-  const { r } = pickRate(bpm, T.bpm);
-  return Math.abs(r - 1) <= MAX_TEMPO + 1e-9 ? r : 1;
+// ---------- Beat sync ----------
+// The outgoing song eases to the incoming song's tempo just before the mix, as a DJ rides the
+// pitch fader; the incoming song always plays at its own speed. When the tempos are far apart
+// the beats lock at another ratio: half or double time, or a triplet feel (3 beats against 2,
+// 4 against 3). a:b = beats of A for every b beats of B.
+export const MAX_GLIDE = 0.16;      // the furthest A ever moves (some ratio is always within this)
+const RATIOS = [
+  { a: 1, b: 1, cost: 0, name: '' },
+  { a: 2, b: 1, cost: 0, name: 'half time' }, { a: 1, b: 2, cost: 0, name: 'double time' },
+  { a: 3, b: 2, cost: 0.04, name: 'triplet' }, { a: 2, b: 3, cost: 0.04, name: 'triplet' },
+  { a: 4, b: 3, cost: 0.06, name: 'triplet' }, { a: 3, b: 4, cost: 0.06, name: 'triplet' },
+];
+// The ratio that locks A to B with the least change to A (plain and half/double time preferred),
+// and rateA, the speed A has to reach. want: a ratio you chose ('3:2'), used if A can get there.
+export function syncMatch(A, B, want = null) {
+  if (!gridOk(A) || !gridOk(B)) return { ok: false, why: `${(gridOk(A) ? B : A).name} has no clear beat grid` };
+  let best = null;
+  for (const q of RATIOS) {
+    const rateA = B.bpm * rhoOf(B) * q.a / q.b / A.bpm, gap = rateA / rhoOf(A) - 1;
+    if (want === `${q.a}:${q.b}` && Math.abs(gap) <= MAX_TEMPO) return { ok: true, ratio: q, rateA, gap, c: 0 };
+    if (Math.abs(gap) > MAX_GLIDE) continue;
+    const c = Math.abs(Math.log(1 + gap)) + q.cost;
+    if (!best || c < best.c) best = { ok: true, ratio: q, rateA, gap, c };
+  }
+  return best || { ok: false, why: 'tempos are too far apart' };
 }
+// The ratios this pair could lock at, closest first.
+export const syncRatios = (A, B) => RATIOS.map(q => ({ key: `${q.a}:${q.b}`, name: q.name, gap: B.bpm * rhoOf(B) * q.a / q.b / A.bpm / rhoOf(A) - 1 })).filter(q => Math.abs(q.gap) <= MAX_TEMPO).sort((x, y) => Math.abs(x.gap) - Math.abs(y.gap));
+export const EASES = [8, 16, 32, 64, 128];   // beats A can take to get there
+// Beats of A the change takes: 4 bars if it's small, up to 16 bars if it's big.
+export const glideBeats = gap => (Math.abs(gap) < 1e-4 ? 0 : Math.abs(gap) <= 0.03 ? 16 : Math.abs(gap) <= 0.08 ? 32 : 64);
 
 export const gridOk = T => (T.gridConfidence ?? 1) >= GRID_OK;
-export const mixGridOk = T => (T.gridConfidence ?? 1) >= MIX_GRID_OK;
 const smooth = u => u * u * (3 - 2 * u);
 
 // Playback rate for B so its beats land on A's beats (allows half/double time).
@@ -41,32 +60,107 @@ export function pickRate(bpmA, bpmB) {
 // Can these two songs share a beat-locked window at all?
 // rateA is A's speed when the window starts; B is stretched relative to the tempo it was set to.
 export function beatMatchable(A, B, rateA = rhoOf(A)) {
-  if (!mixGridOk(A) || !mixGridOk(B)) return { ok: false, why: !mixGridOk(A) ? `${A.name} has no clear beat grid` : `${B.name} has no clear beat grid` };
-  // from the tempo B is set to (its Beat sync or tempo control speed) to A's, half/double where closer
-  const rel = pickRate(A.bpm * rateA, B.bpm * rhoOf(B)).r;
-  const r = rel * rhoOf(B);
-  const gap = Math.abs(rel - 1);
+  if (!gridOk(A) || !gridOk(B)) return { ok: false, why: !gridOk(A) ? `${A.name} has no clear beat grid` : `${B.name} has no clear beat grid` };
+  const { r } = pickRate(A.bpm * rateA, B.bpm);
+  const gap = Math.abs(r / rhoOf(B) - 1);
   if (gap > MAX_STRETCH || Math.abs(r - 1) > MAX_TEMPO + MAX_STRETCH) return { ok: false, why: `tempos are ${Math.round(gap * 100)}% apart` };
   return { ok: true, r };
 }
 
-export function transitionTiming(A, B, tr, rateA = rhoOf(A)) {
+// Where the hand-over sits in a window set in seconds, as a fraction of it.
+const NUDGED = 0.04;
+const HAND = { swapEnd: 127 / 128, swapHalf: 0.5 };
+// Song A (side 'a') or B ('b') goes from speed `was` to `now`: keeps a window set in seconds over the
+// same part of A, with B's same moment at the hand-over. One set in bars does that by itself.
+export function keepPlace(tr, side, was, now, rB) {
+  if (tr.bars != null || !(tr.seconds > 0)) return;
+  const h = (HAND[tr.styles?.volume] ?? (hasGap(tr) ? 127 / 128 : 0.5)) * tr.seconds;
+  if (side === 'b') { tr.bIn += h * (was - now); return; }
+  tr.bIn += rB * h * (1 - was / now); tr.seconds *= was / now;
+}
+
+// Beat sync's version of transitionTiming, or null if this pair can't be locked (or it's a stop and
+// restart, or Tempo match is off). aOut is where A really leaves: A is moved by up to half a
+// beat so its beat lands on B's bar line, wherever the two were placed.
+function syncTiming(A, B, tr) {
+  if (tr.tempoMatch === false || (hasGap(tr) && !(tr.styles.volume in HAND))) return null;
+  const s = syncMatch(A, B, tr.ratio);
+  if (!s.ok) return null;
+  let rA = s.rateA;
+  const r = rhoOf(B), beat = 60 / (A.bpm * rA), secs = tr.bars == null;
+  const D = secs ? tr.seconds || SHORT_FADE : tr.bars * 4 * beat;
+  let aOut = tr.aOut;
+  const h = secs ? D * (HAND[tr.styles.volume] ?? 0) : 0, bar = 240 / B.bpm, beatA = 60 / A.bpm;
+  aOut += h * (rhoOf(A) - rA);                         // the same moment of A is still the hand-over
+  const q = tr.bIn + r * h, t = h + (B.firstBeat + Math.round((q - B.firstBeat) / bar) * bar - q) / r;
+  const p = aOut + rA * t;                             // A's position on B's nearest bar line
+  const off = A.firstBeat + Math.round((p - A.firstBeat) / beatA) * beatA - p;
+  if (secs || Math.abs(off) > NUDGED) aOut += off;     // in bars, a small offset is one you nudged in by ear
+  // How many beats A's "1" is from B's (0: they land together). Only where a bar of each lines up.
+  const k = Math.round((p + off - A.firstBeat) / beatA), one = ((k % 4) + 4) % 4;
+  const ones = s.ratio.name === 'triplet' ? null : one > 2 ? one - 4 : one;
+  const f = drumFit(A, B, aOut, tr.bIn, D, rA, r);
+  if (f) { rA *= f.stretch; aOut += f.a - f.b * rA / r; }
+  return { D, r, R: 0, beat, matched: true, why: null, secs, aOut, tight: !!f, sync: { ...s, rateA: rA, beats: Math.abs(s.gap) < 1e-4 ? glideBeats(rA / rhoOf(A) - 1) : EASES.includes(tr.ease) ? tr.ease : glideBeats(s.gap), ones } };
+}
+
+// How far each song's drums sit off its grid as the mix starts, and the small speed change that keeps
+// them together to its end. Null unless Seam has heard the drums of both.
+function drumFit(A, B, pa, pb, D, rA, r) {
+  if (!hasPulse(A) || !hasPulse(B)) return null;
+  const a = pulseAt(A, pa), b = pulseAt(B, pb);
+  if (D < 4) return { a, b, stretch: 1 };
+  const g = (1 + (pulseAt(A, pa + D * rA) - a) / (D * rA)) / (1 + (pulseAt(B, pb + D * r) - b) / (D * r));
+  return { a, b, stretch: Math.max(0.99, Math.min(1.01, g)) };
+}
+
+export function transitionTiming(A, B, tr, rateA = rhoOf(A), sync = false) {
+  const s = sync ? syncTiming(A, B, tr) : null;
+  return s || { secs: !beatMatchable(A, B, rateA).ok || tr.bars == null, aOut: tr.aOut, ...plainTiming(A, B, tr, rateA) };
+}
+function plainTiming(A, B, tr, rateA) {
   const beat = 60 / (A.bpm * rateA);
   const m = beatMatchable(A, B, rateA);
   if (!m.ok || tr.bars == null) {
-    return { D: tr.seconds || SHORT_FADE, r: 1, R: 0, beat, matched: false, why: m.why || null };
+    return { D: tr.seconds || SHORT_FADE, r: rhoOf(B), R: 0, beat, matched: false, why: m.why || null };
   }
   const D = tr.bars * 4 * beat;
   const rho = rhoOf(B);
   const r = tr.tempoMatch === false ? rho : m.r;
-  const R = Math.abs(r - rho) > 1e-4 ? rampBeats(Math.abs(r / rho - 1)) * beat : 0;
-  return { D, r, R, beat, matched: true, why: null };
+  const f = tr.tempoMatch === false ? null : drumFit(A, B, tr.aOut, tr.bIn, D, rateA, r);
+  if (f) f.r = r / f.stretch;
+  const rB = f ? f.r : r, R = Math.abs(rB - rho) > 1e-4 ? RAMP_BEATS * beat : 0;
+  return { D, r: rB, R, beat, matched: true, why: null, tight: !!f, dB: f ? f.b - f.a * rB / rateA : 0 };   // dB: B comes in this much later in the song, so the drums meet
 }
+
+// Semitones that take A into B's key: the same Camelot number, so the two share every note (a major
+// key and its relative minor count as the same). -6 to 6, or null if either key is unknown.
+export function keyShift(A, B) {
+  const [a, b] = [A, B].map(T => parseInt(T?.key?.camelot, 10));
+  if (!a || !b) return null;
+  const s = ((7 * (b - a)) % 12 + 12) % 12;                // up a semitone is 7 steps round the wheel
+  return s > 6 ? s - 12 : s;
+}
+// A loop that glides to B's key: { semis, reach }. It gets there by `reach` (a fraction of the
+// window), a little before A has faded to half, so the change is heard finished.
+export function loopKeyOf(A, B, tr, curves) {
+  const semis = tr.loopKey ? keyShift(A, B) : 0;
+  if (!semis) return null;
+  let u = 1;
+  while (u > 0 && evalCurve(curves.vol.a, u) < 0.5) u -= 0.02;
+  return { semis, reach: Math.max(0.3, Math.min(0.9, u * 0.85)) };
+}
+export const loopSemis = (k, u) => k.semis * smooth(Math.max(0, Math.min(1, u / k.reach)));
 
 // A voice starts at mix time Ts from song position p0, plays at rate r0 for D0 s, then eases
 // (S-curve) to its own speed rho (1 unless its tempo was changed) over R s, then plays at rho.
+// With Beat sync it later eases to the next song's tempo: v.G = { t0, p0, R, r1 }, from mix time t0
+// (song position p0) over R s, then holds r1 to its end.
 const rh = v => v.rho ?? 1;
+const eased = (r0, r1, R, tau) => { const u = Math.min(1, tau / R); return r0 * tau + (r1 - r0) * (R * (u * u * u - u * u * u * u / 2) + Math.max(0, tau - R)); };
 export function rateAt(v, t) {
+  if (v.follow) return v.follow.k * rateAt(v.follow.v, t);
+  if (v.G && t > v.G.t0) return rh(v) + (v.G.r1 - rh(v)) * smooth(Math.min(1, (t - v.G.t0) / v.G.R));
   const tau = t - v.Ts;
   if (tau <= v.D0) return v.r0;
   if (tau < v.D0 + v.R) return v.r0 + (rh(v) - v.r0) * smooth((tau - v.D0) / v.R);
@@ -74,6 +168,8 @@ export function rateAt(v, t) {
 }
 
 export function posAt(v, t) {
+  if (v.follow) return v.p0 + v.follow.k * (posAt(v.follow.v, t) - v.follow.at);
+  if (v.G && t > v.G.t0) return v.G.p0 + eased(rh(v), v.G.r1, v.G.R, t - v.G.t0);
   let tau = t - v.Ts;
   if (tau <= v.D0) return v.p0 + v.r0 * tau;
   const p1 = v.p0 + v.r0 * v.D0;
@@ -86,6 +182,14 @@ export function posAt(v, t) {
 }
 
 export function timeAtPos(v, p) {
+  if (v.follow) return timeAtPos(v.follow.v, v.follow.at + (p - v.p0) / v.follow.k);
+  if (v.G && p > v.G.p0) {
+    const { t0, R, r1 } = v.G, pe = posAt(v, t0 + R);
+    if (p >= pe) return t0 + R + (p - pe) / r1;
+    let lo = t0, hi = t0 + R;
+    for (let i = 0; i < 40; i++) { const mid = (lo + hi) / 2; if (posAt(v, mid) < p) lo = mid; else hi = mid; }
+    return (lo + hi) / 2;
+  }
   const p1 = v.p0 + v.r0 * v.D0;
   if (p <= p1) return v.Ts + (p - v.p0) / v.r0;
   const p2 = p1 + (v.r0 + rh(v)) / 2 * v.R;
@@ -95,36 +199,82 @@ export function timeAtPos(v, p) {
   return (lo + hi) / 2;
 }
 
+// Sets voice v to reach speed s.rateA by song position `at`, easing over s.beats of its beats, or
+// over what it has played on its own if that's less. False if there isn't even a bar to do it in.
+function glide(v, at, s) {
+  const r0 = rh(v), beat = 60 / v.track.bpm, free = at - posAt(v, v.Ts + v.D0 + v.R);
+  if (!s.beats) return free > 0;
+  const span = Math.min(s.beats * beat, free);
+  if (span < 4 * beat) return false;
+  v.G = { t0: timeAtPos(v, at - span), p0: at - span, R: 2 * span / (r0 + s.rateA), r1: s.rateA };
+  return true;
+}
+
 // tracks: songs in play order; trans[i] joins tracks[i] -> tracks[i+1].
 // With mixOn false the songs play back to back with no transitions.
-export function buildTimeline(tracks, trans, { mixOn = true } = {}) {
+// layers: what Deck 3 plays on top (see layerVoice), as { ...layer, track }. They come last in the list.
+export function buildTimeline(tracks, trans, { mixOn = true, sync = false, layers = [] } = {}) {
   const voices = [];
   for (let i = 0; i < tracks.length; i++) {
     const T = tracks[i];
     const rho = rhoOf(T);
     if (i === 0) {
-      voices.push({ track: T, Ts: 0, p0: 0, r0: rho, rho, D0: 0, R: 0, in: null, out: null, end: null });
+      voices.push({ track: T, stems: T.stems, Ts: 0, p0: 0, r0: rho, rho, D0: 0, R: 0, in: null, out: null, end: null });
       continue;
     }
     const A = voices[i - 1];
     const tr = trans[i - 1];
     if (!mixOn || !tr) {
       const start = timeAtPos(A, A.track.duration);
-      voices.push({ track: T, Ts: start, p0: 0, r0: rho, rho, D0: 0, R: 0, in: null, out: null, end: null });
+      voices.push({ track: T, stems: T.stems, Ts: start, p0: 0, r0: rho, rho, D0: 0, R: 0, in: null, out: null, end: null });
       continue;
     }
-    let start = timeAtPos(A, tr.aOut);
-    start = Math.max(start, A.Ts + A.D0 + 0.5);
-    const rateA = rateAt(A, start);
-    const tm = transitionTiming(A.track, T, tr, rateA);
-    const seg = { start, dur: tm.D, tr, curves: resolveCurves(tr), fx: effectOf(tr), loop: tm.matched ? loopOf(tr) : null, beat: tm.beat, rateA, matched: tm.matched };
+    let tm = sync ? transitionTiming(A.track, T, tr, rhoOf(A.track), true) : null, start, rateA;
+    if (tm?.sync && glide(A, tm.aOut, tm.sync)) { start = timeAtPos(A, tm.aOut); rateA = tm.sync.rateA; }
+    else {
+      start = Math.max(timeAtPos(A, tr.aOut), A.Ts + A.D0 + 0.5);
+      rateA = rateAt(A, start);
+      tm = transitionTiming(A.track, T, tr, rateA);
+    }
+    const seg = { start, dur: tm.D, tr, curves: resolveCurves(tr), fx: effectOf(tr), loop: tm.matched ? loopOf(tr) : null, beat: tm.beat, rateA, matched: tm.matched, sync: !!tm.sync };
+    if (seg.loop) seg.loopKey = loopKeyOf(A.track, T, tr, seg.curves);
     A.out = seg;
     A.end = start + tm.D;
-    voices.push({ track: T, Ts: start, p0: tr.bIn, r0: tm.r, rho, D0: tm.D, R: tm.R, in: seg, out: null, end: null });
+    // A window that opens before B's file does: B starts later.
+    const bIn = tr.bIn + (tm.dB || 0), wait = tr.bIn < 0 ? Math.min(tm.D, Math.max(0, -bIn / tm.r)) : 0;
+    voices.push({ track: T, stems: T.stems, Ts: start + wait, p0: Math.max(0, bIn), r0: tm.r, rho, D0: tm.D - wait, R: tm.R, in: seg, out: null, end: null });
   }
   for (const v of voices) {
     const bufEnd = timeAtPos(v, v.track.duration);
     v.end = v.end == null ? bufEnd : Math.min(v.end, bufEnd);
   }
-  return voices;
+  return [...voices, ...layers.map(l => layerVoice(l, voices)).filter(Boolean)];
+}
+
+// ---------- Deck 3 ----------
+// A part of any song played on top of the mix, locked beat for beat to the song it sits on:
+// { id, t: track id, host: track id of the song under it, at: song position in the host, from: where in
+//   its own song it starts, beats: length in host beats, gain, fade: beats, stems: {drums: 0 or 1, ...} }.
+// It follows the host's every tempo change, so it stays locked through Beat sync.
+export function layerMatch(host, T) {
+  if (!gridOk(host) || !gridOk(T)) return { ok: false, why: `${(gridOk(host) ? T : host).name} has no clear beat grid` };
+  const { r } = pickRate(host.bpm, T.bpm), gap = r * rhoOf(host) - 1;
+  return Math.abs(gap) > MAX_TEMPO ? { ok: false, why: `tempos are ${Math.round(Math.abs(gap) * 100)}% apart` } : { ok: true, k: r, gap };
+}
+export function layerVoice(l, voices) {
+  const i = voices.findIndex(v => v.track.id === l.host), H = voices[i];
+  if (!H || !l.track) return null;
+  const m = layerMatch(H.track, l.track);
+  if (!m.ok) return null;
+  const beat = 60 / H.track.bpm, Ts = timeAtPos(H, l.at), next = voices[i + 1];
+  // Past the host's end it only stays locked if Beat sync tied the next song to the host.
+  const lim = H.out ? (H.out.sync ? next?.G?.t0 ?? next?.end ?? H.end : H.end) : H.end;
+  const end = Math.min(timeAtPos(H, l.at + l.beats * beat), timeAtPos(H, l.at + (l.track.duration - l.from) / m.k), lim), dur = end - Ts;
+  if (!(dur > 0.2) || Ts < H.Ts - 1e-6) return null;
+  const g = Math.max(0, Math.min(1, l.gain ?? 0.8)), f = Math.min(0.45, Math.max(0.004, (l.fade ?? 1) * beat) / dur);
+  const curves = stockCurves({}), dA = hasPulse(H.track) && hasPulse(l.track) ? pulseAt(l.track, l.from) - pulseAt(H.track, l.at) * m.k : 0;
+  curves.vol = { a: [{ t: 0, v: g }, { t: 1, v: g }], b: [{ t: 0, v: 0 }, { t: f, v: g }, { t: 1 - f, v: g }, { t: 1, v: 0 }] };
+  for (const [k, p] of Object.entries(STEM_PARAM)) { const v = l.stems?.[k] ?? 1; curves[p] = { a: curves[p].a, b: [{ t: 0, v }, { t: 1, v }] }; }
+  return { track: l.track, Ts, p0: Math.max(0, l.from + dA), r0: m.k * rateAt(H, Ts), rho: 1, D0: dur, R: 0, follow: { v: H, k: m.k, at: posAt(H, Ts) },
+    in: { start: Ts, dur, curves, beat }, out: null, end, layer: l };
 }

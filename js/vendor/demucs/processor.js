@@ -2,8 +2,8 @@
  * Demucs audio processor - Core separation logic
  */
 
-import { CONSTANTS } from './demucs-constants.js';
-import { stft, istft, reflectPad } from './demucs-fft.js';
+import { CONSTANTS } from './constants.js';
+import { stft, istft, reflectPad } from './fft.js';
 
 const { SAMPLE_RATE, FFT_SIZE, HOP_SIZE, TRAINING_SAMPLES, MODEL_SPEC_BINS, MODEL_SPEC_FRAMES, SEGMENT_OVERLAP, TRACKS } = CONSTANTS;
 

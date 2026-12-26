@@ -1,7 +1,7 @@
 // Offline analysis of a decoded song: 3-band waveform peaks, tempo and beat grid, grid
 // confidence, per-bar energy and timbre, phrase boundaries, loudness (LUFS) and key.
 export const PEAK_RATE = 100;   // waveform buckets per second
-export const ANALYSIS_VERSION = 3;
+export const ANALYSIS_VERSION = 2;
 export const GRID_OK = 0.5;     // below this a track has no usable beat grid
 const ONSET_RATE = 200;         // onset frames per second (5 ms)
 
@@ -77,14 +77,13 @@ export function regrid(T) {
   const bands = { low: dq(T.peaks.low), mid: dq(T.peaks.mid), high: dq(T.peaks.high) };
   Object.assign(T, barFeatures(bands, 1, null, T.bpm, T.firstBeat, T.duration));
   T.gridConfidence = Math.max(T.gridConfidence ?? 0, GRID_OK); // a hand-fixed grid counts as trusted
-  T.gridFixed = true;
   return T;
 }
 const dq = arr => Float32Array.from(arr, x => Math.pow(x / 255, 1 / 0.75));
 
 // How steady and clear the beat grid is, 0..1. Splits the song into 8 s pieces and checks that
 // each piece's strongest beat phase sits on the global grid, weighted by how pulsed the onsets are.
-function gridConfidence(s, bpm, firstBeat) {
+export function gridConfidence(s, bpm, firstBeat) {
   if (!s || !s.length) return 0;
   const P = 60 * ONSET_RATE / bpm;
   const phi0 = firstBeat * ONSET_RATE;
@@ -112,9 +111,7 @@ function gridConfidence(s, bpm, firstBeat) {
   }
   if (!total) return 0;
   const clarity = (onBeat / Math.max(1, nOn)) / meanAll; // ~1 for no pulse, 3+ for a clear kick
-  // A steady grid with a modest pulse (percussion under busy vocals and strings, as in a lot of
-  // film and pop music) is still a usable grid; steadiness is what really matters.
-  const pulse = Math.max(0, Math.min(1, (clarity - 1.1) / 0.5));
+  const pulse = Math.max(0, Math.min(1, (clarity - 1.15) / 1.2));
   return Math.round((good / total) * pulse * 100) / 100;
 }
 
@@ -223,11 +220,13 @@ export async function detectKey(buffer) {
   return keyFromSamples(x, SR);
 }
 
-export function keyFromSamples(x, SR) {
+// How much each of the 12 notes sounds, or null if it is silent.
+export function chromaOf(x, SR) {
   const N = 4096, hop = 4096;
   const win = new Float32Array(N);
   for (let i = 0; i < N; i++) win[i] = 0.5 - 0.5 * Math.cos(2 * Math.PI * i / N);
   const chroma = new Float64Array(12);
+  let any = false;
   const binPc = new Int8Array(N / 2).fill(-1);
   const binW = new Float32Array(N / 2);
   for (let k = 1; k < N / 2; k++) {
@@ -250,8 +249,20 @@ export function keyFromSamples(x, SR) {
       frame[binPc[k]] += m; tot += m;
     }
     if (tot < 1e-6) continue;
+    any = true;
     for (let c = 0; c < 12; c++) chroma[c] += Math.sqrt(frame[c] / tot); // compress so loud frames don't dominate
   }
+  return any ? chroma : null;
+}
+
+// How much better the notes fit a major key than a minor one.
+export function majorMinor(chroma) {
+  const best = prof => Math.max(...NAMES.map((_, k) => corr(chroma, i => prof[(i - k + 12) % 12])));
+  return best(MAJOR) - best(MINOR);
+}
+
+export function keyFromSamples(x, SR) {
+  const chroma = chromaOf(x, SR) || new Float64Array(12);
   let best = null;
   for (let tonic = 0; tonic < 12; tonic++) {
     for (const [mode, prof] of [['major', MAJOR], ['minor', MINOR]]) {
@@ -299,7 +310,7 @@ export function fft(re, im) {
   }
 }
 
-function detectTempo(eLow, eAll, frames) {
+export function detectTempo(eLow, eAll, frames) {
   let mL = 1e-12, mA = 1e-12;
   for (let i = 0; i < frames; i++) { mL = Math.max(mL, eLow[i]); mA = Math.max(mA, eAll[i]); }
   const cL = 1000 / mL, cA = 1000 / mA;
@@ -342,29 +353,18 @@ function detectTempo(eLow, eAll, frames) {
     for (let i = 0; i + lag < limit; i++) sum += st[i] * st[i + lag];
     ac[lag] = sum;
   }
-  // Tempo candidates: the strongest autocorrelation peaks (with a soft prior around 122 BPM),
-  // plus their half, double, 2/3 and 3/2 relatives, each refined by a comb over the whole song.
-  // The winner is the one whose grid the song keeps to best (gridConfidence), not just the
-  // loudest peak: songs with busy percussion (tabla, dhol, shakers) often have a stronger
-  // peak at a subdivision than at the beat.
-  const peaks = [];
+  let best = minLag, bestScore = -Infinity;
   for (let lag = minLag; lag <= maxLag; lag++) {
-    if (ac[lag] >= ac[lag - 1] && ac[lag] >= ac[lag + 1]) {
-      const bpm = 60 * ONSET_RATE / lag, z = Math.log2(bpm / 122) / 0.9;
-      peaks.push({ lag, score: ac[lag] * Math.exp(-0.5 * z * z) });
-    }
+    const bpm = 60 * ONSET_RATE / lag;
+    const z = Math.log2(bpm / 122) / 0.9;
+    const score = ac[lag] * Math.exp(-0.5 * z * z);
+    if (score > bestScore) { bestScore = score; best = lag; }
   }
-  peaks.sort((x, y) => y.score - x.score);
-  const refine = L => {
-    const a = ac[L - 1], b = ac[L], c = ac[L + 1], den = a - 2 * b + c;
-    return L + (den < 0 ? Math.max(-0.5, Math.min(0.5, 0.5 * (a - c) / den)) : 0);
-  };
-  const seeds = new Set();
-  for (const pk of peaks.slice(0, 5)) {
-    const b0 = 60 * ONSET_RATE / refine(pk.lag);
-    for (const k of [1, 2, 0.5, 1.5, 2 / 3]) { const v = b0 * k; if (v >= 70 && v <= 190) seeds.add(Math.round(v * 10) / 10); }
-  }
-  if (!seeds.size) seeds.add(120);
+  const a = ac[best - 1], b = ac[best], c = ac[best + 1];
+  const denom = a - 2 * b + c;
+  // Parabolic peak refinement, only for a real peak and never more than half a frame.
+  const lag = best + (denom < 0 ? Math.max(-0.5, Math.min(0.5, 0.5 * (a - c) / denom)) : 0);
+  let bpm0 = Math.max(60, Math.min(200, 60 * ONSET_RATE / lag));
 
   // Fine: comb over the whole song, pick tempo whose beats line up best.
   const comb = (bpm) => {
@@ -378,24 +378,12 @@ function detectTempo(eLow, eAll, frames) {
     }
     return { val: bestVal, phi: bestPhi, P };
   };
-  const fine = b0 => {
-    let bb = b0, bc = comb(b0);
-    for (let x = b0 * 0.985; x <= b0 * 1.015; x += 0.1) { const r = comb(x); if (r.val > bc.val) { bc = r; bb = x; } }
-    const c0 = bb;
-    for (let x = c0 - 0.1; x <= c0 + 0.1; x += 0.02) { const r = comb(x); if (r.val > bc.val) { bc = r; bb = x; } }
-    return { bpm: bb, phi: bc.phi };
-  };
-  const top = peaks.length ? 60 * ONSET_RATE / refine(peaks[0].lag) : 120;
-  let pick = null;
-  for (const b0 of seeds) {
-    const f = fine(b0);
-    const conf = gridConfidence(s, f.bpm, f.phi / ONSET_RATE);
-    // a mild preference for the strongest peak and for the usual 85-150 BPM range
-    const prior = (Math.abs(Math.log2(f.bpm / top)) < 0.02 ? 0.04 : 0) + (f.bpm >= 85 && f.bpm <= 150 ? 0.03 : 0);
-    const score = conf + prior;
-    if (!pick || score > pick.score + 1e-9) pick = { ...f, score, conf };
+  let bestBpm = bpm0, bestC = comb(bpm0);
+  for (let bpm = bpm0 * 0.98; bpm <= bpm0 * 1.02; bpm += 0.02) {
+    const r = comb(bpm);
+    if (r.val > bestC.val) { bestC = r; bestBpm = bpm; }
   }
-  let bpm = pick.bpm;
+  let bpm = bestBpm;
   const rounded = Math.round(bpm);
   if (Math.abs(bpm - rounded) < 0.12) bpm = rounded;
   else bpm = Math.round(bpm * 100) / 100;

@@ -81,3 +81,56 @@ export function wsolaReplay(channels, sr, offset, plan, outDur) {
   }
   return out;
 }
+
+// Changes pitch over time without changing speed: semis(t) is the shift in semitones at time t.
+// Each grain is read faster or slower, around the same moment of the sound, and lined up with
+// the grain before it as in wsola(). plan records the grains, so stems can be given the same ones.
+export function pitchGlide(channels, sr, semis, plan = null) {
+  const N = 2048 * Math.max(1, Math.round(sr / 44100)), H = N / 2, TOL = Math.round(0.01 * sr), D = 4;
+  const len = channels[0].length, m0 = channels[0], m1 = channels[1] || m0;
+  const at = p => { const i = Math.round(p); return i < 0 || i >= len ? 0 : m0[i] + m1[i]; };
+  const grains = plan || [];
+  let prev = null, fp = 1;
+  for (let g = -H; g < len; g += H) {
+    const f = Math.pow(2, semis(Math.max(0, Math.min(len, g + H)) / sr) / 12);
+    const ideal = g + H - f * H;
+    let best = ideal;
+    if (prev != null) {
+      const next = prev + H * fp;                         // natural continuation of the previous grain
+      const score = (c, step) => { let s = 0; for (let i = 0; i < H; i += step) s += at(c + i * f) * at(next + i * fp); return s; };
+      const cs = [];
+      let bs = -Infinity, bd = Infinity;
+      for (let o = -TOL; o <= TOL; o += D) { const v = score(ideal + o, D); cs.push([o, v]); if (v > bs) bs = v; }
+      const good = bs > 0 ? bs * 0.92 : bs;               // of the near-best, the one that moves the timing least
+      for (const [o, v] of cs) if (v >= good && Math.abs(o) < bd) { bd = Math.abs(o); best = ideal + o; }
+      const c0 = best;
+      bs = -Infinity;
+      for (let o = 1 - D; o < D; o++) { const v = score(c0 + o, 2); if (v > bs) { bs = v; best = c0 + o; } }
+    }
+    grains.push(g, best, f);
+    prev = best; fp = f;
+  }
+  return pitchReplay(channels, sr, grains);
+}
+export function pitchReplay(channels, sr, plan) {
+  const N = 2048 * Math.max(1, Math.round(sr / 44100));
+  const win = new Float32Array(N);
+  for (let i = 0; i < N; i++) win[i] = Math.sin(Math.PI * i / N) ** 2;
+  return channels.map(x => {
+    const n = x.length, y = new Float32Array(n), X = i => (i < 0 || i >= n ? 0 : x[i]);
+    for (let q = 0; q < plan.length; q += 3) {
+      const g = plan[q], src = plan[q + 1], f = plan[q + 2];
+      for (let i = Math.max(0, -g), e = Math.min(N, n - g); i < e; i++) {
+        const p = src + i * f, k = Math.floor(p), u = p - k;
+        let v;
+        if (u < 1e-6) v = X(k);
+        else { // cubic interpolation
+          const a = X(k - 1), b = X(k), c = X(k + 1), d = X(k + 2);
+          v = b + 0.5 * u * (c - a + u * (2 * a - 5 * b + 4 * c - d + u * (3 * (b - c) + d - a)));
+        }
+        y[g + i] += v * win[i];
+      }
+    }
+    return y;
+  });
+}

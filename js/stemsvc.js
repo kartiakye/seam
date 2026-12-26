@@ -58,6 +58,37 @@ export class StemService {
     return p;
   }
 
+  // The song without the stems in `off`, for samples [s0, s1): two channels as long as the song, silent
+  // outside that range. Made a few seconds at a time, so four whole stems are never in memory at once.
+  async without(id, buf, off, s0 = 0, s1 = buf.length, onProgress = null) {
+    const sr = buf.sampleRate, out = [new Float32Array(buf.length), new Float32Array(buf.length)], on = STEMS.filter(k => !off.includes(k));
+    const chans = [buf.getChannelData(0), buf.getChannelData(buf.numberOfChannels > 1 ? 1 : 0)];
+    s0 = Math.max(0, Math.floor(s0)); s1 = Math.min(buf.length, Math.ceil(s1));
+    let ai = !!this.ai?.has(id);
+    for (let a = s0; on.length && a < s1;) {
+      const b = Math.min(s1, a + Math.round(10 * sr));
+      let st;
+      if (ai) {
+        try { st = await this.ai.region(id, a, b, sr); } catch (e) { console.warn('AI stems unavailable, using the quick split', e); ai = false; continue; }
+        // With the rest on, what's left is the song minus what is off; without it, the sum of what is on.
+        const rest = on.includes('other'), parts = (rest ? off : on).map(k => st[k]), sign = rest ? -1 : 1;
+        for (const [c, side] of [[0, 'L'], [1, 'R']]) {
+          const y = out[c];
+          if (rest) y.set(chans[c].subarray(a, b), a);
+          for (const p of parts) { const x = p[side]; for (let i = 0; i < x.length; i++) y[a + i] += sign * x[i]; }
+        }
+      } else {
+        const sl = regionSlice(chans, sr, a, b);
+        st = await this.run({ L: sl.L, R: sl.R, sr, offset: sl.offset, s0: a, s1: b });
+        for (const k of on) for (const [c, side] of [[0, 'L'], [1, 'R']]) { const x = st[k][side], y = out[c]; for (let i = 0; i < x.length; i++) y[a + i] += x[i]; }
+      }
+      a = b;
+      onProgress?.((a - s0) / (s1 - s0));
+      await new Promise(r => setTimeout(r, 0));
+    }
+    return out;
+  }
+
   // Forget cached regions of a song (its AI stems just became ready).
   drop(id) { for (const k of [...this.cache.keys()]) if (k.split('|')[1] === String(id)) this.cache.delete(k); }
 
