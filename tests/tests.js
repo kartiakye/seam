@@ -918,59 +918,69 @@ await test('AI stems: a stored split resamples to the playing rate, and its peak
   return { ok, detail: `48 kHz region error ${err.toFixed(4)}; peaks: vocals ${mean(peaks.vocals).toFixed(0)}, other ${mean(peaks.other).toFixed(0)}, drums ${mean(peaks.drums)}` };
 });
 
-await test('Catalogue: finds songs by file name, ranks ideas by sound, tempo and key, and stays out of the way when absent', async () => {
-  const { Catalogue, loadCatalogue } = await import('../js/catalogue.js');
-  const row = (t, a, bpm, key, e = 0, m = 0, grid = 1) => [t, a, bpm, grid, key, e, m, ''];
-  const songs = [row('Night Drive', 'Ada, Bo', 124, '8A'), row('Night Drive', 'Other', 90, '2B'), row('Close Friend', 'Cy', 125, '8A'),
-    row('Far Off', 'Di', 125, '8A'), row('Too Fast', 'Ed', 165, '8A'), row('Bigger', 'Fi', 124, '9A', 1.2), row('夜に駆ける', 'YOASOBI', 130, '8A')];
-  const v = [[127, 0], [0, 127], [120, 40], [0, 127], [120, 40], [115, 50], [0, 127]].flat();
-  const c = new Catalogue({ v: 1, dims: 2, songs, sound: btoa(String.fromCharCode(...Int8Array.from(v).map(x => x))) });
-  const f = n => c.find(n)?.i ?? null;
-  const found = [f('01 Ada - Night Drive (Official Audio)'), f('Night Drive - Other'), f('Night Drive'), f('Ada - Night Drive (Remix)'), f('Close Friend'), f('YOASOBI - 夜に駆ける'), f('Unknown')];
-  const A = { name: 'Ada - Night Drive', bpm: 124, gridConfidence: 1, key: { camelot: '8A' } };
-  const keep = c.ideas(A).list.map(o => o.s.title), lift = c.ideas(A, { dir: 'lift' }).list.map(o => o.s.title);
-  const none = await loadCatalogue('./no-such-file.json');
-  const order = smartReorder([{ name: 'Ada - Night Drive', bpm: 124, id: 1 }, { name: 'Di - Far Off', bpm: 124, id: 2 }, { name: 'Cy - Close Friend', bpm: 124, id: 3 }], (x, y) => c.pair(x, y)?.sound ?? null).map(t => t.id);
-  return {
-    ok: JSON.stringify(found) === '[0,1,null,null,2,6,null]' && keep[0] === 'Close Friend' && keep.indexOf('Too Fast') > keep.indexOf('Bigger') && lift.join() === 'Bigger' && none === null && order.join() === '1,3,2',
-    detail: `found ${JSON.stringify(found)}; ideas ${keep.join(', ')}; lift ${lift.join(', ')}; order ${order}`,
+// A stand-in for the ideas server. (Its matching is tested in the recommender: ideas-server/test.py.)
+async function withServer(answer, fn) {
+  const real = window.fetch, asked = [];
+  window.fetch = async (url, opt = {}) => {
+    if (!String(url).startsWith('test:')) return real(url, opt);
+    const q = new URLSearchParams(String(url).split('?')[1]), body = typeof opt.body === 'string' ? JSON.parse(opt.body) : opt.body;
+    asked.push({ what: q.get('do') || 'hello', q, body });
+    const r = answer(q.get('do') || 'hello', body);
+    if (r === 'down') throw new TypeError('Failed to fetch');
+    return new Response(JSON.stringify(r), { status: r.status || 200 });
   };
-});
-
-await test('Heard songs: a song outside the catalogue is matched by its sound, and is suggested from the library', async () => {
+  try { return await fn(asked); } finally { window.fetch = real; }
+}
+await test('Ideas: asks the server about each song once, sends no audio, and gives back your own songs', async () => {
   const { Catalogue } = await import('../js/catalogue.js');
-  const row = (t, bpm, v) => ({ r: [t, 'X ' + t, bpm, 1, '8A', 0, 0, ''], v });
-  const rows = [row('Alike', 124, [100, 78]), row('Unlike', 124, [0, 127]), row('Itself', 124, [127, 0])];
-  const c = new Catalogue({ v: 1, id: 'c1', dims: 2, songs: rows.map(x => x.r), sound: btoa(String.fromCharCode(...rows.flatMap(x => x.v))) });
-  const T = (id, name, x, bpm = 124) => ({ id, name, bpm, gridConfidence: 1, key: { camelot: '8A' }, ear: { id: 'e1', x } });
-  const A = T('a', 'my recording', [1, 0]), B = T('b', 'another one', [0.94, 0.34], 125), N = { ...T('n', 'new'), ear: undefined };
-  const before = c.entry(A);
-  const wrong = c.useEar({ id: 'e1', catalogue: 'other' }), right = c.useEar({ id: 'e1', catalogue: 'c1', read: x => ({ vec: x, energy: 0, mood: 0 }) });
-  const r = c.ideas(A, { skip: [A], library: [A, B, N] }), titles = r.list.map(o => o.s.title);
-  const mine = r.list.find(o => o.own);
-  return {
-    ok: before === null && !wrong && right && r.heard && titles.join() === 'another one,Alike,Unlike' && mine.own === B && c.unheard(N) && !c.unheard(A) && Math.abs(c.pair(A, B).sound - 0.83 * 0.94) < 1e-6,
-    detail: `ideas ${titles.join(', ')}; pair ${c.pair(A, B).sound.toFixed(3)}`,
-  };
+  const T = (id, name, ear) => ({ id, name, bpm: 124, gridConfidence: 1, key: { camelot: '8A' }, ear });
+  const A = T('a', 'Ada - Night Drive'), B = T('b', 'my recording', { id: 'e1', x: new Float32Array([1, 0.5]) }), C = T('c', 'unknown');
+  return withServer((what, m) => (what === 'hello' ? { id: 'c1', ear: 'e1', songs: 9 }
+    : what === 'know' ? { songs: m.songs.map(s => (s.name === 'unknown' ? null : { heard: !!s.heard, energy: 1 })), sound: m.pairs && [[1, 0.4], [0.4, 1]] }
+    : { known: true, heard: false, list: [{ title: 'my recording', own: 1 }, { title: 'Far Off', own: null }] }), async asked => {
+    const c = new Catalogue('test:'), early = c.unheard(C);
+    await c.connect();
+    const news = await c.learn([A, B, C, A]), again = await c.learn([A, B, C]);
+    const sound = (await c.sounds([A, B]))(A, B), r = await c.ideas(A, { skip: [A], library: [A, B, C] });
+    const sent = asked.find(x => x.what === 'know').body.songs;
+    const back = [...new Float32Array(Uint8Array.from(atob(sent[1].heard), x => x.charCodeAt(0)).buffer)];
+    return {
+      ok: !early && news && !again && asked.length === 4 && sent.length === 3 && !sent[0].heard && back.join() === '1,0.5' && c.entry(A).energy === 1 && c.entry(B).heard
+        && c.unheard(C) && !c.unheard(A) && !c.unheard(B) && sound === 0.4 && r.list[0].own === B && r.list[1].own === null && asked[3].body.after === 0,
+      detail: asked.map(x => x.what).join(', '),
+    };
+  });
 });
 
-await test('Ear: resampling keeps a tone and drops what is too high; the network runs in its worker', async () => {
-  const { resample, loadEar, Listener } = await import('../js/ear.js');
+await test('Ideas: a server that is down or updated is noticed, and Seam carries on', async () => {
+  const { Catalogue, serverUrl } = await import('../js/catalogue.js');
+  let id = 'c1', down = false;
+  return withServer(what => (down ? 'down' : what === 'hello' ? { id, ear: 'e' + id } : { songs: [{ heard: false, energy: 0 }] }), async () => {
+    const c = new Catalogue('test:'), A = { id: 'a', name: 'x', bpm: 120 };
+    await c.connect(); await c.learn([A]);
+    const knew = !!c.entry(A);
+    down = true;
+    let failed = false;
+    try { await c.ideas(A); } catch (e) { failed = !c.up; }
+    down = false; id = 'c2';
+    await c.connect();
+    return { ok: knew && failed && c.up && !c.entry(A) && c.ear === 'ec2' && serverUrl('localhost').startsWith('http://127.0.0.1'), detail: `down noticed: ${failed}; asks again after an update: ${!c.entry(A)}` };
+  });
+});
+
+await test('Ear: resampling keeps a tone and drops what is too high; the sound is measured in its worker', async () => {
+  const { resample, Listener } = await import('../js/ear.js');
   const tone = (f, sr, s = 1) => Float32Array.from({ length: sr * s }, (_, i) => 0.5 * Math.sin(2 * Math.PI * f * i / sr));
   const y = resample(tone(1000, 44100), 44100, 24000), z = resample(tone(15000, 44100), 44100, 24000);
   let err = 0, alias = 0;
   for (let i = 200; i < 23000; i++) { err = Math.max(err, Math.abs(y[i] - 0.5 * Math.sin(2 * Math.PI * 1000 * i / 24000))); alias = Math.max(alias, Math.abs(z[i])); }
-  const ear = await loadEar();
-  let heard = 'no ear.json here', ok = true;
-  if (ear) {
-    const sr = 44100, buf = new AudioBuffer({ length: sr * 12, numberOfChannels: 2, sampleRate: sr });
-    for (const c of [0, 1]) buf.copyToChannel(tone(220 * (c + 1), sr, 12), c);
-    const l = new Listener(ear), t = performance.now(), x = await l.listen(buf), p = ear.read(x);
-    l.stop();
-    ok = x.every(Number.isFinite) && Math.abs(Math.hypot(...p.vec) - 1) < 1e-5 && Number.isFinite(p.energy + p.mood);
-    heard = `${x.length} numbers in ${Math.round(performance.now() - t)} ms`;
-  }
-  return { ok: ok && err < 1e-3 && alias < 1e-3, detail: `tone error ${err.toExponential(1)}, alias ${alias.toExponential(1)}; ${heard}` };
+  const sr = 44100, buf = new AudioBuffer({ length: sr * 12, numberOfChannels: 2, sampleRate: sr });
+  for (const c of [0, 1]) buf.copyToChannel(tone(1000, sr, 12), c);
+  const l = new Listener(), t = performance.now(), { m, major } = await l.listen(buf), ms = performance.now() - t;
+  l.stop();
+  const at = Array.from({ length: 64 }, (_, b) => m[b * 248 + 100]), top = at.indexOf(Math.max(...at));
+  const mel = f => 2595 * Math.log10(1 + f / 700), want = Math.round((mel(1000) - mel(30)) / (mel(11000) - mel(30)) * 65) - 1;
+  return { ok: err < 1e-3 && alias < 1e-3 && m.length === 2 * 64 * 248 && Math.abs(top - want) <= 1 && Number.isFinite(major), detail: `tone error ${err.toExponential(1)}, alias ${alias.toExponential(1)}; 1 kHz lands in band ${top} (${want}); ${Math.round(ms)} ms` };
 });
 
 // ---------- tempo while playing ----------
