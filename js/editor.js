@@ -608,7 +608,7 @@ export class Editor {
     this.setCue(side, side === 'a' ? time - D * this.ra - (this.aS - this.tr.aOut) : time - D * r);
   }
 
-  loopInfo(m = this) { return m.timing.matched && m.tr ? loopOf(m.tr) : null; }
+  loopInfo(m = this) { return m === this.live ? m.vA.out?.loop : m.timing.matched && m.tr ? loopOf(m.tr) : null; }
   drawLoop(m) {
     const loop = this.loopInfo(m);
     if (!loop) return;
@@ -616,6 +616,7 @@ export class Editor {
     let first = true;
     for (const [a, b, L] of loopPlan(loop, D / beat)) {
       if (L === Infinity) continue;
+      if (loop.plan) first = true;                          // tapped in live: each change of length shows
       const box = [this.x(a * beat), this.x(Math.min(b, a + L) * beat)];
       if (first) {
         g.fillStyle = 'rgba(95,224,160,0.16)'; g.fillRect(box[0], top, box[1] - box[0], h);

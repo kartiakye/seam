@@ -6,7 +6,7 @@ import {
   PRESETS, INGREDIENTS, ING_KEYS, PARAMS, matchPreset, transitionLabel, hasCustomCurves, hasGap, gapName,
   applyPreset, setStyle, cloneTr, validateTransition, migrateTransition, loopOf, setLoop, effectOf, effectKey, LOOP_LENGTHS, beatsLabel,
 } from './curves.js';
-import { buildTimeline, transitionTiming, beatMatchable, gridOk, RAMP_BEATS, MAX_TEMPO, rhoOf, syncMatch, keyShift, pickRate, posAt, timeAtPos, syncRatios, EASES, layerVoice, keepPlace } from './timeline.js';
+import { buildTimeline, transitionTiming, beatMatchable, gridOk, RAMP_BEATS, MAX_TEMPO, rhoOf, syncMatch, keyShift, pickRate, posAt, timeAtPos, syncRatios, EASES, layerVoice, keepPlace, heardPos, unlooped } from './timeline.js';
 import { autoTransition, smartReorder, lowToHigh, energyOf, energyLevel, camelotOf, PLACEMENT_V } from './auto.js';
 import { DrumBeats } from './drumbeats.js';
 import { STEMS, STEM_LABELS } from './stems.js';
@@ -174,7 +174,7 @@ function playLayers() {
   if (engine.riding && !S.play.shuffled) { retime(); return; }   // a new tempo is on its way: this goes with it
   const songs = S.play.voices.filter(v => !v.layer);
   for (const v of songs) v.stems = v.track.stems;
-  if (engine.looping) { toast('You\'ll hear that once you leave the loop.'); S.layersLate = true; return; }
+  if (engine.looping && !engine.looping.inMix) { toast('You\'ll hear that once you leave the loop.'); S.layersLate = true; return; }
   S.play.voices = [...songs, ...layerList().map(l => layerVoice(l, songs)).filter(Boolean)];
   engine.swap(S.play.voices, splitStatus).catch(e => console.warn(e));
 }
@@ -1171,7 +1171,7 @@ function markTime(voices) {
 // Go to mix time t while playing, and leave the marker there for the next Play.
 async function seekMix(t) {
   if (S.play?.kind !== 'mix') return;
-  const { voices, shuffled } = S.play, vs = voices.filter(v => !v.layer);
+  const { shuffled } = S.play, voices = S.play.voices.map(unlooped), vs = voices.filter(v => !v.layer);
   t = Math.max(0, t);
   startMix(t, voices, shuffled);
   if (shuffled || vs.length < 2) return;
@@ -1220,7 +1220,7 @@ function stopAll() {
   if (wasLib) { if (S.lib) S.lib.status = ''; renderLibrary(); }
   $('#playBtn').textContent = '▶ Play';
   $('#nowPlaying').textContent = '';
-  S.loopIn = null;
+  S.loopIn = null; S.layersLate = S.tempoLate = false;
   editor.follow([], null);
   renderLoopBar();
 }
@@ -1254,6 +1254,8 @@ function frame() {
     }
     return;
   }
+  // What you changed during a loop is heard once it's over.
+  if ((S.tempoLate || S.layersLate) && !engine.looping) { const t = S.tempoLate; S.layersLate = S.tempoLate = false; if (t) retime(); else playLayers(); }
   editor.follow(S.play.voices, now);
   renderLoopBar();
   $('#nowPlaying').textContent = S.play.voices.filter(v => now >= v.Ts && now < v.end).map(v => v.track.name).join('  ⇄  ');
@@ -1261,13 +1263,14 @@ function frame() {
 requestAnimationFrame(frame);
 
 // ---------- live loops ----------
-// While the mix plays: loop the song that's on, any length, and move or resize it as it goes round.
+// While the mix plays: loop the song that's on, any length, and move or resize it as it goes round. During a
+// transition it's the outgoing song, and the next one keeps coming in.
 let loopBarKey = '';
 function renderLoopBar() {
   const el = $('#loopbar'), live = S.play?.kind === 'mix' && editor.live;
   el.hidden = !live;
   if (!live) { loopBarKey = ''; return; }
-  const L = engine.looping, v = live.vA, alone = !S.play.voices.some(o => o !== v && live.now >= o.Ts - 0.5 && live.now < o.end), ok = !!L || alone;
+  const L = engine.looping, v = live.vA, under = S.play.voices.some(o => o.layer && live.now >= o.Ts - 0.5 && live.now < o.end), ok = !!L || !under || !!v.out && live.now >= v.out.start;
   const key = [L?.beats, L?.exiting, ok, S.loopIn?.p].join();
   if (key === loopBarKey) return;
   loopBarKey = key;
@@ -1278,12 +1281,12 @@ function renderLoopBar() {
 async function loopDo(what) {
   const v = editor.live?.vA, T = v?.track, L = engine.looping;
   if (!v) return;
-  const beat = 60 / T.bpm, here = T.firstBeat + Math.round((posAt(v, engine.now()) - T.firstBeat) / beat) * beat;
+  const beat = 60 / T.bpm, here = T.firstBeat + Math.round((heardPos(v, engine.now()) - T.firstBeat) / beat) * beat, play = S.play;
   let r;
-  if (what === 'exit') { await engine.exitLoop(); if (S.play && (S.layersLate || S.tempoLate)) { const t = S.tempoLate; S.layersLate = S.tempoLate = false; if (t) retime(); else playLayers(); } return; }
+  if (what === 'exit') { const vs = await engine.exitLoop(); if (Array.isArray(vs) && S.play === play) play.voices = vs; return; }
   if (what === 'in') { S.loopIn = S.loopIn ? null : { v, p: here }; return; }
   if (what === 'out') {
-    if (S.loopIn?.v !== v) { toast('Tap In where the loop should start, then Out where it should end.'); return; }
+    if (S.loopIn?.v.track !== v.track) { toast('Tap In where the loop should start, then Out where it should end.'); return; }
     const beats = Math.round((here - S.loopIn.p) / beat), pb = S.loopIn.p;
     S.loopIn = null;
     if (beats < 1) { toast('Out has to come after In.'); return; }
@@ -1292,6 +1295,7 @@ async function loopDo(what) {
   else if (what === 'dbl') r = await engine.liveLoop(v, { beats: Math.min(64, L.beats * 2) });
   else if (what === 'back' || what === 'fwd') r = await engine.liveLoop(v, { shift: what === 'back' ? -1 : 1 });
   else r = await engine.liveLoop(v, { beats: +what });
+  if (r?.voices && S.play === play) play.voices = r.voices;
   if (r && !r.ok && r.why) toast(r.why);
 }
 $('#loopbar').addEventListener('click', e => { const w = e.target.closest('[data-l]')?.dataset.l; if (w) loopDo(w); });

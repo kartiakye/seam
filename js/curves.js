@@ -331,6 +331,7 @@ export const beatsLabel = b => ({ 0.125: '⅛', 0.25: '¼', 0.5: '½', 0.75: '¾
 // What plays through a window of `total` beats: [from, to, length, source] where the song's beat at x
 // is source + (x - from) % length. Outside the loop the length is infinite: A just plays.
 export function loopPlan(loop, total) {
+  if (loop.plan) return loop.plan.map(p => [...p]);          // made live, with the loop buttons (see mixLoop)
   const out = [], s = Math.min(loop.start || 0, total), end = loop.times ? Math.min(total, s + loop.times * loop.beats) : total;
   if (s > 0) out.push([0, s, Infinity, 0]);
   const min = Math.min(0.25, loop.beats);
