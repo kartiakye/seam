@@ -13,8 +13,7 @@ import { STEMS, STEM_LABELS } from './stems.js';
 import * as audius from './audius.js';
 import { pulseOf, needsPulse } from './pulse.js';
 import { PHONE } from './device.js';
-import { loadCatalogue, feel, keyWords } from './catalogue.js';
-import { loadEar, Listener } from './ear.js';
+import { Catalogue, serverUrl, feel, keyWords } from './catalogue.js';
 
 const $ = s => document.querySelector(s);
 const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -34,7 +33,7 @@ const S = {
   unsaved: new Set(), // ids of songs that only last until the page closes
   play: null,    // { kind: 'mix', voices, shuffled } or { kind: 'lib', ... }
   reorderUndo: null,
-  cat: null,     // the song catalogue, once loaded
+  cat: null,     // the ideas server, if there is one
   deaf: new Set(), // ids of songs that couldn't be listened to
   ideas: null,   // { at, dir } the mixing ideas panel: ideas for after song `at`
   lib: null,     // library preview: { id, modes: {drums: 'on'|'mute'|'solo', ...} }
@@ -351,25 +350,29 @@ async function addFiles(files, meta = null, into = null) {
   return added;
 }
 
-// Songs that aren't in the catalogue are listened to in the background, once each, so they get sound
-// matches too. The playlist goes first. What was heard is kept with the song.
-let listening = false;
-async function listenToSongs() {
-  if (listening || !S.cat?.ear) return;
-  listening = true;
-  const ears = new Listener(S.cat.ear);
+// Ask the ideas server about songs it hasn't been asked about. Those it doesn't have in its catalogue are
+// measured in the background, once each, so they get sound matches too. The playlist goes first.
+// What the server's model heard is kept with the song.
+let learning = false;
+async function learnSongs() {
+  if (learning || !S.cat?.up) return;
+  learning = true;
   try {
     for (;;) {
-      const T = [...mixTracks(), ...S.tracks.values()].find(t => S.cat.unheard(t) && !S.deaf.has(t.id));
+      const all = [...mixTracks(), ...S.tracks.values()];
+      if (await S.cat.learn(all)) renderStrip();
+      const T = all.find(t => S.cat.unheard(t) && !S.deaf.has(t.id));
       if (!T) break;
       try {
-        const x = await ears.listen(await engine.getBuffer(T.id));
-        T.ear = { id: S.cat.ear.id, x };
+        await S.cat.listen(T, await engine.getBuffer(T.id));
         if (S.tracks.has(T.id)) saveTrack(T);
-      } catch (e) { console.warn('could not listen to', T.name, e); S.deaf.add(T.id); }
-      renderStrip();
+      } catch (e) {
+        if (!S.cat.up) throw e;
+        console.warn('could not listen to', T.name, e); S.deaf.add(T.id);
+        renderStrip();
+      }
     }
-  } finally { ears.stop(); listening = false; }
+  } catch (e) { console.warn('ideas server:', e.message); renderIdeas(); } finally { S.cat.rest(); learning = false; }
 }
 
 // Songs added before key/loudness analysis existed get it in the background, keeping their grid.
@@ -647,6 +650,7 @@ function renderStrip() {
   $('#buildOn').checked = S.mix.build !== false;
   $('#ideasBtn').hidden = !S.cat;
   $('#ideasBtn').disabled = !ids.length;
+  learnSongs();
   renderIdeas();
   applyTempo();
   $('#syncOn').checked = syncOn();
@@ -790,20 +794,25 @@ $('#strip').addEventListener('click', async e => {
   saveMix(); renderStrip(); renderEditor();
 });
 
-const soundOf = () => S.cat && ((A, B) => S.cat.pair(A, B)?.sound ?? null);
+// How alike the playlist's songs sound, or null if the ideas server can't say.
+async function soundOf() {
+  if (!S.cat?.up) return null;
+  try { return await S.cat.sounds(mixTracks()); } catch (e) { console.warn('ideas server:', e.message); return null; }
+}
 $('#buildOn').addEventListener('change', e => { S.mix.build = e.target.checked; saveMix(); });
 $('#reorderBtn').addEventListener('click', async () => {
   if (!(await confirmDiscard())) return;
+  const mix = S.mix, before = mix.trackIds.slice(), sound = await soundOf();
+  if (S.mix !== mix || mix.trackIds.join() !== before.join()) return; // changed while the server was thinking
   stopAll();
-  const before = S.mix.trackIds.slice();
   const build = S.mix.build !== false;
-  const next = (build ? lowToHigh(mixTracks(), energy, soundOf()) : smartReorder(mixTracks(), soundOf())).map(T => T.id);
+  const next = (build ? lowToHigh(mixTracks(), energy, sound) : smartReorder(mixTracks(), sound)).map(T => T.id);
   if (next.join() === before.join()) { toast('This order already flows best.'); return; }
   S.reorderUndo = before;
   S.mix.trackIds = next;
   closeEditor(true);
   saveMix(); renderStrip(); renderEditor();
-  toast(build ? 'Reordered from low to high energy.' : S.cat ? 'Reordered by tempo, key, energy and how alike the songs sound.' : 'Reordered by tempo, key and energy.');
+  toast(build ? 'Reordered from low to high energy.' : sound ? 'Reordered by tempo, key, energy and how alike the songs sound.' : 'Reordered by tempo, key and energy.');
 });
 $('#undoReorder').addEventListener('click', () => {
   if (!S.reorderUndo) return;
@@ -814,7 +823,7 @@ $('#undoReorder').addEventListener('click', () => {
 });
 
 // ---------- mixing ideas ----------
-// What to play after a song (or between two), from the catalogue. Ideas you already have in the
+// What to play after a song (or between two), from the ideas server. Ideas you already have in the
 // library go straight into the playlist; the others link to where you can hear them.
 const DIRS = [['keep', 'Keep the energy'], ['lift', 'Lift it'], ['cool', 'Cool it down']];
 function renderIdeas() {
@@ -825,31 +834,42 @@ function renderIdeas() {
   const at = S.ideas.at = Math.min(S.ideas.at, ids.length - 1);
   const A = S.tracks.get(ids[at]), next = S.tracks.get(ids[at + 1]) || null;
   if (!A) { el.hidden = true; return; }
-  const { known, heard, list } = S.cat.ideas(A, { next, dir: S.ideas.dir, skip: mixTracks(), library: [...S.tracks.values()] });
-  const waiting = !known && S.cat.unheard(A) && !S.deaf.has(A.id);
+  // The answer is kept until something it depends on changes.
+  const q = { next, dir: S.ideas.dir, skip: mixTracks(), library: [...S.tracks.values()] };
+  const ask = JSON.stringify([A.id, next?.id, q.dir, ids, [A, ...q.library].map(T => [S.cat.tag(T), T.bpm, T.gridConfidence, T.key?.camelot])]);
+  if (S.ideas.ask !== ask) {
+    const mine = S.ideas;
+    mine.ask = ask; mine.failed = false;
+    (S.cat.up ? Promise.resolve() : S.cat.connect().then(() => { learnSongs(); })).then(() => S.cat.ideas(A, q))
+      .then(r => { if (mine.ask === ask) mine.got = r; }, e => { console.warn('ideas server:', e.message); if (mine.ask === ask) mine.failed = true; })
+      .then(() => { if (S.ideas === mine && mine.ask === ask) renderIdeas(); });
+  }
+  const { known, heard, list } = S.ideas.got || { list: null };
+  const waiting = list && !known && S.cat.unheard(A) && !S.deaf.has(A.id);
   const opts = ids.map((id, i) => `<option value="${i}" ${i === at ? 'selected' : ''}>${i + 1}. ${esc(S.tracks.get(id)?.name || '')}</option>`).join('');
   el.innerHTML = `<div class="ih"><label>After <select id="ideasAt">${opts}</select></label>
       ${next ? `<span class="muted">and into ${esc(next.name)}</span>` : ''}
       ${known ? `<span class="seg" role="group" aria-label="Energy">${DIRS.map(([k, l]) => `<button data-dir="${k}" class="${S.ideas.dir === k ? 'on' : ''}" aria-pressed="${S.ideas.dir === k}">${l}</button>`).join('')}</span>` : ''}
       <span class="spacer"></span><button data-close title="Close" aria-label="Close ideas">✕</button></div>
-    ${heard ? '<p class="muted heard">Matched by listening to it, as its name isn\'t in the catalogue.</p>'
+    ${S.ideas.failed || !list ? '' : heard ? '<p class="muted heard">Matched by listening to it, as its name isn\'t in the catalogue.</p>'
       : waiting ? '<p class="note" role="status">Listening to this song… Until then these match its tempo and key only.</p>'
       : known ? '' : `<p class="note">Seam couldn't listen to this song, so these match its tempo and key only, not its sound. Naming the file "Artist - Title" helps Seam find it in the catalogue.</p>`}
-    ${list.length ? `<ol class="il">${list.map(o => {
+    ${S.ideas.failed ? '<p class="note" role="alert">Couldn\'t reach the ideas server. <button data-retry>Try again</button></p>' : !list ? '<p class="muted" role="status">Finding songs that fit…</p>' : list.length ? `<ol class="il">${list.map(o => {
       const pct = o.stretch * 100;
-      const tempo = o.beat ? `${o.s.bpm.toFixed(1)} BPM${Math.abs(pct) >= 0.1 ? ` (${pct > 0 ? '+' : ''}${pct.toFixed(1)}%)` : ''}` : 'no beat match';
-      return `<li><div class="it"><b title="${esc(o.s.title)}">${esc(o.s.title)}</b><span class="muted" title="${esc(o.s.artists)}">${esc(o.s.T ? 'From your library' : o.s.artists)}</span></div>
-        <div class="iw"><span>${esc(o.how[0].toUpperCase() + o.how.slice(1))}</span><span class="muted">${tempo} · <span class="key k${esc(o.s.key.slice(0, -1))}">${esc(o.s.key || '—')}</span> ${keyWords(o.key)} · ${feel(o.s)}${o.sound != null ? ` · ${Math.round(100 * Math.max(0, o.sound))}% sound match` : ''}</span></div>
-        ${o.own ? `<button class="primary" data-own="${o.own.id}" title="It's in your library: put it here in the playlist">+ Add here</button>` : o.s.url ? `<a class="btn" href="${esc(o.s.url)}" target="_blank" rel="noopener" title="Hear it. To mix it, add its audio file to the library.">Listen ↗</a>` : ''}</li>`;
+      const tempo = o.beat ? `${o.bpm.toFixed(1)} BPM${Math.abs(pct) >= 0.1 ? ` (${pct > 0 ? '+' : ''}${pct.toFixed(1)}%)` : ''}` : 'no beat match';
+      return `<li><div class="it"><b title="${esc(o.title)}">${esc(o.title)}</b><span class="muted" title="${esc(o.artists)}">${esc(o.artists || 'From your library')}</span></div>
+        <div class="iw"><span>${esc(o.how[0].toUpperCase() + o.how.slice(1))}</span><span class="muted">${tempo} · <span class="key k${esc(o.camelot.slice(0, -1))}">${esc(o.camelot || '—')}</span> ${keyWords(o.key)} · ${feel(o)}${o.sound != null ? ` · ${Math.round(100 * Math.max(0, o.sound))}% sound match` : ''}</span></div>
+        ${o.own ? `<button class="primary" data-own="${o.own.id}" title="It's in your library: put it here in the playlist">+ Add here</button>` : o.url ? `<a class="btn" href="${esc(o.url)}" target="_blank" rel="noopener" title="Hear it. To mix it, add its audio file to the library.">Listen ↗</a>` : ''}</li>`;
     }).join('')}</ol>` : '<p class="muted">Nothing in the catalogue fits that. Try another energy.</p>'}`;
 }
 $('#ideasBtn').addEventListener('click', () => {
   S.ideas = S.ideas ? null : { at: S.sel != null ? S.sel : S.mix.trackIds.length - 1, dir: 'keep' };
   renderIdeas();
 });
-$('#ideas').addEventListener('change', e => { if (e.target.id === 'ideasAt') { S.ideas.at = +e.target.value; renderIdeas(); } });
+$('#ideas').addEventListener('change', e => { if (e.target.id === 'ideasAt') { S.ideas.at = +e.target.value; S.ideas.got = null; renderIdeas(); } });
 $('#ideas').addEventListener('click', async e => {
   if (e.target.closest('[data-close]')) { S.ideas = null; renderIdeas(); return; }
+  if (e.target.closest('[data-retry]')) { S.ideas.ask = null; renderIdeas(); return; }
   const dir = e.target.closest('[data-dir]')?.dataset.dir;
   if (dir) { S.ideas.dir = dir; renderIdeas(); return; }
   const own = e.target.closest('[data-own]')?.dataset.own;
@@ -1612,10 +1632,10 @@ async function boot() {
   pulseSongs();
   if (!db.persistent) toast('This browser is blocking storage, so songs and mixes last only until you close the page.');
   upgradeOldTracks();
-  S.cat = await loadCatalogue();
-  if (!S.cat) return;
+  if (!serverUrl()) return;
+  S.cat = new Catalogue(serverUrl());
   renderStrip();
-  if (S.cat.useEar(await loadEar())) { renderStrip(); listenToSongs(); } // the cards' energy uses what it heard
+  try { await S.cat.connect(); learnSongs(); } catch (e) { console.warn('ideas server:', e.message); } // Ideas offers to try again
 }
 boot().catch(e => { console.error(e); toast('Storage error: ' + e.message); });
 
