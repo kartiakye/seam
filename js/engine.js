@@ -14,6 +14,7 @@ import { AiStems } from './aistems.js';
 
 export const TARGET_LUFS = -11;
 const XF = 0.012;           // clip crossfade, seconds
+const CLEAN_XF = 0.02;      // in and out of the EQ around a transition
 const LOOP_XF = 0.004;      // loop jump crossfade
 // Decoded songs kept in memory, about 85 MB each: phones close a page that keeps too many.
 const CACHE_SIZE = PHONE ? 3 : 5;
@@ -21,7 +22,7 @@ const MUTED_SIZE = PHONE ? 2 : 4;   // songs with some stems off, as big again
 const PITCHED_SIZE = PHONE ? 2 : 4;  // songs at another pitch, the same
 const AUTO_RATE = 200;      // automation points per second
 
-export const loudGain = T => (T.lufs == null ? 1 : Math.max(0.35, Math.min(2, Math.pow(10, (TARGET_LUFS - T.lufs) / 20))));
+export const loudGain = T => (T.lufs == null ? 1 : Math.max(0.35, Math.min(1, Math.pow(10, (TARGET_LUFS - T.lufs) / 20))));
 
 // The stems switched off on this song's deck.
 const offStems = v => STEMS.filter(k => (v.stems?.[k] ?? 1) === 0);
@@ -294,7 +295,10 @@ export function scheduleVoice(ctx, out, v, buf, { toCtx, startT, stopT, stems = 
 
   const dry = gain(), vol = gain(), loud = gain(loudGain(v.track));
   const gateG = gain();
-  lp.connect(dry).connect(gateG).connect(vol).connect(loud).connect(out);
+  // Outside its transitions a song skips the EQ and filters, so it plays exactly as it was uploaded.
+  const eqd = gain(), clean = gain();
+  input.connect(clean).connect(vol);
+  lp.connect(dry).connect(eqd).connect(gateG).connect(vol).connect(loud).connect(out);
 
   // Effects (outgoing deck only). Echo and Room are sends with no bass and little treble, taken before
   // the fader so the last beat rings on; the gate chops the song itself.
@@ -356,6 +360,15 @@ export function scheduleVoice(ctx, out, v, buf, { toCtx, startT, stopT, stems = 
       curve(param, v, key, map, a, b);
       lastEnd = b;
     }
+  }
+
+  // Swap between the two just outside each window, so the windows themselves are all EQ.
+  const touched = t => Math.max(0, ...windows.map(([a, b]) => Math.min(1, Math.max(0, Math.min(t - (a - 2 * CLEAN_XF), b + 2 * CLEAN_XF - t) / CLEAN_XF))));
+  eqd.gain.value = touched(startT); clean.gain.value = 1 - eqd.gain.value;
+  for (const t of windows.flatMap(([a, b]) => [a - 2 * CLEAN_XF, a - CLEAN_XF, b + CLEAN_XF, b + 2 * CLEAN_XF]).sort((x, y) => x - y)) {
+    if (t <= startT) continue;
+    if (!touched.set) { touched.set = true; eqd.gain.setValueAtTime(touched(startT), toCtx(startT)); clean.gain.setValueAtTime(1 - touched(startT), toCtx(startT)); }
+    eqd.gain.linearRampToValueAtTime(touched(t), toCtx(t)); clean.gain.linearRampToValueAtTime(1 - touched(t), toCtx(t));
   }
 
   // Beat gate: every other step ducked, deeper as the effect comes in. 8 ms edges, so it doesn't click.
@@ -428,14 +441,19 @@ export function scheduleVoice(ctx, out, v, buf, { toCtx, startT, stopT, stems = 
     src.playbackRate.value = rate;
     const g = gain(0);
     src.connect(g).connect(dest);
-    const ta = toCtx(a), tb = toCtx(b);
+    const tb = toCtx(b);
+    let ta = toCtx(a), from = Math.max(0, off(a));
+    if (rate === 1) {   // start on a whole sample: in between, the browser would blend neighbours and dull the treble
+      const n = Math.ceil(ta * sr - 1e-6) / sr;
+      from = Math.round((from + n - ta) * sr) / sr; ta = n;
+    }
     const fin = a > x + 1e-3 || x > v.Ts + 1e-3 ? XF : 0.002;
     g.gain.setValueAtTime(0, ta);
     g.gain.linearRampToValueAtTime(1, ta + fin);
     const fout = b >= v.end - 1e-3 ? 0.002 : XF;
     g.gain.setValueAtTime(1, tb);
     g.gain.linearRampToValueAtTime(0, tb + fout);
-    src.start(ta, Math.max(0, off(a)));
+    src.start(ta, from);
     src.stop(tb + fout + 0.01);
     nodes.push(src);
   };
@@ -491,7 +509,7 @@ export class Engine {
       const ctx = this.ctx = new (window.AudioContext || window.webkitAudioContext)({ latencyHint: 'interactive' });
       this.master = ctx.createGain();
       this.master.gain.value = this.masterLevel;
-      this.master.connect(limiter(ctx)).connect(ctx.destination);
+      this.master.connect(limiter(ctx));
     }
     return this.ctx;
   }
@@ -1011,11 +1029,14 @@ Engine.prototype.setStemLevels = function (levels) {
   for (const k of STEMS) P.gains[k].gain.setTargetAtTime(levels[k] ?? 1, this.ctx.currentTime, 0.015);
 };
 
-// About -1 dBFS brick-wall limiting on the summed decks.
-export function limiter(ctx) {
+// Only acts when songs add up to more than full level. One song on its own passes through as it is,
+// a touch quieter (0.45 dB), which leaves room for the peaks a limiter lets slip.
+export function limiter(ctx, dest = ctx.destination) {
   const c = ctx.createDynamicsCompressor();
-  c.threshold.value = -1; c.knee.value = 0; c.ratio.value = 20;
+  c.threshold.value = 0; c.knee.value = 0; c.ratio.value = 20;
   c.attack.value = 0.001; c.release.value = 0.12;
+  const trim = ctx.createGain(); trim.gain.value = 0.95;
+  c.connect(trim).connect(dest);
   return c;
 }
 
@@ -1024,7 +1045,7 @@ export function limiter(ctx) {
 export async function renderOffline(voices, buffers, { from = 0, dur, sampleRate = 44100, useLimiter = false, stems = null } = {}) {
   const ctx = new OfflineAudioContext(2, Math.ceil(dur * sampleRate), sampleRate);
   const out = ctx.createGain();
-  if (useLimiter) out.connect(limiter(ctx)).connect(ctx.destination); else out.connect(ctx.destination);
+  if (useLimiter) out.connect(limiter(ctx)); else out.connect(ctx.destination);
   const toCtx = t => t - from;
   for (const v of voices) {
     if (v.end <= from || v.Ts >= from + dur) continue;

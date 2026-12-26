@@ -136,7 +136,12 @@ Five ingredients, each set to one style:
 ## Playback
 
 Two decks, each: pitch-locked stretch / loop → 3-band isolator → resonant filters → effect send →
-volume → loudness match (to −11 LUFS) → summed → limiter. All automation runs on the audio clock.
+volume → loudness match (to −11 LUFS, only ever turning a song down) → summed → limiter. All automation
+runs on the audio clock.
+
+Songs are kept exactly as you added them, byte for byte. Outside its transitions a song skips the EQ,
+filters and effects, and the limiter only acts when songs add up to more than full level, so a song on
+its own keeps its own sound; only its volume may be lowered to match the others.
 
 ## Tests
 

@@ -413,7 +413,7 @@ async function addFiles(files, meta = null, into = null) {
     S.busy.splice(S.busy.indexOf(name), 1);
     renderLibrary();
   }
-  listenToSongs();
+  learnSongs();
   if (S.draft) editor.renderDeck3();
   return added;
 }
