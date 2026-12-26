@@ -4,7 +4,7 @@ import { analyze, keyFromSamples, camelot, loudness, fft, GRID_OK } from '../js/
 import { renderOffline, loopBuffer, TARGET_LUFS, stemRegions } from '../js/engine.js';
 import { splitRegion, regionSlice, STEMS } from '../js/stems.js';
 import { AiStems, stemPeaks } from '../js/aistems.js';
-import { buildTimeline, transitionTiming, posAt, rateAt, timeAtPos, syncMatch, keyShift, syncRatios, keepPlace } from '../js/timeline.js';
+import { buildTimeline, transitionTiming, posAt, rateAt, timeAtPos, syncMatch, keyShift, syncRatios, keepPlace, mixLoop, heardPos, unlooped } from '../js/timeline.js';
 import {
   evalCurve, applyPreset, setLoop, loopOf, loopPlan, setStyle, transitionLabel, validateTransition, migrateTransition, resolveCurves, PRESETS, setCurve, STEM_KEYS,
 } from '../js/curves.js';
@@ -373,6 +373,30 @@ await test('9. A 4-beat loop (and loop halving) repeats with no clicks', async (
   return {
     ok: worst.l4 < 0.001 && worst.halving < 0.001 && diff < 1e-6 && hardJump > 0.001,
     detail: `largest jump (2nd difference) ${db(worst.l4).toFixed(1)} dBFS with a 4-beat loop, ${db(worst.halving).toFixed(1)} dBFS with halving (limit −60); an uncrossfaded jump would be ${db(hardJump).toFixed(1)} dBFS; repeat error ${diff.toExponential(1)}`,
+  };
+});
+
+await test('Loop buttons during a transition: loops on the beat, changes length, leaves in time, and the next song keeps its place', async () => {
+  const bA = noiseBuf(60, 0.2, 21), silent = makeBuf(60, () => 0), A = gridded(bA), B = gridded(silent);
+  const plan = buildTimeline([A, B], [tr({ styles: { volume: 'overlap' } })]), map = new Map([[A.id, bA], [B.id, silent]]);
+  let v = plan[0];
+  const play = async w => (await renderOffline([w, plan[1]], map, { from: 20, dur: 14, sampleRate: SR })).getChannelData(0), ref = await play(v);   // the same mix with no loop
+  const step = (now, how) => { const r = mixLoop(v, now, how); v = r.v || v; return r; };
+  const l1 = step(21.1, { beats: 4 }).v.out.live, a = [21.6, 23.4, 24.2, 25.1].map(t => heardPos(v, t));     // from beat 3 (21.5 s) of the 0.5 s beats
+  step(25.7, { beats: 2 });                                                                // half as long
+  step(28.1, { exit: true });
+  const end = v.out.live.until, x = await play(v);
+  let worst = 0, n = 0;
+  for (let t = 20.2; t < 33.9; t += 0.0037) {
+    const i = Math.round((t - 20) * SR), p = heardPos(v, 20 + i / SR);
+    if (Math.abs(heardPos(v, 20 + i / SR + 0.012) - p - 0.012) > 1e-6 || Math.abs(p - heardPos(v, 20 + i / SR - 0.15) - 0.15) > 1e-6) continue;   // near a jump: a crossfade, and the filters settling
+    worst = Math.max(worst, Math.abs(x[i] - ref[Math.round((p - 20) * SR)])); n++;
+  }
+  const late = mixLoop(plan[0], 35.95, { beats: 4 }), sameB = plan[1].Ts === v.out.start && v.end === plan[0].end;
+  return {
+    ok: l1.beats === 4 && Math.abs(a[0] - 21.6) < 1e-6 && Math.abs(a[2] - 22.2) < 1e-6 && Math.abs(a[3] - 23.1) < 1e-6 && Math.abs(end - 28.5) < 0.6 && Math.abs(heardPos(v, end + 1) - heardPos(v, end + 0.01) - 0.99) < 1e-6
+      && worst < 0.002 && n > 2000 && sameB && !!late.why && unlooped(v).out === plan[0].out,
+    detail: `4 beats from 21.5 s: at 24.2 s you hear ${a[2].toFixed(2)} s; left at ${end.toFixed(2)} s; largest error against the song ${worst.toExponential(1)} over ${n} points; next song unmoved: ${sameB}`,
   };
 });
 
