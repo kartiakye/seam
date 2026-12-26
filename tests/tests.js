@@ -15,6 +15,7 @@ import { structure, cuePoints, phraseOffset } from '../js/sections.js';
 import { lowToHigh, energyOf, energyLevel } from '../js/auto.js';
 import { drumBeat } from '../js/drumbeat.js';
 import { StemService } from '../js/stemsvc.js';
+import { wsola, StretchStream } from '../js/stretch.js';
 
 import { pulseOf, pulseAt } from '../js/pulse.js';
 
@@ -923,6 +924,25 @@ await test('Ear: resampling keeps a tone and drops what is too high; the network
     heard = `${x.length} numbers in ${Math.round(performance.now() - t)} ms`;
   }
   return { ok: ok && err < 1e-3 && alias < 1e-3, detail: `tone error ${err.toExponential(1)}, alias ${alias.toExponential(1)}; ${heard}` };
+});
+
+// ---------- tempo while playing ----------
+await test('Tempo slider while playing: the live stretch matches the finished one, and follows a moving speed', () => {
+  const src = makeBuf(12, t => 0.3 * Math.sin(2 * Math.PI * 220 * t) + 0.5 * Math.exp(-((t % 0.5) * 60)) * Math.sin(2 * Math.PI * 70 * t)), ch = [src.getChannelData(0), src.getChannelData(1)];
+  const n = 3528, full = wsola(ch, SR, 1.5, () => 1.1, 4), a = new StretchStream(ch, SR, 1.5, 1.1);
+  let diff = 0;
+  for (let k = 0; k < 40; k++) { const y = a.next(n, 1.1, 176)[0]; for (let i = 0; i < y.length; i++) diff = Math.max(diff, Math.abs(y[i] - full[0][k * n + i])); }
+  // A slider swept up and down: the place in the song is the speed added up, and the sound never drops out.
+  const b = new StretchStream(ch, SR, 1, 1);
+  let want = 1, quiet = Infinity, step = 0, last = null;
+  for (let k = 0; k < 90; k++) {
+    const r = 1 + 0.18 * Math.sin(k / 9), y = b.next(n, r)[0];
+    want += r * n / SR;
+    let e = 0;
+    for (const v of y) { if (last != null) step = Math.max(step, Math.abs(v - last)); last = v; e += v * v; }
+    quiet = Math.min(quiet, Math.sqrt(e / n));
+  }
+  return { ok: diff < 1e-6 && near(b.p, want, 0.02) && quiet > 0.15 && step < 0.12, detail: `differs by ${diff.toExponential(1)}; at ${b.p.toFixed(3)} s of the song, expected ${want.toFixed(3)}; quietest ${quiet.toFixed(2)}, biggest jump ${step.toFixed(3)}` };
 });
 
 // ---------- a beat from the drums, and sets that build ----------
