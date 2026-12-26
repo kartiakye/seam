@@ -119,7 +119,8 @@ Five ingredients, each set to one style:
 - **Beat** shows whether the drums are locked and whether both songs' 1s land together, with one tap to
   line them up. Pick the ratio, and how long the song before takes to ease over.
 - The library folds away with the button at the top left or `[`.
-- **Length**: drag either yellow edge to any length. The songs stay where they are. Drag
+- **Length**: drag either yellow edge to any length, on the decks or on the two whole songs on top (there it
+  moves a beat at a time; hold Alt for free). The songs stay where they are. Drag
   either waveform to move it (snaps to beats), or nudge it 10 ms at a time.
 - **Tempo**: the slider on each deck speeds that song up or slows it down, up to 20% either way, also while
   it plays. Click the BPM to type an exact one, or the percentage to go back. The key never changes. With
