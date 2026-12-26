@@ -521,10 +521,10 @@ export class Engine {
       this.cache.delete(id); this.cache.set(id, p);
       return p;
     }
-    const p = db.get('files', id).then(blob => {
-      if (!blob) throw new Error('Audio file missing');
+    const p = db.getFile(id).then(blob => {
+      if (!blob) throw Object.assign(new Error('its audio isn\'t saved here'), { missing: id });
       return this.decodeBlob(blob);
-    });
+    }, e => { console.warn(e); throw new Error('this browser won\'t open its storage. Reload the page and try again'); });
     p.catch(() => this.cache.delete(id));
     this.cache.set(id, p);
     this.trim();
