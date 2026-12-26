@@ -146,6 +146,35 @@ export function pitchGlide(channels, sr, semis, plan = null) {
   }
   return pitchReplay(channels, sr, grains);
 }
+// A whole song, `semis` semitones up or down at the same speed: the grains to read it with, as
+// [output sample, where to read from, how fast, ...]. Every part of the song (its stems, say) that is
+// read with the same grains still adds up to the whole. mono: the song's channels added together.
+export function pitchGrains(mono, sr, semis) {
+  const N = grainLen(sr), H = N / 2, f = Math.pow(2, semis / 12), n = Math.ceil(mono.length / f), grains = [];
+  // Lining grains up is a search, so it runs on a copy already at the new pitch, with room at both ends.
+  const y = new Float32Array(n + 3 * N);
+  for (let i = 0; i < n; i++) { const p = i * f, k = Math.floor(p), u = p - k; y[i + N] = mono[k] * (1 - u) + (mono[k + 1] || 0) * u; }
+  const pick = grainPicker([y], sr);
+  let prev = null;
+  for (let g = -H; g < mono.length; g += H) {
+    prev = pick(Math.round((g + H) / f - H + N), prev);
+    grains.push(g, (prev - N) * f, f);
+  }
+  return Float64Array.from(grains);
+}
+// Plays output samples [s0, s0 + y.length) of those grains into y. x: the song, from song sample x0 on.
+export function* pitchSteps(x, x0, sr, grains, y, s0 = 0) {
+  const N = grainLen(sr), H = N / 2, win = hann(N), n = x.length, X = i => (i < 0 || i >= n ? 0 : x[i]);
+  for (let q = Math.max(0, Math.floor(s0 / H) - 1) * 3, c = 0; q < grains.length; q += 3) {
+    const g = grains[q] - s0, src = grains[q + 1] - x0, f = grains[q + 2];
+    if (g >= y.length) break;
+    for (let i = Math.max(0, -g), e = Math.min(N, y.length - g); i < e; i++) {
+      const p = src + i * f, k = Math.floor(p), u = p - k, a = X(k - 1), b = X(k), d = X(k + 1), h = X(k + 2);
+      y[g + i] += (b + 0.5 * u * (d - a + u * (2 * a - 5 * b + 4 * d - h + u * (3 * (b - d) + h - a)))) * win[i];   // cubic
+    }
+    if (++c % 24 === 0) yield;
+  }
+}
 export function pitchReplay(channels, sr, plan) {
   const N = 2048 * Math.max(1, Math.round(sr / 44100));
   const win = new Float32Array(N);

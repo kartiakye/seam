@@ -133,10 +133,18 @@ function plainTiming(A, B, tr, rateA) {
   return { D, r: rB, R, beat, matched: true, why: null, tight: !!f, dB: f ? f.b - f.a * rB / rateA : 0 };   // dB: B comes in this much later in the song, so the drums meet
 }
 
+// How far a song's pitch is moved in this mix, in semitones (T.semis, up to MAX_PITCH either way), and
+// the key it then plays in. Up a semitone is 7 steps round the Camelot wheel.
+export const MAX_PITCH = 2;
+export const semisOf = T => T?.semis || 0;
+export function keyAt(camelot, semis) {
+  const n = parseInt(camelot, 10);
+  return n && semis ? `${((n - 1 + 7 * semis) % 12 + 12) % 12 + 1}${camelot.slice(-1)}` : camelot || null;
+}
 // Semitones that take A into B's key: the same Camelot number, so the two share every note (a major
 // key and its relative minor count as the same). -6 to 6, or null if either key is unknown.
 export function keyShift(A, B) {
-  const [a, b] = [A, B].map(T => parseInt(T?.key?.camelot, 10));
+  const [a, b] = [A, B].map(T => parseInt(keyAt(T?.key?.camelot, semisOf(T)), 10));
   if (!a || !b) return null;
   const s = ((7 * (b - a)) % 12 + 12) % 12;                // up a semitone is 7 steps round the wheel
   return s > 6 ? s - 12 : s;
@@ -263,14 +271,14 @@ export function buildTimeline(tracks, trans, { mixOn = true, sync = false, layer
     const T = tracks[i];
     const rho = rhoOf(T);
     if (i === 0) {
-      voices.push({ track: T, stems: T.stems, Ts: 0, p0: 0, r0: rho, rho, D0: 0, R: 0, in: null, out: null, end: null });
+      voices.push({ track: T, stems: T.stems, semis: semisOf(T), Ts: 0, p0: 0, r0: rho, rho, D0: 0, R: 0, in: null, out: null, end: null });
       continue;
     }
     const A = voices[i - 1];
     const tr = trans[i - 1];
     if (!mixOn || !tr) {
       const start = timeAtPos(A, A.track.duration);
-      voices.push({ track: T, stems: T.stems, Ts: start, p0: 0, r0: rho, rho, D0: 0, R: 0, in: null, out: null, end: null });
+      voices.push({ track: T, stems: T.stems, semis: semisOf(T), Ts: start, p0: 0, r0: rho, rho, D0: 0, R: 0, in: null, out: null, end: null });
       continue;
     }
     let tm = sync ? transitionTiming(A.track, T, tr, rhoOf(A.track), true) : null, start, rateA;
@@ -286,7 +294,7 @@ export function buildTimeline(tracks, trans, { mixOn = true, sync = false, layer
     A.end = start + tm.D;
     // A window that opens before B's file does: B starts later.
     const bIn = tr.bIn + (tm.dB || 0), wait = tr.bIn < 0 ? Math.min(tm.D, Math.max(0, -bIn / tm.r)) : 0;
-    voices.push({ track: T, stems: T.stems, Ts: start + wait, p0: Math.max(0, bIn), r0: tm.r, rho, D0: tm.D - wait, R: tm.R, in: seg, out: null, end: null });
+    voices.push({ track: T, stems: T.stems, semis: semisOf(T), Ts: start + wait, p0: Math.max(0, bIn), r0: tm.r, rho, D0: tm.D - wait, R: tm.R, in: seg, out: null, end: null });
   }
   for (const v of voices) {
     const bufEnd = timeAtPos(v, v.track.duration);
@@ -319,6 +327,6 @@ export function layerVoice(l, voices) {
   const curves = stockCurves({}), dA = hasPulse(H.track) && hasPulse(l.track) ? pulseAt(l.track, l.from) - pulseAt(H.track, l.at) * m.k : 0;
   curves.vol = { a: [{ t: 0, v: g }, { t: 1, v: g }], b: [{ t: 0, v: 0 }, { t: f, v: g }, { t: 1 - f, v: g }, { t: 1, v: 0 }] };
   for (const [k, p] of Object.entries(STEM_PARAM)) { const v = l.stems?.[k] ?? 1; curves[p] = { a: curves[p].a, b: [{ t: 0, v }, { t: 1, v }] }; }
-  return { track: l.track, Ts, p0: Math.max(0, l.from + dA), r0: m.k * rateAt(H, Ts), rho: 1, D0: dur, R: 0, follow: { v: H, k: m.k, at: posAt(H, Ts) },
+  return { track: l.track, semis: semisOf(l.track), Ts, p0: Math.max(0, l.from + dA), r0: m.k * rateAt(H, Ts), rho: 1, D0: dur, R: 0, follow: { v: H, k: m.k, at: posAt(H, Ts) },
     in: { start: Ts, dur, curves, beat }, out: null, end, layer: l };
 }

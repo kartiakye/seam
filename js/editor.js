@@ -2,7 +2,7 @@
 // plays any song on top. Stopped, it shows the transition you're editing, with its window, curves,
 // loop and Deck 3 clips to drag, and the marker where Play starts. While the mix plays it follows
 // along, with the playhead in the middle. Above it, each song has its whole waveform to seek in.
-import { posAt, timeAtPos, rateAt, transitionTiming, buildTimeline, gridOk, rhoOf, layerMatch, MAX_TEMPO, loopNow, beatsInto } from './timeline.js';
+import { posAt, timeAtPos, rateAt, transitionTiming, buildTimeline, gridOk, rhoOf, semisOf, keyAt, MAX_PITCH, layerMatch, MAX_TEMPO, loopNow, beatsInto } from './timeline.js';
 import { PARAMS, INGREDIENTS, resolveCurves, setCurve, evalCurve, SEGS, MAP, cloneTr, gapName, loopOf, loopPlan, setLoop, beatsLabel } from './curves.js';
 import { camelotOf } from './auto.js';
 import { cuePoints, CUE_COLORS } from './sections.js';
@@ -21,8 +21,8 @@ const STEM_CHIPS = [['drums', 'Drums'], ['bass', 'Bass'], ['vocals', 'Vocals'], 
 export class Editor {
   // hooks: onChange(tr), onTrackChange(T), onSeekMix(t) to play from mix time t, sync(), getStemPeaks(id), and for Deck 3
   // onLayers() after a clip changed, onAddLayer(track id) and library() -> songs to choose from.
-  constructor(root, { onChange, onTrackChange, sync = () => false, getStemPeaks = null, onLayers = () => {}, onAddLayer = () => {}, library = () => [], onSeekMix = () => {}, onTempo = () => {}, onTempoDone = () => {}, onTempoBox = () => {}, onStem = () => {} }) {
-    Object.assign(this, { root, onChange, onTrackChange, sync, onLayers, onAddLayer, library, onSeekMix, onTempo, onTempoDone, onTempoBox, onStem });
+  constructor(root, { onChange, onTrackChange, sync = () => false, getStemPeaks = null, onLayers = () => {}, onAddLayer = () => {}, library = () => [], onSeekMix = () => {}, onTempo = () => {}, onTempoDone = () => {}, onTempoBox = () => {}, onStem = () => {}, onPitch = () => {} }) {
+    Object.assign(this, { root, onChange, onTrackChange, sync, onLayers, onAddLayer, library, onSeekMix, onTempo, onTempoDone, onTempoBox, onStem, onPitch });
     this.ing = null;        // ingredient being customised, or null
     this.param = null;      // its param being edited
     this.view = { t0: -8, pps: 40 };
@@ -65,6 +65,9 @@ export class Editor {
   buildPanel(el, i) {
     el.innerHTML = `<div class="dkh"><b class="dnum">${i + 1}</b><span class="tname"></span><span class="role"></span></div>
       <div class="dkm"><span class="tmeta"></span><span class="dbeats" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
+        <details class="menu keyset"><summary title="Pitch: move this song up or down, at the same speed"></summary><div class="menu-pop"><b>Pitch</b>
+          <div class="row">${Array.from({ length: 2 * MAX_PITCH + 1 }, (_, n) => n - MAX_PITCH).map(n => `<button data-semis="${n}" aria-pressed="false">${n > 0 ? '+' : n < 0 ? '−' : ''}${Math.abs(n)}</button>`).join('')}</div>
+          <span class="muted kinfo"></span></div></details>
         <details class="menu fixgrid"><summary title="Fix this song's beat grid">Grid</summary><div class="menu-pop">
           <label class="bpmf">BPM <input type="number" step="0.01" min="40" max="250" class="bpm"></label>
           <div class="row"><button data-act="half">÷2</button><button data-act="dbl">×2</button></div>
@@ -82,6 +85,7 @@ export class Editor {
     pitch.addEventListener('change', () => tempo(+pitch.value, true));
     el.querySelector('.pct').addEventListener('click', () => tempo(0, true));
     el.addEventListener('click', e => { const b = e.target.closest('[data-act="tempo"]'); if (b && cur()) this.onTempoBox(cur(), b); });
+    el.addEventListener('click', e => { const n = e.target.closest('[data-semis]')?.dataset.semis, T = n != null && cur(); if (T && +n !== semisOf(T)) { this.onPitch(T, +n); this.refreshHeads(); } });
     el.addEventListener('click', e => { const k = e.target.closest('[data-stem]')?.dataset.stem, T = k && cur(); if (T) { this.onStem(T, k); this.redraw(); } });
     el.querySelector('.bpm').addEventListener('change', e => {
       const T = this.track(side()), v = parseFloat(e.target.value);
@@ -96,9 +100,9 @@ export class Editor {
     this.overs = [0, 1].map(i => {
       const el = document.createElement('div');
       el.className = `over d${i + 1}`;
-      el.innerHTML = `<b class="dnum">${i + 1}</b><span class="oname"></span><div class="ow"><canvas class="mini" title="The whole song. Click or drag to choose where to play from."></canvas><i class="mk" hidden></i></div><span class="otime"></span>`;
+      el.innerHTML = `<b class="dnum">${i + 1}</b><span class="oname"></span><div class="ow"><canvas class="mini" title="The whole song. Click or drag to choose where to play from."></canvas><i class="mk" hidden></i><i class="wedge l" title="Drag to change where the mix starts" hidden></i><i class="wedge r" title="Drag to change where the mix ends" hidden></i></div><span class="otime"></span>`;
       host.appendChild(el);
-      const o = { el, cv: el.querySelector('canvas'), mk: el.querySelector('.mk'), name: el.querySelector('.oname'), time: el.querySelector('.otime'), to: null };
+      const o = { el, cv: el.querySelector('canvas'), mk: el.querySelector('.mk'), name: el.querySelector('.oname'), time: el.querySelector('.otime'), to: null, edges: [...el.querySelectorAll('.wedge')] };
       const side = () => (i === (this.live || this).deckA ? 'a' : 'b');
       const pick = e => {
         const m = this.live || this, v = side() === 'a' ? m.vA : m.vB, r = o.cv.getBoundingClientRect();
@@ -113,11 +117,43 @@ export class Editor {
       o.cv.addEventListener('pointermove', e => { if (o.drag) pick(e); });
       o.cv.addEventListener('pointerup', () => { if (o.drag && this.live && o.to != null) this.onSeekMix(this.live.base + o.to); o.drag = false; o.to = null; });
       o.cv.addEventListener('pointercancel', () => { o.drag = false; o.to = null; });
+      // The window's edges. A pixel here is most of a second, so they move by whole beats (Alt: freely).
+      o.edges.forEach((h, k) => {
+        let d = null;
+        h.addEventListener('pointerdown', e => {
+          if (e.button !== 0 || this.live || !this.tr || this.grow) return;
+          h.setPointerCapture(e.pointerId); e.preventDefault();
+          this.pushUndo();
+          const a = side() === 'a';
+          d = this.grow = { x0: e.clientX, perPx: this.track(side()).duration / o.cv.clientWidth / (a ? this.ra : this.timing.r), aOut0: this.tr.aOut, bIn0: this.tr.bIn, t00: this.view.t0, D0: this.timing.D, mark0: this.mark, moved: false };
+          h.classList.add('on'); this.placeMarks();
+        });
+        h.addEventListener('pointermove', e => {
+          if (!d) return;
+          const dx = e.clientX - d.x0, { beat, secs } = this.timing;
+          d.moved ||= Math.abs(dx) > 2;
+          if (!d.moved) return;
+          let dt = dx * d.perPx;
+          if (!e.altKey && !secs) dt = Math.round(dt / beat) * beat;
+          this.dragEdge(d, k === 0, dt);
+          this.recalc(); this.refreshHeads(); this.draw();
+          this.root.dispatchEvent(new CustomEvent('lengthchange'));
+        });
+        const done = e => {
+          if (!d) return;
+          const { moved } = d;
+          d = this.grow = null; h.classList.remove('on');
+          if (!moved) { this.undo.pop(); this.placeMarks(); if (e.type === 'pointerup') pick(e); return; }   // a click places the marker
+          if (this.x(0) < 0 || this.x(this.timing.D) > this.cssW) this.fit();     // keep the whole window in sight below
+          this.changed();
+        };
+        h.addEventListener('pointerup', done); h.addEventListener('pointercancel', done);
+      });
       return o;
     });
   }
   placeMark(o, p, T) {
-    const on = p != null && p >= 0 && p <= T.duration, text = T ? `${on ? mmss(p) + ' / ' : ''}${mmss(T.duration)}` : '';
+    const on = p != null && p >= 0 && p <= T.duration, text = this.grow ? `${this.timing.D.toFixed(1)} s mix` : T ? `${on ? mmss(p) + ' / ' : ''}${mmss(T.duration)}` : '';
     if (o.mk.hidden === on) o.mk.hidden = !on;
     if (on) o.mk.style.left = `${(100 * p / T.duration).toFixed(3)}%`;
     if (o.time.textContent !== text) o.time.textContent = text;
@@ -331,7 +367,8 @@ export class Editor {
       el.classList.toggle('idle', !T);
       q('.tname').textContent = T?.name || 'Empty'; q('.tname').title = T?.name || '';
       const o = this.overs[i], mini = o.cv;
-      o.el.classList.toggle('idle', !T); o.name.textContent = o.name.title = T?.name || '';
+      o.el.classList.toggle('idle', !T); if (!T) for (const h of o.edges) h.hidden = true;
+      o.name.textContent = o.name.title = T?.name || '';
       q('.role').textContent = !T ? '' : this.live ? (side === 'a' ? 'Now' : 'Next') : side === 'a' ? 'Out' : 'In';
       for (const b of q('.dbeats').children) b.className = '';
       const pct = (rhoOf(T) - 1) * 100, chg = Math.abs(pct) > 0.05;
@@ -342,14 +379,23 @@ export class Editor {
         b.disabled = !T; b.classList.toggle('on', on); b.setAttribute('aria-pressed', on);
         b.title = `${b.textContent} ${on ? 'on' : 'off'} for this song in this mix`;
       }
+      const semi = semisOf(T), own = T?.key?.camelot, st = Math.abs(semi) === 1 ? 'semitone' : 'semitones';
+      q('.keyset summary').textContent = !T ? '—' : `${camelotOf(T) || 'Pitch'}${semi ? ` ${semi > 0 ? '+' : '−'}${Math.abs(semi)}` : ''}`;
+      q('.keyset').classList.toggle('set', !!semi); q('.keyset').inert = !T;
+      q('.kinfo').textContent = `${semi ? `${Math.abs(semi)} ${st} ${semi > 0 ? 'up' : 'down'}` : 'Its own pitch'}${own ? semi ? `: ${own} plays as ${keyAt(own, semi)}` : ` (${own})` : ''}. The speed stays the same.`;
+      for (const b of el.querySelectorAll('[data-semis]')) { const on = +b.dataset.semis === semi; b.classList.toggle('on', on); b.setAttribute('aria-pressed', on); }
       if (!T) { q('.tmeta').textContent = ''; q('.cuepos').textContent = ''; mini.getContext('2d').clearRect(0, 0, mini.width, mini.height); return; }
       const rho = rhoOf(T), beat = 60 / T.bpm;
-      q('.tmeta').innerHTML = `<button data-act="tempo" title="Type an exact tempo"><b>${(T.bpm * rho).toFixed(1)}</b></button>${gridOk(T) ? '' : '<span class="warn" title="No clear beat grid: this song gets a short crossfade, not a beat-matched one">!</span>'} · ${camelotOf(T) || '—'}`;
+      q('.tmeta').innerHTML = `<button data-act="tempo" title="Type an exact tempo"><b>${(T.bpm * rho).toFixed(1)}</b></button>${gridOk(T) ? '' : '<span class="warn" title="No clear beat grid: this song gets a short crossfade, not a beat-matched one">!</span>'}`;
       const inp = q('.bpm');
       if (document.activeElement !== inp) inp.value = T.bpm.toFixed(2);
       const { D } = m.timing;
       const v = side === 'a' ? m.vA : m.vB, s = D ? this.pos(m, side, 0) : null, off = [[0, posAt(v, v.Ts)], [posAt(v, v.end), T.duration]];
       this.drawMini(mini, T, s, D ? this.pos(m, side, D) : null, off, T.stems);
+      o.edges.forEach((h, k) => {
+        h.hidden = !!this.live || !D;
+        if (!h.hidden) h.style.left = `${(100 * Math.max(0, Math.min(1, this.pos(m, side, k * D) / T.duration))).toFixed(3)}%`;
+      });
       if (this.live) { q('.cuepos').textContent = ''; return; }
       const cue = side === 'a' ? this.tr.aOut : this.tr.bIn, n = (cue - T.firstBeat) / beat + 1e-6;
       q('.cuepos').innerHTML = cue < 0 ? `starts ${(-cue / this.timing.r).toFixed(1)} s in` : `${fmt(cue)} · <span class="long">bar </span>${Math.floor(n / 4) + 1}.${Math.floor(((n % 4) + 4) % 4) + 1}`;
@@ -864,15 +910,7 @@ export class Editor {
       if (start !== (this.loopInfo()?.start || 0)) { setLoop(this.tr, { ...d.loop0, start, beats }); redo(true); }
     } else if (d.v) this.dragLayer(d, dt, free);
     else if (d.kind === 'edge' || d.kind === 'edgeL') {
-      // Any length at all. Both songs stay where they are, so beats that were lined up still are.
-      const left = d.kind === 'edgeL', { r, R, secs } = this.timing;
-      const most = left ? d.D0 + (d.aOut0 - this.bounds('a')[0]) / this.ra
-        : Math.min((this.A.duration - 0.05 - this.aS) / this.ra, (this.B.duration - 1 - R - d.bIn0) / r);
-      const len = Math.max(secs ? 0.5 : beat, Math.min(most, d.D0 + (left ? -dt : dt))), by = left ? d.D0 - len : 0;   // by: how far the start moves
-      if (secs) this.tr.seconds = len; else this.tr.bars = len / (4 * beat);
-      this.tr.aOut = d.aOut0 + by * this.ra; this.tr.bIn = d.bIn0 + by * r;
-      this.view.t0 = d.t00 - by; this.mark = d.mark0 - by;
-      this.tr.auto = false;
+      this.dragEdge(d, d.kind === 'edgeL', dt);
       redo(true);
     } else if (d.kind === 'pt') {
       if (!d.owned) { this.ownPts(d.side); d.owned = true; }
@@ -886,6 +924,19 @@ export class Editor {
       this.curves = resolveCurves(this.tr);
       this.draw();
     }
+  }
+
+  // Moves one edge of the window by dt seconds from where drag d began. Any length at all. Both songs stay
+  // where they are, so beats that were lined up still are.
+  dragEdge(d, left, dt) {
+    const { r, R, secs, beat } = this.timing;
+    const most = left ? d.D0 + (d.aOut0 - this.bounds('a')[0]) / this.ra
+      : Math.min((this.A.duration - 0.05 - this.aS) / this.ra, (this.B.duration - 1 - R - d.bIn0) / r);
+    const len = Math.max(secs ? 0.5 : beat, Math.min(most, d.D0 + (left ? -dt : dt))), by = left ? d.D0 - len : 0;   // by: how far the start moves
+    if (secs) this.tr.seconds = len; else this.tr.bars = len / (4 * beat);
+    this.tr.aOut = d.aOut0 + by * this.ra; this.tr.bIn = d.bIn0 + by * r;
+    this.view.t0 = d.t00 - by; this.mark = d.mark0 - by;
+    this.tr.auto = false;
   }
 
   // Deck 3 clips snap to the beats of the song under them, and move to the next song's beats when

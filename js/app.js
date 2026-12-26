@@ -6,7 +6,7 @@ import {
   PRESETS, INGREDIENTS, ING_KEYS, PARAMS, matchPreset, transitionLabel, hasCustomCurves, hasGap, gapName,
   applyPreset, setStyle, cloneTr, validateTransition, migrateTransition, loopOf, setLoop, effectOf, effectKey, LOOP_LENGTHS, beatsLabel,
 } from './curves.js';
-import { buildTimeline, transitionTiming, beatMatchable, gridOk, RAMP_BEATS, MAX_TEMPO, rhoOf, syncMatch, keyShift, pickRate, posAt, timeAtPos, syncRatios, EASES, layerVoice, keepPlace, heardPos, unlooped } from './timeline.js';
+import { buildTimeline, transitionTiming, beatMatchable, gridOk, RAMP_BEATS, MAX_TEMPO, rhoOf, syncMatch, keyShift, semisOf, MAX_PITCH, pickRate, posAt, timeAtPos, syncRatios, EASES, layerVoice, keepPlace, heardPos, unlooped } from './timeline.js';
 import { pickTransitions, measure, judge, profile, kind, title, FEATURES } from './picker.js';
 import { Taste } from './taste.js';
 import { autoTransition, smartReorder, lowToHigh, energyOf, energyLevel, camelotOf, PLACEMENT_V } from './auto.js';
@@ -79,14 +79,15 @@ const findBeats = () => drumBeats.run([...mixTracks(), ...S.tracks.values()]);
 // The energy of a song, for a set that builds, and as 1-10 on its card.
 const energy = T => energyOf(T, S.cat?.entry(T)?.energy ?? null);
 const energy10 = T => energyLevel(energy(T));
-function saveTrack(T) { if (S.unsaved.has(T.id)) return; const { rho, stems, ...rest } = T; db.put('tracks', rest).catch(e => toast('Could not save: ' + e.message)); }
+function saveTrack(T) { if (S.unsaved.has(T.id)) return; const { rho, stems, semis, ...rest } = T; db.put('tracks', rest).catch(e => toast('Could not save: ' + e.message)); }
 
 // ---------- tempo ----------
 // Each mix keeps its own tempo settings: m.tempo = { trackId: bpm } for songs you sped up or
 // slowed down (put on each track as T.rho while this mix is open), and m.sync = { on } for Beat
 // sync, which eases each song to the next one's tempo just before they mix (see timeline.js).
 // The key never changes (pitch-locked stretch). In the same way m.stems = { trackId: { drums: 0, ... } }
-// holds the stems switched off on a song's deck, put on the track as T.stems.
+// holds the stems switched off on a song's deck, put on the track as T.stems, and m.pitch = { trackId: 1 }
+// how many semitones a song is moved up or down (T.semis), at the same speed.
 const clampRho = r => Math.max(1 - MAX_TEMPO, Math.min(1 + MAX_TEMPO, r));
 const syncOn = (m = S.mix) => !!m?.sync?.on;
 function rhoFor(T, m = S.mix) {
@@ -99,6 +100,8 @@ function applyTempo() {
     if (Math.abs(r - 1) > 1e-6) T.rho = r; else delete T.rho;
     const off = S.mix?.stems?.[T.id];
     if (off) T.stems = off; else delete T.stems;
+    const p = Math.max(-MAX_PITCH, Math.min(MAX_PITCH, Math.round(S.mix?.pitch?.[T.id] || 0)));
+    if (p) T.semis = p; else delete T.semis;
   }
 }
 const playBpm = T => T.bpm * rhoOf(T);
@@ -181,7 +184,7 @@ function playLayers() {
   if (S.play?.kind !== 'mix') return;
   if (engine.riding && !S.play.shuffled) { retime(); return; }   // a new tempo is on its way: this goes with it
   const songs = S.play.voices.filter(v => !v.layer);
-  for (const v of songs) v.stems = v.track.stems;
+  for (const v of songs) { v.stems = v.track.stems; v.semis = semisOf(v.track); }
   if (engine.looping && !engine.looping.inMix) { toast('You\'ll hear that once you leave the loop.'); S.layersLate = true; return; }
   S.play.voices = [...songs, ...layerList().map(l => layerVoice(l, songs)).filter(Boolean)];
   engine.swap(S.play.voices, splitStatus).catch(e => console.warn(e));
@@ -192,6 +195,14 @@ function toggleStem(T, k) {
   if (off[k] === 0) delete off[k]; else off[k] = 0;
   if (Object.keys(off).length) all[T.id] = off; else delete all[T.id];
   applyTempo(); saveMix(); playLayers();
+}
+// Moves song T up or down by whole semitones for this mix, at the same speed. If it's playing, the new
+// pitch takes over as soon as it's ready, without a gap.
+function setPitch(T, n) {
+  const all = S.mix.pitch ||= {};
+  if (n) all[T.id] = n; else delete all[T.id];
+  applyTempo(); saveMix(); renderStrip(); playLayers();
+  if (S.draft && editor.tr) { editor.refreshHeads(); renderControls(); }
 }
 function addToDeck3(id) {
   const T = S.tracks.get(id), live = S.play?.kind === 'mix' ? editor.live : null;
@@ -253,7 +264,7 @@ const autoFor = (A, B, before = null) => choicesFor(A, B, before)[0]?.tr || auto
 // or Beat sync change.
 let offered = { key: '', list: [] };
 function offers() {
-  const { A, B } = editor, key = [S.draft.k, syncOn(), A.bpm, B.bpm, A.firstBeat, B.firstBeat, !!levels(A), !!levels(B)].join('|');
+  const { A, B } = editor, key = [S.draft.k, syncOn(), A.bpm, B.bpm, A.firstBeat, B.firstBeat, semisOf(A), semisOf(B), !!levels(A), !!levels(B)].join('|');
   if (offered.key !== key) {
     const ids = S.mix.trackIds, i = S.sel;
     offered = { key, list: choicesFor(A, B, i ? S.mix.trans[pairKey(ids[i - 1], ids[i])] : null) };
@@ -467,9 +478,11 @@ async function deleteTrack(id) {
   renderAll();
 }
 
-function keyBadge(T) {
-  const c = camelotOf(T);
-  return c ? `<span class="key k${c.slice(0, -1)}">${c}</span>` : '<span class="key">—</span>';
+const signed = n => (n > 0 ? `+${n}` : `−${-n}`);
+// mix: as it plays in this mix, not the song's own key.
+function keyBadge(T, mix = false) {
+  const c = mix ? camelotOf(T) : T.key?.camelot, n = mix ? semisOf(T) : 0;
+  return c ? `<span class="key k${c.slice(0, -1)}"${n ? ` title="Pitch ${signed(n)}: its own key is ${T.key.camelot}"` : ''}>${c}${n ? ` ${signed(n)}` : ''}</span>` : '<span class="key">—</span>';
 }
 const gridWarn = T => (gridOk(T) ? '' : '<span class="warn" title="No clear beat grid: transitions with this song are short crossfades">!</span>');
 
@@ -636,7 +649,7 @@ $('#exportMix').addEventListener('click', () => {
   const data = {
     app: 'seam', version: 2, name: S.mix.name, mixOn: S.mix.mixOn !== false,
     tracks: S.mix.trackIds.map(id => { const T = S.tracks.get(id); return T && { id, name: T.name, bpm: T.bpm, firstBeat: T.firstBeat, duration: T.duration, key: camelotOf(T) }; }).filter(Boolean),
-    trans: S.mix.trans, deck3: layersOf(), sync: S.mix.sync,
+    trans: S.mix.trans, deck3: layersOf(), sync: S.mix.sync, pitch: S.mix.pitch,
   };
   ask({
     title: 'Export mix',
@@ -671,6 +684,7 @@ $('#importMix').addEventListener('change', async e => {
     m.trackIds = data.tracks.map(t => idMap[t.id]).filter(Boolean);
     m.deck3 = (data.deck3 || []).filter(l => idMap[l.host] && S.tracks.has(l.t)).map(l => ({ ...l, host: idMap[l.host] }));
     if (data.sync) m.sync = data.sync;
+    if (data.pitch) m.pitch = Object.fromEntries(Object.entries(data.pitch).filter(([id]) => idMap[id]).map(([id, n]) => [idMap[id], n]));
     let bad = 0;
     for (const [k, tr0] of Object.entries(data.trans || {})) {
       const [a, b] = k.split('>');
@@ -719,7 +733,7 @@ function renderStrip() {
     const cls = S.sel != null && (i === S.sel || i === S.sel + 1) ? `sel k${i % 2}` : '';
     html += `<div class="card ${cls}" data-i="${i}">
       <span class="n" title="${esc(T.name)}">${i + 1}. ${esc(T.name)}</span>
-      <span class="m">${tempoBtn(T)}${gridWarn(T)} · ${keyBadge(T)} · <button class="energy ${T.energySet ? 'chg' : ''}" data-act="energy" title="${T.energySet ? 'Energy, as you set it' : "Energy, 1 calm to 10 full on: Seam's estimate from the drums, tempo and loudness"}. Click to change it.">⚡${energy10(T)}</button> ${layersOf().some(l => l.host === id) ? ' · <span class="on3" title="Something plays on top of this song">3</span>' : ''}</span>
+      <span class="m">${tempoBtn(T)}${gridWarn(T)} · ${keyBadge(T, true)} · <button class="energy ${T.energySet ? 'chg' : ''}" data-act="energy" title="${T.energySet ? 'Energy, as you set it' : "Energy, 1 calm to 10 full on: Seam's estimate from the drums, tempo and loudness"}. Click to change it.">⚡${energy10(T)}</button> ${layersOf().some(l => l.host === id) ? ' · <span class="on3" title="Something plays on top of this song">3</span>' : ''}</span>
       <span class="acts"><button data-act="left" ${i === 0 ? 'disabled' : ''} title="Move earlier">◀</button><button data-act="right" ${i === ids.length - 1 ? 'disabled' : ''} title="Move later">▶</button><button data-act="rm" title="Remove from playlist">✕</button></span>
     </div>`;
     if (i < ids.length - 1) {
@@ -893,7 +907,7 @@ function renderIdeas() {
   if (!A) { el.hidden = true; return; }
   // The answer is kept until something it depends on changes.
   const q = { next, dir: S.ideas.dir, skip: mixTracks(), library: [...S.tracks.values()] };
-  const ask = JSON.stringify([A.id, next?.id, q.dir, ids, [A, ...q.library].map(T => [S.cat.tag(T), T.bpm, T.gridConfidence, T.key?.camelot])]);
+  const ask = JSON.stringify([A.id, next?.id, q.dir, ids, [A, ...q.library].map(T => [S.cat.tag(T), T.bpm, T.gridConfidence, camelotOf(T)])]);
   if (S.ideas.ask !== ask) {
     const mine = S.ideas;
     mine.ask = ask; mine.failed = false;
@@ -948,6 +962,7 @@ const editor = new Editor($('#editor'), {
   onTempo: (T, r) => tempoMoving(T, r),
   onTempoDone: () => tempoChanged(),
   onStem: (T, k) => toggleStem(T, k),
+  onPitch: (T, n) => setPitch(T, n),
   onTempoBox: (T, at) => openTempo(S.mix.trackIds.indexOf(T.id), at),
   getStemPeaks: id => engine.ai.peaks(id),
   library: () => [...S.tracks.values()].sort((a, b) => a.name.localeCompare(b.name)),
@@ -1315,7 +1330,7 @@ function cantPlay(e, songs) {
   document.querySelector(`.song[data-id="${e.missing}"]`)?.scrollIntoView({ block: 'center' });
   toast(`${names.length > 1 ? `${names.length} songs aren't` : `${names[0]} isn't`} fully saved here. Tap Add audio and pick the file again. Your mix stays as it is.`);
 }
-function splitStatus(st) { $('#nowPlaying').textContent = st === 'stems' ? 'Splitting stems…' : ''; }
+function splitStatus(st) { $('#nowPlaying').textContent = st === 'stems' ? 'Splitting stems…' : st === 'pitch' ? 'Changing the pitch…' : ''; }
 function stopAll() {
   engine.stop();
   if (F.previewId) { findAudio.pause(); F.previewId = null; renderFind(); }
@@ -1727,7 +1742,7 @@ window.__seam = { S, engine, editor, addFiles, addToDeck3, loopDo };
 // ⋯ menus: close on a click outside, after choosing an action, or on Escape.
 document.addEventListener('click', e => {
   for (const d of document.querySelectorAll('details.menu[open]')) {
-    if (!d.contains(e.target) || e.target.closest('.menu-pop button')) d.open = false;
+    if (!d.contains(e.target) || e.target.closest('.menu:not(.keyset) .menu-pop button')) d.open = false;
   }
 });
 document.addEventListener('keydown', e => {
