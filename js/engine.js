@@ -7,7 +7,7 @@ import * as db from './db.js';
 import { PHONE } from './device.js';
 import { posAt, rateAt, timeAtPos, loopSemis } from './timeline.js';
 import { evalCurve, MAP, PARAMS, STEM_PARAM, usesStems, loopPlan } from './curves.js';
-import { wsola, wsolaReplay, pitchGlide, pitchReplay } from './stretch.js';
+import { wsola, wsolaSteps, wsolaReplay, pitchGlide, pitchReplay, StretchStream } from './stretch.js';
 import { STEMS } from './stems.js';
 import { StemService } from './stemsvc.js';
 import { AiStems } from './aistems.js';
@@ -35,14 +35,14 @@ export function paramAt(v, key, t) {
 
 // ---------- buffers that depend on the transition ----------
 const stretchCache = new Map();
-function stretched(ctx, buf, v) {
+function* stretchedSteps(ctx, buf, v) {
   const dur = v.D0 + v.R + 2 * XF;
   const key = `${buf.seamKey ?? v.track.id}|${v.p0.toFixed(4)}|${v.r0.toFixed(6)}|${(v.rho ?? 1).toFixed(6)}|${v.D0.toFixed(4)}|${v.R.toFixed(4)}|${buf.sampleRate}${v.follow ? [0.25, 0.5, 0.75, 1].map(u => '|' + posAt(v, v.Ts + u * v.D0).toFixed(3)).join('') : ''}`;
   if (stretchCache.has(key)) return stretchCache.get(key);
   const chans = [];
   for (let c = 0; c < buf.numberOfChannels; c++) chans.push(buf.getChannelData(c));
   const plan = [];
-  const out = wsola(chans, buf.sampleRate, v.p0, t => rateAt(v, v.Ts + t), dur, plan);
+  const out = yield* wsolaSteps(chans, buf.sampleRate, v.p0, t => rateAt(v, v.Ts + t), dur, plan);
   const b = ctx.createBuffer(out.length, out[0].length, buf.sampleRate);
   out.forEach((x, c) => b.copyToChannel(x, c));
   const entry = { buf: b, plan, key, stems: new Map() };
@@ -50,13 +50,12 @@ function stretched(ctx, buf, v) {
   while (stretchCache.size > 6) stretchCache.delete(stretchCache.keys().next().value);
   return entry;
 }
-const stretchedBuffer = (ctx, buf, v) => stretched(ctx, buf, v).buf;
 
 // A song whose tempo was changed plays, after its intro, at a steady speed rho with its key kept:
 // the part it plays from mix time a to its end is rendered once with WSOLA and cached.
 const tempoCache = new Map();
 export const steadyFrom = v => (v.follow ? v.end : Math.abs(v.r0 - (v.rho ?? 1)) > 1e-4 ? v.Ts + v.D0 + v.R : v.Ts);
-function tempoed(ctx, buf, v, a = steadyFrom(v)) {
+function* tempoedSteps(ctx, buf, v, a = steadyFrom(v)) {
   const rho = v.rho ?? 1, sr = buf.sampleRate;
   const p0 = Math.max(0, posAt(v, a) - 0.05), p1 = Math.min(buf.duration, posAt(v, steadyTo(v)) + 0.1);
   const key = `${buf.seamKey ?? v.track.id}|${rho.toFixed(6)}|${p0.toFixed(3)}|${p1.toFixed(3)}|${sr}`;
@@ -64,7 +63,7 @@ function tempoed(ctx, buf, v, a = steadyFrom(v)) {
   const chans = [];
   for (let c = 0; c < buf.numberOfChannels; c++) chans.push(buf.getChannelData(c));
   const plan = [];
-  const out = wsola(chans, sr, p0, () => rho, Math.max(0.05, (p1 - p0) / rho) + 2 * XF, plan);
+  const out = yield* wsolaSteps(chans, sr, p0, () => rho, Math.max(0.05, (p1 - p0) / rho) + 2 * XF, plan);
   const b = ctx.createBuffer(out.length, out[0].length, sr);
   out.forEach((x, c) => b.copyToChannel(x, c));
   const entry = { buf: b, plan, p0, rho, stems: new Map() };
@@ -72,17 +71,37 @@ function tempoed(ctx, buf, v, a = steadyFrom(v)) {
   while (tempoCache.size > 3) tempoCache.delete(tempoCache.keys().next().value);
   return entry;
 }
-export const prepareTempo = (ctx, buf, v) => { if (Math.abs((v.rho ?? 1) - 1) > 1e-4) tempoed(ctx, buf, v); if (v.G) glided(ctx, buf, v); };
+const finish = job => { for (;;) { const r = job.next(); if (r.done) return r.value; } };
+const tempoed = (...a) => finish(tempoedSteps(...a)), glided = (...a) => finish(glidedSteps(...a)), stretched = (...a) => finish(stretchedSteps(...a));
+// Lets the page do whatever is waiting. A message, because timers are held back in hidden pages.
+const breath = () => new Promise(f => { const c = new MessageChannel(); c.port1.onmessage = () => { c.port1.close(); f(); }; c.port2.postMessage(0); });
+// Does a job in slices of a few ms, so the page keeps moving and the music keeps playing. Gives up when alive() says no.
+async function soft(job, alive) {
+  for (let t = performance.now(); ;) {
+    const r = job.next();
+    if (r.done) return true;
+    if (performance.now() - t < 8) continue;
+    await breath();
+    if (!alive()) return false;
+    t = performance.now();
+  }
+}
+// Everything voice v needs stretched, made ahead of time and kept for scheduleVoice.
+async function stretchAhead(ctx, buf, v, alive = () => true) {
+  if (steadyFrom(v) > v.Ts && !(await soft(stretchedSteps(ctx, buf, v), alive))) return;
+  if (Math.abs((v.rho ?? 1) - 1) > 1e-4 && !(await soft(tempoedSteps(ctx, buf, v), alive))) return;
+  if (v.G) await soft(glidedSteps(ctx, buf, v), alive);
+}
 
 // Beat sync: the end of a song, from where it starts easing to the next song's tempo, with its key kept.
 const glideCache = new Map();
-function glided(ctx, buf, v) {
+function* glidedSteps(ctx, buf, v) {
   const { t0, p0, R, r1 } = v.G, dur = v.end - t0 + 2 * XF;
   const key = `${buf.seamKey ?? v.track.id}|${p0.toFixed(4)}|${(v.rho ?? 1).toFixed(6)}|${r1.toFixed(6)}|${R.toFixed(4)}|${dur.toFixed(3)}|${buf.sampleRate}`;
   if (glideCache.has(key)) return glideCache.get(key);
   const chans = [], plan = [];
   for (let c = 0; c < buf.numberOfChannels; c++) chans.push(buf.getChannelData(c));
-  const out = wsola(chans, buf.sampleRate, p0, t => rateAt(v, t0 + Math.max(1e-9, t)), dur, plan);
+  const out = yield* wsolaSteps(chans, buf.sampleRate, p0, t => rateAt(v, t0 + Math.max(1e-9, t)), dur, plan);
   const b = ctx.createBuffer(out.length, out[0].length, buf.sampleRate);
   out.forEach((x, c) => b.copyToChannel(x, c));
   const entry = { buf: b, plan, key, stems: new Map() };
@@ -437,6 +456,12 @@ export function scheduleVoice(ctx, out, v, buf, { toCtx, startT, stopT, stems = 
 }
 
 // ---------- live engine ----------
+const RIDE_XF = 0.02;
+// Where in its song a ride is at context time c.
+function rideAt(R, c) {
+  const s = R.segs.findLast(x => x.at <= c) || R.segs[0];
+  return s.p0 + (s.p1 - s.p0) * Math.max(0, Math.min(1, (c - s.at) / (s.end - s.at)));
+}
 export class Engine {
   constructor() {
     this.ctx = null;
@@ -542,6 +567,7 @@ export class Engine {
     const s = this.session;
     if (!s) return null;
     const c = this.ctx.currentTime, L = s.loop;
+    if (s.ride?.segs.length && c >= s.ride.segs[0].at) return timeAtPos(s.ride.v, rideAt(s.ride, c));
     if (L && c >= L.sw) return L.tb + ((c - L.cb) % L.Lout);  // going round a live loop
     return s.s + (c - s.t0);
   }
@@ -554,14 +580,14 @@ export class Engine {
     await this.resume();
     const token = {};
     this.pending = token;
-    const prep = await this.prepare(voices, from, onStatus);
+    const prep = await this.prepare(voices, from, onStatus, () => this.pending === token);
     if (this.pending !== token) return false;
     this.startSession(voices, prep, { from, until, onEnd, tag });
     return true;
   }
 
   // Pre-load (and pre-stretch, and split stems for) everything that starts in the next 20 s.
-  async prepare(voices, from, onStatus = null) {
+  async prepare(voices, from, onStatus = null, alive = () => true) {
     const first = voices.filter(v => v.end > from && v.Ts < from + 20);
     const muting = first.some(v => offStems(v).length);
     if (muting) onStatus?.('stems');
@@ -570,9 +596,8 @@ export class Engine {
     if (needStems) onStatus?.('stems');
     const stemSets = await Promise.all(first.map((v, i) => this.prepareStems(v, bufs[i])));
     if (needStems) onStatus?.(null);
-    await new Promise(r => setTimeout(r, 0));
-    first.forEach((v, i) => { if (steadyFrom(v) > v.Ts) stretchedBuffer(this.ctx, bufs[i], v); prepareTempo(this.ctx, bufs[i], v); });
-    return { first, stemSets };
+    for (let i = 0; i < first.length && alive(); i++) await stretchAhead(this.ctx, bufs[i], first[i], alive);
+    return { first, stemSets, bufs };
   }
 
   // at: the context time mix time `from` plays at (default: right away).
@@ -591,6 +616,61 @@ export class Engine {
     return sess;
   }
 
+  // ---------- tempo, while playing ----------
+  // Song `id` is playing on its own: play it at `rho` times its own speed from now on, key kept, a
+  // moment at a time, so you hear a tempo slider as it moves. swap() then hands over to the whole mix
+  // at the new tempo. False if it can't, such as during a transition: swap() still changes it then.
+  ride(id, rho) {
+    const sess = this.session;
+    if (!sess || sess.preview || sess.loop) return false;
+    if (sess.ride) {
+      if (sess.ride.v.track.id !== id) return false;
+      this.pending = {};                                  // a hand-over still being made is for the tempo before this one
+      sess.ride.rho = rho;
+      return true;
+    }
+    const now = this.now(), v = sess.voices.find(x => !x.layer && x.track.id === id && x.Ts <= now && now < x.end);
+    if (!v || !sess.started.has(v) || now < steadyFrom(v) || now + 0.5 > Math.min(steadyTo(v), v.out?.start ?? Infinity)
+      || sess.voices.some(o => o !== v && o.Ts < now + 0.5 && o.end > now)) return false;
+    this.pending = {};
+    const R = sess.ride = { v, rho, segs: [], nodes: [], next: 0 };
+    this.voiceBuffer(v).then(buf => { if (this.session === sess && sess.ride === R) this.startRide(sess, R, buf); });
+    return true;
+  }
+  startRide(sess, R, buf) {
+    const ctx = this.ctx, v = R.v, sw = Math.max(ctx.currentTime + 0.06, sess.t0 + 0.02), chans = [];
+    for (let c = 0; c < buf.numberOfChannels; c++) chans.push(buf.getChannelData(c));
+    R.stream = new StretchStream(chans, buf.sampleRate, posAt(v, sess.s + (sw - sess.t0)), v.rho ?? 1);
+    R.sr = buf.sampleRate; R.dur = buf.duration; R.next = sw;
+    R.gain = ctx.createGain(); R.gain.gain.value = 0;
+    R.loud = ctx.createGain(); R.loud.gain.value = loudGain(v.track);
+    R.gain.connect(R.loud).connect(this.master);
+    this.fillRide(sess);
+    R.gain.gain.setValueAtTime(0, sw); R.gain.gain.linearRampToValueAtTime(1, sw + RIDE_XF);
+    sess.bus.gain.setValueAtTime(1, sw); sess.bus.gain.linearRampToValueAtTime(0, sw + RIDE_XF);
+    for (const n of sess.nodes) { try { n.stop(sw + RIDE_XF + 0.01); } catch (e) { /* not started */ } }
+    R.timer = setInterval(() => this.fillRide(sess), 40);
+  }
+  // Keeps the next `ahead` seconds ready. Pieces overlap by 4 ms of the same sound, so they join unheard.
+  fillRide(sess, ahead = PHONE ? 0.35 : 0.22) {
+    const R = sess.ride, ctx = this.ctx, sr = R.sr, n = Math.round(0.08 * sr), xf = Math.round(0.004 * sr);
+    if (R.stream.p > R.dur - 0.15) { const cb = sess.onEnd; this.stop(); cb?.(); return; }
+    while (R.next < ctx.currentTime + ahead) {
+      if (R.next < ctx.currentTime + 0.005) R.next = ctx.currentTime + 0.02;   // the page was busy for too long
+      const first = !R.segs.length, p0 = R.stream.p, out = R.stream.next(n, R.rho, xf);
+      const b = ctx.createBuffer(out.length, n + xf, sr);
+      out.forEach((y, c) => {
+        for (let i = 0; i < xf; i++) { const w = (i + 0.5) / xf; if (!first) y[i] *= w; y[n + i] *= 1 - w; }
+        b.copyToChannel(y, c);
+      });
+      const src = ctx.createBufferSource(); src.buffer = b; src.connect(R.gain); src.start(R.next);
+      R.nodes.push(src); if (R.nodes.length > 40) R.nodes.shift();
+      R.segs.push({ at: R.next, end: R.next + n / sr, p0, p1: R.stream.p });
+      if (R.segs.length > 60) R.segs.splice(0, 20);
+      R.next += n / sr;
+    }
+  }
+
   // ---------- live loops ----------
   // Loops `beats` beats of voice v, like a DJ's loop button: from its next beat, or from song position
   // pb (where you tapped In). While it loops, a new length or a `shift` in beats changes it on the next
@@ -599,8 +679,9 @@ export class Engine {
   async liveLoop(v, { beats = null, pb = null, shift = 0 } = {}) {
     const sess = this.session;
     if (!sess || sess.preview || !v?.track?.bpm) return { ok: false, why: 'Play the mix first.' };
+    if (sess.ride) return { ok: false, why: 'Still changing the tempo. Try the loop again in a second.' };
     const buf = await this.voiceBuffer(v);
-    if (this.session !== sess) return { ok: false };
+    if (this.session !== sess || sess.ride) return { ok: false };
     const ctx = this.ctx, beat = 60 / v.track.bpm, nowMix = this.now(), cur = sess.loop?.v === v ? sess.loop : null;
     if (sess.loop && !cur) return { ok: false, why: 'Exit the loop on the other song first.' };
     if (cur?.exiting) return { ok: false };
@@ -688,22 +769,40 @@ export class Engine {
   }
 
   // Change the voices while they play, without a gap: the same moment carries on with the new ones.
-  async swap(voices, onStatus = null) {
+  // carry: { from, to }, the playing song's old and new voice, when the new ones run on another clock (a
+  // new tempo): then it's the same place in that song. Everything slow is done before the change.
+  async swap(voices, onStatus = null, carry = null) {
     const old = this.session;
     if (!old || old.preview || old.loop) return false;
-    const token = this.pending = {};
-    const prep = await this.prepare(voices, this.now(), onStatus);
-    if (this.session !== old || this.pending !== token || old.loop) return false;
-    const at = this.ctx.currentTime + 0.1, from = old.s + (at - old.t0);
-    if (from < old.s) return false;
-    clearInterval(old.timer);
-    old.bus.gain.setValueAtTime(1, at); old.bus.gain.linearRampToValueAtTime(0, at + 0.01);
-    setTimeout(() => { for (const n of old.nodes) { try { n.stop(); } catch (e) { /* done */ } } old.bus.disconnect(); }, 400);
+    const token = this.pending = {}, alive = () => this.session === old && this.pending === token && !old.loop;
+    const ctx = this.ctx, clock = c => old.s + (c - old.t0);
+    const there = c => (old.ride?.segs.length ? timeAtPos(carry?.to ?? old.ride.v, rideAt(old.ride, c)) : carry ? timeAtPos(carry.to, posAt(carry.from, clock(c))) : clock(c));
+    const prep = await this.prepare(voices, there(Math.max(ctx.currentTime, old.t0)), onStatus, alive);
+    if (!alive()) return false;
+    // A dry run into a graph nobody hears makes the stems and loops too, and shows how long scheduling takes here.
+    const dry = new OfflineAudioContext(2, 1, ctx.sampleRate), start = there(Math.max(ctx.currentTime, old.t0));
+    const pass = (v, i) => scheduleVoice(dry, dry.destination, v, prep.bufs[i], { toCtx: x => Math.max(0, x - start), startT: Math.max(start, v.Ts), stopT: v.end, stems: prep.stemSets[i] });
+    for (let i = 0; i < prep.first.length; i++) {
+      if (old.ride?.stream) this.fillRide(old, 1.5);
+      pass(prep.first[i], i);
+      await breath();
+      if (!alive()) return false;
+    }
+    const t = performance.now();
+    prep.first.forEach(pass);                             // all made now: this is what scheduling alone takes
+    const at = Math.max(ctx.currentTime + 0.1 + Math.min(0.6, 1.5 * (performance.now() - t) / 1000), old.t0 + 0.02);
+    if (old.ride?.stream) this.fillRide(old, at - ctx.currentTime + 0.1);
+    if (this.session !== old) return false;
+    const from = Math.max(0, there(at)), was = old.ride?.gain ?? old.bus, xf = carry ? RIDE_XF : 0.01;
+    clearInterval(old.timer); clearInterval(old.ride?.timer);
+    was.gain.setValueAtTime(1, at); was.gain.linearRampToValueAtTime(0, at + xf);
+    setTimeout(() => { for (const n of [...old.nodes, ...(old.ride?.nodes || [])]) { try { n.stop(); } catch (e) { /* done */ } } old.bus.disconnect(); old.ride?.loud?.disconnect(); }, (at - ctx.currentTime) * 1000 + 300);
     const next = this.startSession(voices, prep, { from, until: old.until, onEnd: old.onEnd, tag: old.tag, at });
-    next.bus.gain.setValueAtTime(0, at); next.bus.gain.linearRampToValueAtTime(1, at + 0.01);
+    next.bus.gain.setValueAtTime(0, at); next.bus.gain.linearRampToValueAtTime(1, at + xf);
     return true;
   }
 
+  get riding() { return !!this.session?.ride; }
   get looping() { const L = this.session?.loop; return L ? { v: L.v, beats: L.beats, exiting: !!L.exiting } : null; }
   get loopRange() { const L = this.session?.loop; return L ? { pb: L.pb, Lsrc: L.Lsrc, beats: L.beats } : null; }
 
@@ -715,17 +814,18 @@ export class Engine {
     clearInterval(sess.timer);
     const t = this.ctx.currentTime;
     sess.bus.gain.setTargetAtTime(0, t, 0.015);
-    for (const g of sess.loop ? [sess.loop.gain] : []) g.gain.setTargetAtTime(0, t, 0.015);
+    clearInterval(sess.ride?.timer);
+    for (const g of [sess.loop?.gain, sess.ride?.gain]) g?.gain.setTargetAtTime(0, t, 0.015);
     setTimeout(() => {
-      for (const s of sess.nodes) { try { s.stop(); } catch (e) { /* already stopped */ } }
-      sess.bus.disconnect();
+      for (const s of [...sess.nodes, ...(sess.ride?.nodes || [])]) { try { s.stop(); } catch (e) { /* already stopped */ } }
+      sess.bus.disconnect(); sess.ride?.loud?.disconnect();
       for (const g of sess.loopNodes || []) g.disconnect();
     }, 150);
   }
 
   tick() {
     const sess = this.session;
-    if (!sess || sess.loop) return;   // a live loop holds the mix where it is
+    if (!sess || sess.loop || sess.ride) return;   // a live loop holds the mix where it is; a ride plays by itself
     const now = this.now();
     const tail = v => (v.out?.fx ? 2 : 0);
     const endAll = sess.until ?? Math.max(...sess.voices.map(v => v.end + tail(v))) + 1;
@@ -742,8 +842,9 @@ export class Engine {
       if (v.Ts - now < 40) {  // pre-buffer well ahead of the window
         sess.loading.add(v);
         this.voiceBuffer(v).then(async buf => {
-          const stems = sess.stemsFor.get(v) || await this.prepareStems(v, buf);
-          if (this.session !== sess) return;
+          const ready = sess.stemsFor.get(v), stems = ready || await this.prepareStems(v, buf);
+          if (!ready) await stretchAhead(this.ctx, buf, v, () => this.session === sess);
+          if (this.session !== sess || sess.ride) { sess.loading.delete(v); return; }
           sess.loading.delete(v); sess.started.add(v);
           const startT = Math.max(sess.s, v.Ts, this.now() + 0.05);
           const stopT = sess.until != null ? Math.min(v.end, sess.until) : v.end;

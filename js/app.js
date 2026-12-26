@@ -96,15 +96,35 @@ const playBpm = T => T.bpm * rhoOf(T);
 // song that's playing.
 function tempoChanged() {
   saveMix();
-  const now = S.play?.kind === 'mix' ? engine.now() : null;
-  const old = S.play?.voices, v = old && now != null ? old.filter(x => x.Ts <= now && now < x.end).pop() : null;
-  const at = v ? { i: old.indexOf(v), p: posAt(v, now) } : null;
+  clearTimeout(tempoMoving.t);
   renderStrip();
   if (S.draft && editor.tr) { editor.recalc(); editor.refreshHeads(); editor.draw(); renderControls(); }
-  if (at && !$('#shuffleChk').checked) {
-    const vs = fullTimeline(), nv = vs[at.i];
-    if (nv) startMix(Math.max(nv.Ts, timeAtPos(nv, at.p)), vs);
+  retime();
+}
+// The playing mix carries on at the new tempos, from the same place in the song that's on, without a gap.
+async function retime() {
+  const now = S.play?.kind === 'mix' && !S.play.shuffled ? engine.now() : null, play = S.play;
+  const v = now != null && play.voices.filter(x => !x.layer && x.Ts <= now && now < x.end).pop();
+  if (!v) return;
+  if (engine.looping) { S.tempoLate = true; toast('You\'ll hear that once you leave the loop.'); return; }
+  const vs = fullTimeline(), to = vs.find(x => !x.layer && x.track.id === v.track.id);
+  if (!to) return;
+  if (Math.abs(rhoOf(v.track) - (v.rho ?? 1)) > 1e-6) engine.ride(v.track.id, rhoOf(v.track));   // heard at once
+  try {
+    if (await engine.swap(vs, splitStatus, { from: v, to }) && S.play === play) play.voices = vs;
+  } catch (e) {
+    console.warn(e);
+    if (S.play === play) startMix(timeAtPos(to, posAt(v, engine.now())), vs);
   }
+}
+// A tempo slider on the move: song T plays at r times its own speed, and you hear and see it right away.
+function tempoMoving(T, r) {
+  setTempo(T, r);
+  if (S.play?.kind === 'mix' && !S.play.shuffled) engine.ride(T.id, rhoOf(T));
+  const b = document.querySelector(`#strip .card[data-i="${S.mix.trackIds.indexOf(T.id)}"] .tempo`);
+  if (b) b.outerHTML = tempoBtn(T);
+  clearTimeout(tempoMoving.t);
+  tempoMoving.t = setTimeout(tempoChanged, 700);       // some browsers don't say when you let go where you started
 }
 
 // In-page dialog (the hosted page can't use alert/confirm/prompt).
@@ -149,6 +169,7 @@ const layerList = () => layersOf().map(l => ({ ...l, track: S.tracks.get(l.t) })
 // Hear Deck 3 and stem changes at once, in whatever is playing.
 function playLayers() {
   if (S.play?.kind !== 'mix') return;
+  if (engine.riding && !S.play.shuffled) { retime(); return; }   // a new tempo is on its way: this goes with it
   const songs = S.play.voices.filter(v => !v.layer);
   for (const v of songs) v.stems = v.track.stems;
   if (engine.looping) { toast('You\'ll hear that once you leave the loop.'); S.layersLate = true; return; }
@@ -586,6 +607,7 @@ $('#mixOn').addEventListener('change', e => {
 function renderStrip() {
   const el = $('#strip');
   const ids = S.mix.trackIds;
+  document.body.classList.toggle('nosongs', !ids.length);
   const on = S.mix.mixOn !== false;
   $('#mixState').textContent = !ids.length ? '' : on ? `${ids.length} songs` : `${ids.length} songs · Mix is off, songs play back to back`;
   $('#reorderBtn').disabled = ids.length < 3;
@@ -666,7 +688,9 @@ function openTempo(i, anchor) {
   pop.style.top = (box.bottom + 6 + window.scrollY) + 'px';
   pop.oninput = e => {
     if (e.target.id === 'tpRange') {
-      setRho(1 + e.target.value / 100);
+      tempoMoving(T, 1 + e.target.value / 100);
+      if (!editor.live && editor.tr) { editor.recalc(); editor.draw(); }
+      editor.tempoHeads();
       pop.querySelector('#tpBpm').value = playBpm(T).toFixed(1);
       const pct = (rhoOf(T) - 1) * 100;
       pop.querySelector('.pct').textContent = `${pct >= 0 ? '+' : ''}${pct.toFixed(1)}%`;
@@ -812,7 +836,7 @@ const editor = new Editor($('#editor'), {
   onChange: () => { markDirty(); renderControls(); },
   onTrackChange: T => { if (T.rho) setTempo(T, T.rho); regrid(T); T.gridBy = 'hand'; delete T.pulse; saveTrack(T); refreshAutos(T.id); renderLibrary(); renderStrip(); renderControls(); },
   onSeekMix: t => seekMix(t),
-  onTempo: (T, r) => setTempo(T, r),
+  onTempo: (T, r) => tempoMoving(T, r),
   onTempoDone: () => tempoChanged(),
   onStem: (T, k) => toggleStem(T, k),
   onTempoBox: (T, at) => openTempo(S.mix.trackIds.indexOf(T.id), at),
@@ -1205,7 +1229,7 @@ async function loopDo(what) {
   if (!v) return;
   const beat = 60 / T.bpm, here = T.firstBeat + Math.round((posAt(v, engine.now()) - T.firstBeat) / beat) * beat;
   let r;
-  if (what === 'exit') { await engine.exitLoop(); if (S.layersLate && S.play) { S.layersLate = false; setTimeout(playLayers, 300); } return; }
+  if (what === 'exit') { await engine.exitLoop(); if (S.play && (S.layersLate || S.tempoLate)) { const t = S.tempoLate; S.layersLate = S.tempoLate = false; if (t) retime(); else playLayers(); } return; }
   if (what === 'in') { S.loopIn = S.loopIn ? null : { v, p: here }; return; }
   if (what === 'out') {
     if (S.loopIn?.v !== v) { toast('Tap In where the loop should start, then Out where it should end.'); return; }
@@ -1220,6 +1244,19 @@ async function loopDo(what) {
   if (r && !r.ok && r.why) toast(r.why);
 }
 $('#loopbar').addEventListener('click', e => { const w = e.target.closest('[data-l]')?.dataset.l; if (w) loopDo(w); });
+
+// ---------- phone: one screen at a time ----------
+// On a phone the decks, the mixing controls and the playlist each get the whole screen, so none of
+// them has to be scrolled to. Wider screens show all of it at once.
+function setTab(tab) {
+  document.body.dataset.tab = tab;
+  for (const b of document.querySelectorAll('#ptabs button')) b.setAttribute('aria-selected', String(b.dataset.tab === tab));
+  $('.work').scrollTop = 0;
+  editor.resize();
+}
+$('#ptabs').addEventListener('click', e => { const t = e.target.closest('[data-tab]')?.dataset.tab; if (t) setTab(t); });
+$('#strip').addEventListener('click', e => { if (e.target.closest('[data-sel]') && window.innerWidth <= 760) setTab('decks'); });
+setTab('decks');
 
 // ---------- sidebar ----------
 function setSide(on, keep = true) {

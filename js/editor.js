@@ -51,6 +51,11 @@ export class Editor {
     this.buildDeck3();
 
     new ResizeObserver(() => this.resize()).observe(this.wrap);
+    this.work = root.closest('.work');
+    if (this.work) {                                     // on a phone the waveforms take the height that's left
+      const ro = new ResizeObserver(() => { if (window.innerWidth <= 760 || this.phone) { this.layout(); this.draw(); } });
+      for (const el of [this.work, root.querySelector('.panels'), root.querySelector('.loopbar')]) if (el) ro.observe(el);
+    }
     for (const [ev, f] of [['pointerdown', 'down'], ['pointermove', 'move'], ['pointerup', 'up'], ['pointercancel', 'up'], ['dblclick', 'dbl'], ['contextmenu', 'ctxmenu']]) this.cv.addEventListener(ev, e => this[f](e));
     this.cv.addEventListener('wheel', e => this.wheel(e), { passive: false });
     this.cv.addEventListener('pointerleave', () => { this.hover = null; this._hk = ''; if (!this.live) this.draw(); });
@@ -70,9 +75,9 @@ export class Editor {
       <div class="dkt"><span class="cuepos muted"></span><span class="spacer"></span>
         <button data-act="nudgeL" title="Nudge this song 10 ms earlier" aria-label="Nudge 10 ms earlier">‹</button><button data-act="nudgeR" title="Nudge this song 10 ms later" aria-label="Nudge 10 ms later">›</button></div>`;
     const side = () => (i === this.deckA ? 'a' : 'b');
-    // Tempo works while playing too: the sound follows when you let go.
+    // Tempo works while playing too: you hear and see it as the slider moves.
     const cur = () => { const m = this.live || this; return this.live || this.tr ? (i === m.deckA ? m.A : m.B) : null; };
-    const pitch = el.querySelector('.pitch'), tempo = (pct, done) => { const T = cur(); if (!T) return; this.onTempo(T, 1 + pct / 100); if (!this.live) { this.recalc(); this.draw(); } this.refreshHeads(); if (done) this.onTempoDone(); };
+    const pitch = el.querySelector('.pitch'), tempo = (pct, done) => { const T = cur(); if (!T) return; this.onTempo(T, 1 + pct / 100); if (!this.live) { this.recalc(); this.draw(); } if (done) { this.refreshHeads(); this.onTempoDone(); } else this.tempoHeads(); };
     pitch.addEventListener('input', () => tempo(+pitch.value));
     pitch.addEventListener('change', () => tempo(+pitch.value, true));
     el.querySelector('.pct').addEventListener('click', () => tempo(0, true));
@@ -347,9 +352,22 @@ export class Editor {
       this.drawMini(mini, T, s, D ? this.pos(m, side, D) : null, off, T.stems);
       if (this.live) { q('.cuepos').textContent = ''; return; }
       const cue = side === 'a' ? this.tr.aOut : this.tr.bIn, n = (cue - T.firstBeat) / beat + 1e-6;
-      q('.cuepos').textContent = cue < 0 ? `starts ${(-cue / this.timing.r).toFixed(1)} s in` : `${fmt(cue)} · bar ${Math.floor(n / 4) + 1}.${Math.floor(((n % 4) + 4) % 4) + 1}`;
+      q('.cuepos').innerHTML = cue < 0 ? `starts ${(-cue / this.timing.r).toFixed(1)} s in` : `${fmt(cue)} · <span class="long">bar </span>${Math.floor(n / 4) + 1}.${Math.floor(((n % 4) + 4) % 4) + 1}`;
     });
     this.placeMarks();
+  }
+  // Just the tempo numbers, while a slider moves.
+  tempoHeads() {
+    const m = this.live || this;
+    this.panels.forEach((el, i) => {
+      const T = this.tr || this.live ? (i === m.deckA ? m.A : m.B) : null;
+      if (!T) return;
+      const pct = (rhoOf(T) - 1) * 100, chg = Math.abs(pct) > 0.05, p = el.querySelector('.pct'), s = el.querySelector('.pitch');
+      p.textContent = `${chg && pct > 0 ? '+' : ''}${chg ? pct.toFixed(1) : '0'}%`; p.disabled = !chg; el.classList.toggle('chg', chg);
+      if (document.activeElement !== s) s.value = pct.toFixed(1);
+      if (!this.live) el.querySelector('.tmeta b').textContent = (T.bpm * rhoOf(T)).toFixed(1);
+    });
+    if (this.live) this.liveHeads();
   }
   // Tempo, time left and beat lights, while playing.
   liveHeads() {
@@ -358,7 +376,7 @@ export class Editor {
       const v = i === m.deckA ? m.vA : m.vB;
       if (!v) return;
       const on = m.now >= v.Ts && m.now < v.end, rate = rateAt(v, Math.max(v.Ts, m.now)), text = on ? `−${mmss(v.end - m.now)}` : `in ${mmss(v.Ts - m.now)}`;
-      const c = el.querySelector('.cuepos'), b = el.querySelector('.tmeta b'), bpm = (v.track.bpm * rate).toFixed(1);
+      const c = el.querySelector('.cuepos'), b = el.querySelector('.tmeta b'), bpm = (v.track.bpm * rate * rhoOf(v.track) / (v.rho ?? 1)).toFixed(1);   // where the slider is, also before the mix has caught up
       if (c.textContent !== text) c.textContent = text;
       if (b.textContent !== bpm) b.textContent = bpm;
       const k = on && gridOk(v.track) ? ((Math.floor((posAt(v, m.now) - v.track.firstBeat) * v.track.bpm / 60 + 1e-6) % 4) + 4) % 4 : -1;
@@ -368,12 +386,20 @@ export class Editor {
 
   // ---------- layout and coordinates ----------
   layout() {
-    const phone = window.innerWidth <= 760, h = phone ? 84 : 142, m = this.live || this, on3 = !!m.vL?.length, g = 6;
-    this.lanes = [[RULER, h], [RULER + h + g, h], [RULER + 2 * (h + g), on3 ? (phone ? 72 : 118) : 34]];
-    const H = this.lanes[2][0] + this.lanes[2][1];
+    const phone = window.innerWidth <= 760, m = this.live || this, on3 = !!m.vL?.length, g = 6, h3 = phone ? (on3 ? 52 : 0) : on3 ? 118 : 34;
+    const h = phone ? this.phoneLane(RULER + g + (h3 ? h3 + g : 0)) : 142;
+    this.lanes = [[RULER, h], [RULER + h + g, h], [RULER + 2 * (h + g), h3]];
+    const H = h3 ? this.lanes[2][0] + h3 : this.lanes[1][0] + h;
     this.panels.concat(this.panel3).forEach((el, i) => { el.style.height = phone ? '' : this.lanes[i][1] + 'px'; });
     this.phone = phone;
     if (H !== this.cssH) this.size(this.cssW, H);
+  }
+  // How tall each song's waveform can be on a phone, so that the decks fill the screen and no more.
+  phoneLane(rest) {
+    if (!this.work || document.body.dataset.tab !== 'decks') return 64;
+    const st = getComputedStyle(this.work), room = this.work.clientHeight - parseFloat(st.paddingTop) - parseFloat(st.paddingBottom);
+    const others = this.root.offsetHeight - this.wrap.offsetHeight;
+    return Math.max(38, Math.min(130, Math.floor((room - others - rest) / 2)));
   }
   size(w, h) {
     this.cssW = w; this.cssH = h;
@@ -464,7 +490,7 @@ export class Editor {
     const [top, h] = this.laneOf('b'), wait = m.base - m.now, g = this.g;
     if (wait * this.view.pps < this.cssW / 2) return;
     g.font = `500 12px ${FONT}`; g.textBaseline = 'middle'; g.textAlign = 'center'; g.fillStyle = '#8b919b';
-    g.fillText(`Next: ${m.B.name.slice(0, 46)}, in ${mmss(wait)}`, this.cssW / 2, top + h / 2);
+    g.fillText(`Next: ${m.B.name.slice(0, this.phone ? 28 : 46)}, in ${mmss(wait)}`, this.cssW / 2, this.phone ? top + (h - 19) / 2 : top + h / 2);
     g.textAlign = 'left';
   }
 
