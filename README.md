@@ -46,15 +46,17 @@ another song already follows, the ideas fit between the two.
   one, add its audio file.
 - **Smart Reorder** also puts songs that sound alike next to each other.
 - Songs are recognised by file name, best as "Artist - Title".
-- **A song that isn't in the catalogue is listened to.** Seam runs a small network on 90 seconds of its
-  audio, in this browser (about a second per song, once), and gets the same kind of fingerprint, energy
-  and mood. So it gets sound matches as a playing song, and is suggested from your library like any
-  other. These matches are close but less exact than the catalogue's own.
+- **A song that isn't in the catalogue is listened to.** Seam measures 90 seconds of it in this browser
+  (once per song) and the server's model turns that into the same kind of fingerprint, energy and mood. So
+  it gets sound matches as a playing song, and is suggested from your library like any other. These matches
+  are close but less exact than the catalogue's own.
 
-The catalogue is `catalogue/catalogue.json`, and the listener's weights are `catalogue/ear.json` (neither
-is in git). The recommender rewrites both after every run (`python -m songrec.cli seam`), and they only
-work as a pair. Without the catalogue the button is hidden and Seam works as before; without the
-listener, songs outside the catalogue get ideas from tempo and key only.
+The catalogue and the model are on a small server, the recommender's `ideas-server`, and never reach the
+browser: Seam asks a question and gets back up to 8 songs. It sends the names, BPM and keys of the songs in your
+library, and for songs it measured, how loud each pitch band is over time. It never sends audio, and the server
+stores nothing. The server's address is `LIVE` in `js/catalogue.js`; while that is empty the live site has no
+Ideas button. Seam on this computer uses `http://127.0.0.1:8130`. If the server can't be reached, everything
+else in Seam works as before.
 
 ## A transition
 
