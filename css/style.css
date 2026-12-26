@@ -183,6 +183,12 @@ body.moves.side-off .library { transition: margin-left .2s ease, visibility 0s .
 .ow { position: relative; min-width: 0; }
 .over .mini { display: block; height: 40px; }
 .mk { position: absolute; top: -2px; bottom: -2px; width: 2px; margin-left: -1px; background: #fff; border-radius: 1px; pointer-events: none; box-shadow: 0 0 0 1px #0009; }
+.wedge { position: absolute; top: 0; bottom: 0; width: 14px; cursor: ew-resize; touch-action: none; }
+.wedge[hidden] { display: none; }
+.wedge::after { content: ''; position: absolute; top: 0; bottom: 0; width: 5px; background: var(--gold); }
+.wedge.l { transform: translateX(-100%); } .wedge.l::after { right: 0; border-radius: 4px 0 0 4px; } .wedge.r::after { left: 0; border-radius: 0 4px 4px 0; }
+.wedge:hover::after, .wedge.on::after { background: #fff1c4; }
+@media (pointer: coarse) { .wedge { width: 26px; top: -3px; bottom: -3px; } }
 .wavebar { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }
 .seg { display: inline-flex; gap: 2px; padding: 2px; border-radius: 999px; background: var(--panel2); }
 .seg button { min-height: 28px; padding: 3px 12px; background: none; color: var(--muted); }
