@@ -5,7 +5,7 @@
 // All automation is scheduled on the audio clock. The same graph code renders offline for tests.
 import * as db from './db.js';
 import { PHONE } from './device.js';
-import { posAt, rateAt, timeAtPos, loopSemis, mixLoop } from './timeline.js';
+import { posAt, rateAt, timeAtPos, loopSemis, mixLoop, loopNow } from './timeline.js';
 import { evalCurve, MAP, PARAMS, STEM_PARAM, usesStems, loopPlan } from './curves.js';
 import { wsola, wsolaSteps, wsolaReplay, pitchGlide, pitchReplay, StretchStream } from './stretch.js';
 import { STEMS } from './stems.js';
@@ -731,7 +731,7 @@ export class Engine {
   // The song looping in a transition right now, if any.
   get mixLooping() {
     const t = this.session && !this.session.loop ? this.now() : null;
-    return t == null ? null : this.session.voices.find(v => v.out?.live && t >= v.out.start && t < Math.min(v.end, v.out.live.until ?? Infinity)) || null;
+    return t == null ? null : this.session.voices.find(v => !v.layer && t < v.end && loopNow(v, t)) || null;
   }
 
   // The loop's audio: [pb, pb + Lsrc) of the song at tempo rho (key kept), with its end
@@ -771,7 +771,7 @@ export class Engine {
   // voices that play from now on, as liveLoop does.
   async exitLoop() {
     const sess = this.session, L = sess?.loop, M = this.mixLooping;
-    if (M) return M.out.live.exiting ? false : (await this.loopInMix(M, { exit: true })).voices || false;
+    if (M) return loopNow(M, this.now())?.exiting ? false : (await this.loopInMix(M, { exit: true })).voices || false;
     if (!L || L.exiting) return false;
     L.exiting = true;
     const from = L.again ? L.tb : L.tb + L.Lout;         // mix time right after the loop
@@ -826,8 +826,8 @@ export class Engine {
 
   get riding() { return !!this.session?.ride; }
   get looping() {
-    const L = this.session?.loop, M = this.mixLooping;
-    return L ? { v: L.v, beats: L.beats, exiting: !!L.exiting } : M ? { v: M, beats: M.out.live.beats, exiting: !!M.out.live.exiting, inMix: true } : null;
+    const L = this.session?.loop, M = this.mixLooping, N = M && loopNow(M, this.now());
+    return L ? { v: L.v, beats: L.beats, exiting: !!L.exiting } : N ? { v: M, beats: N.beats, exiting: !!N.exiting, inMix: true, planned: !!N.planned } : null;
   }
   get loopRange() { const L = this.session?.loop; return L ? { v: L.v, pb: L.pb, Lsrc: L.Lsrc, beats: L.beats } : null; }
 
