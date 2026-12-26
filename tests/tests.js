@@ -14,6 +14,9 @@ import { Editor, NUDGE } from '../js/editor.js';
 import { structure, cuePoints, phraseOffset } from '../js/sections.js';
 import { lowToHigh, energyOf, energyLevel } from '../js/auto.js';
 import { drumBeat } from '../js/drumbeat.js';
+import { findBeat } from '../js/beat.js';
+import { pickTransitions, judge, title, FEATURES } from '../js/picker.js';
+import { Taste, hits } from '../js/taste.js';
 import { StemService } from '../js/stemsvc.js';
 import { wsola, StretchStream } from '../js/stretch.js';
 
@@ -1034,6 +1037,48 @@ await test('Beat from the drums: a steady drum stem gives the tempo and the 1, n
   const g = drumBeat(x, sr), none = drumBeat({ ...x, drums: x.drums.map(() => (rand() - 0.5) * 0.2) }, sr);
   const off = g && Math.abs(((g.firstBeat - 1.2 + 1.2) % 2.4 + 2.4) % 2.4 - 1.2);
   return { ok: !!g && near(g.bpm, 100, 0.1) && off < 0.06 && none === null, detail: g ? `${g.bpm} BPM, first bar at ${g.firstBeat} s (bars start at 1.2 s + 2.4 s each)` : 'no beat found' };
+});
+
+await test('Beat finder: swung drums under a loud tune, off-beat hats and a late start still give the beat', () => {
+  // 93 BPM with triplet hits, a melody that ignores the beat, and nothing but the melody for 12 s. The old finder locked on to 4:3.
+  const sr = 11025, dur = 90, n = sr * dur, P = 60 / 93, x = new Float32Array(n);
+  const hit = (t, f, g, len) => { const a = Math.round(t * sr); for (let i = 0; i < len && a + i < n; i++) x[a + i] += g * Math.exp(-4 * i / len) * (f ? Math.sin(2 * Math.PI * f * i / sr) : rand()); };
+  for (let b = Math.ceil(12 / P); b * P < dur - 1; b++) { hit(0.2 + b * P, 60, b % 4 ? 0.5 : 0.7, 1500); if (b % 2) hit(0.2 + b * P, 0, 0.3, 900); hit(0.2 + (b + 2 / 3) * P, 0, 0.25, 400); }
+  for (let t = 0, k = 0; t < dur - 1; t += 0.37 + 0.2 * Math.abs(rand()), k++) hit(t, [330, 392, 440, 523][k % 4], 0.35, 4000);
+  const g = findBeat(x, sr), off = ((g.firstBeat - 0.2) / P % 1 + 1) % 1;
+  return { ok: g.conf >= GRID_OK && near(g.bpm, 93, 0.1) && Math.min(off, 1 - off) < 0.05, detail: `${g.bpm} BPM (93), confidence ${g.conf}, beats off by ${(Math.min(off, 1 - off) * P * 1000).toFixed(0)} ms` };
+});
+
+// ---------- the transition picker ----------
+await test('Picker: three different, valid choices per pair, on the songs\' own bars, and not the same for every pair', () => {
+  const song = (id, bpm, camelot, sung) => {                     // 96 bars; sung(bar) says where the voice is
+    const n = 96, bar = 240 / bpm, dur = n * bar + 1, e = Array.from({ length: n }, (_, i) => (i < 8 || i >= 88 ? 0.45 : i % 32 < 8 ? 0.6 : 0.95)), len = Math.round(dur * 100), flat = v => new Float32Array(len).fill(v);
+    const stems = { drums: new Uint8Array(len).fill(200), bass: new Uint8Array(len).fill(180), other: new Uint8Array(len).fill(160), vocals: Uint8Array.from({ length: len }, (_, i) => (sung(Math.floor(i / 100 / bar)) ? 220 : 4)) };
+    return { T: { id, name: id, bpm, firstBeat: 0, gridConfidence: 1, duration: dur, key: { camelot }, peaks: { low: flat(0.6), mid: flat(0.5), high: flat(0.4) }, phrases: [],
+      bars: { energy: e, low: e.map(v => v * 0.5), mid: e.map((v, i) => (sung(i) ? 0.35 : 0.2)), high: e.map(v => v * 0.2), density: e } }, stems };
+  };
+  const always = song('always', 124, '8A', i => i > 3), gaps = song('gaps', 126, '8A', i => i % 16 < 8), far = song('far', 125, '3B', i => i > 15), slow = song('slow', 88, '1A', () => false), all = [always, gaps, far, slow];
+  const stems = T => all.find(s => s.T === T).stems, bad = [], first = new Set(), i = k => FEATURES.indexOf(k);
+  for (const a of all) for (const b of all) if (a !== b) {
+    const r = pickTransitions(a.T, b.T, { stems, sync: true }), at = `${a.T.id}>${b.T.id}`;
+    if (r.length !== 3 || new Set(r.map(o => o.kind)).size !== 3) bad.push(`${at}: ${r.map(o => o.kind)}`);
+    for (const o of r) { const errs = validateTransition(o.tr); if (errs.length) bad.push(`${at}: ${errs}`); if (!o.why || !title(o.tr)) bad.push(`${at}: no words`); }
+    if (r[0]?.x[i('voices')] > 0.1) bad.push(`${at}: two voices at once`);
+    first.add(JSON.stringify(r[0]?.tr.styles));
+  }
+  return { ok: !bad.length && first.size >= 3, detail: bad.join('; ') || `12 pairs, ${first.size} different first choices` };
+});
+
+await test('Picker taste: nothing changes without saves, a few saves nudge it, and it is kept and forgotten', () => {
+  const kept = new Map(), store = { getItem: k => kept.get(k) ?? null, setItem: (k, v) => kept.set(k, v) }, n = FEATURES.length, L = FEATURES.indexOf('length');
+  const x = () => FEATURES.map(() => (rand() + 1) / 2), t = new Taste(judge, n, store), zero = t.score(x());
+  const pair = () => { const p = [x(), x(), x()].sort((a, b) => b[L] - a[L]); return { win: p[0], lose: p.slice(1) }; };   // someone who likes long mixes
+  const unseen = Array.from({ length: 80 }, pair), before = hits(unseen, judge);
+  for (let i = 0; i < 40; i++) { const p = pair(); t.add('p' + i, p.win, p.lose, i < 39); }
+  t.add('p39', t.picks[39].win, t.picks[39].lose);
+  const after = hits(unseen, v => judge(v) + t.score(v)), again = new Taste(judge, n, store), same = again.count === 40 && near(again.score(unseen[0].win), t.score(unseen[0].win), 1e-9);
+  again.forget();
+  return { ok: zero === 0 && after > before + 0.1 && same && again.score(unseen[0].win) === 0 && new Taste(judge, n, store).count === 0, detail: `on pairs it was not shown, it guesses ${(100 * before).toFixed(0)}% → ${(100 * after).toFixed(0)}% after 40 saves` };
 });
 
 await test('Low to high: the set never steps down in energy, and near-equal songs swap for a better fit', () => {
