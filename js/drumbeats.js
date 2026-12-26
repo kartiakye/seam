@@ -1,5 +1,7 @@
-// Looks for the beat in the drums of songs that seem to have none, once their AI stems are ready.
+// Listens again for the beat of songs an older version of Seam listened to, and looks for one in the
+// drums of songs that still seem to have none, once their AI stems are ready.
 import { gridOk } from './timeline.js';
+import { BEAT_V, monoOf } from './beat.js';
 
 const SR = 11025;
 
@@ -23,26 +25,34 @@ function mono(stems, len, buffer) {
 }
 
 export class DrumBeats {
-  // onBeat(T, beat): beat is { bpm, firstBeat, conf }, or null if the drums don't tell either.
+  // onBeat(T, beat): beat is { bpm, firstBeat, conf }, or null if there is none to be found.
   constructor(engine, onBeat) { this.engine = engine; this.onBeat = onBeat; this.failed = new Set(); this.running = null; }
 
   run(tracks) { return (this.running = (this.running || Promise.resolve()).then(() => this.work(tracks))); }
   async work(tracks) {
-    const wants = T => T && !gridOk(T) && T.gridBy !== 'hand' && !T.drumsTried && !this.failed.has(T.id) && this.engine.ai.has(T.id);
+    const whole = T => T.beatV !== BEAT_V, drums = T => !gridOk(T) && T.drumsV !== BEAT_V && this.engine.ai.has(T.id);
+    const wants = T => T && T.gridBy !== 'hand' && !this.failed.has(T.id) && (whole(T) || drums(T));
     const todo = [...new Set(tracks)].filter(wants);
     if (!todo.length) return;
     const w = new Worker(new URL('./drumbeat-worker.js', import.meta.url), { type: 'module' });
     try {
       for (const T of todo) {
-        if (!wants(T)) continue;
         try {
-          const { len, data } = await this.engine.ai.load(T.id);
-          const stems = mono(data, len, await this.engine.getBuffer(T.id));
-          this.onBeat(T, await new Promise((resolve, reject) => {
+          const ask = (stems, sr) => new Promise((resolve, reject) => {
             w.onmessage = ({ data: d }) => (d.error ? reject(new Error(d.error)) : resolve(d.beat));
             w.onerror = e => reject(new Error(e.message || 'the beat finder stopped'));
-            w.postMessage({ stems, sr: SR }, Object.values(stems).map(x => x.buffer));
-          }));
+            w.postMessage({ stems, sr }, Object.values(stems).map(x => x.buffer));
+          });
+          if (wants(T) && whole(T)) {
+            const { x, sr } = monoOf(await this.engine.getBuffer(T.id)), beat = await ask({ song: x }, sr);
+            T.beatV = BEAT_V;
+            this.onBeat(T, beat);
+          }
+          if (wants(T) && drums(T)) {
+            const { len, data } = await this.engine.ai.load(T.id), beat = await ask(mono(data, len, await this.engine.getBuffer(T.id)), SR);
+            T.drumsV = BEAT_V;
+            this.onBeat(T, beat);
+          }
         } catch (e) { console.warn('could not find the beat of', T.name, e); this.failed.add(T.id); }
       }
     } finally { w.terminate(); }
