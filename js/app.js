@@ -3,20 +3,18 @@ import { Engine } from './engine.js';
 import { analyze, detectKey, regrid, ANALYSIS_VERSION } from './analysis.js';
 import { Editor } from './editor.js';
 import {
-  PRESETS, INGREDIENTS, ING_KEYS, PARAMS, BAR_OPTIONS, matchPreset, transitionLabel, hasCustomCurves,
-  applyPreset, setStyle, cloneTr, validateTransition, migrateTransition,
+  PRESETS, INGREDIENTS, ING_KEYS, PARAMS, matchPreset, transitionLabel, hasCustomCurves, hasGap, gapName,
+  applyPreset, setStyle, cloneTr, validateTransition, migrateTransition, loopOf, setLoop, effectOf, effectKey, LOOP_LENGTHS, beatsLabel,
 } from './curves.js';
-import { buildTimeline, transitionTiming, beatMatchable, gridOk, mixGridOk, MAX_TEMPO, syncRate, rhoOf, pickRate, posAt, timeAtPos } from './timeline.js';
-import { autoTransition, smartReorder, camelotOf, PLACEMENT_V } from './auto.js';
-import { planMix, radioTransition, vocalBarsFrom, songMap, pairScore, rulePlan } from './dj.js';
-import { lyricSections, sectionsFromLines, LYRIC_V } from './lyricsmap.js';
-import { matchSet, energyArc, pairMode } from './setbuilder.js';
-import { wordplayPoints, wordplayTransition } from './wordplay.js';
-import { train as trainModel, loadModel, saveModel, modelTransition, describeModel, modelOn, setModelOn, modelOrder } from './learn.js';
-import { collectExamples, learnStyle, save as saveStyle, forget as forgetStyle, isMine, exampleOf, pin as pinStyle } from './style.js';
+import { buildTimeline, transitionTiming, beatMatchable, gridOk, RAMP_BEATS, MAX_TEMPO, rhoOf, syncMatch, keyShift, pickRate, posAt, timeAtPos, syncRatios, EASES, layerVoice, keepPlace } from './timeline.js';
+import { autoTransition, smartReorder, lowToHigh, energyOf, energyLevel, camelotOf, PLACEMENT_V } from './auto.js';
+import { DrumBeats } from './drumbeats.js';
 import { STEMS, STEM_LABELS } from './stems.js';
 import * as audius from './audius.js';
-import { Decks } from './decks.js';
+import { pulseOf, needsPulse } from './pulse.js';
+import { PHONE } from './device.js';
+import { loadCatalogue, feel, keyWords } from './catalogue.js';
+import { loadEar, Listener } from './ear.js';
 
 const $ = s => document.querySelector(s);
 const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -32,132 +30,13 @@ const S = {
   sel: null,     // index of the transition open in the editor
   draft: null,   // { k, tr, dirty } the editor works on a copy until Save
   busy: [],      // names being analysed
-  play: null,    // { kind: 'preview'|'mix', base?, voices }
+  play: null,    // { kind: 'mix', voices, shuffled } or { kind: 'lib', ... }
   reorderUndo: null,
-  djUndo: null,  // transitions before the last AI DJ run
-  djRun: null,   // AbortController while the DJ is planning
+  cat: null,     // the song catalogue, once loaded
+  deaf: new Set(), // ids of songs that couldn't be listened to
+  ideas: null,   // { at, dir } the mixing ideas panel: ideas for after song `at`
   lib: null,     // library preview: { id, modes: {drums: 'on'|'mute'|'solo', ...} }
 };
-// Live decks (scrolling waveforms, beat grid, live loops) shown while a mix or transition plays.
-const decks = new Decks(document.getElementById('decks'), {
-  onLoop: async (v, beats) => {
-    if (S.play?.kind !== 'mix') return { ok: false, why: 'Loops work while the mix plays.' };
-    const r = await engine.liveLoop(v, beats);
-    if (!r.ok && r.why) toast(r.why);
-    return r;
-  },
-  onExit: () => engine.exitLoop(),
-  looping: () => engine.looping,
-  loopRange: () => engine.loopRange,
-  getStemPeaks: id => engine.ai.peaks(id),
-  keyOf: T => camelotOf(T) || '',
-  // tempo
-  canSync: (v, o) => mixGridOk(v.track) && mixGridOk(o.track) && Math.abs(pickRate(playBpm(o.track), v.track.bpm).r - 1) <= MAX_TEMPO + 1e-9,
-  gridOk: T => mixGridOk(T),
-  songMap: T => songMap(T),
-  syncBlock: (v, o) => {
-    const bad = [v.track, o.track].filter(T => !mixGridOk(T));
-    if (bad.length) return `Can't sync: ${bad.map(T => T.name).join(' and ')} ${bad.length > 1 ? 'have' : 'has'} no clear beat to lock to.`;
-    if (Math.abs(pickRate(playBpm(o.track), v.track.bpm).r - 1) > MAX_TEMPO + 1e-9) return `Can't sync: more than ${Math.round(MAX_TEMPO * 100)}% away, even at half or double time.`;
-    return '';
-  },
-  isSynced: (v, o) => { const q = playBpm(v.track) / playBpm(o.track); return [0.5, 1, 2].some(k => Math.abs(q / k - 1) < 0.001); },
-  sync: (v, o) => {
-    if (S.mix.sync?.on) S.mix.sync.bpm = Math.round(playBpm(o.track) * 10) / 10;
-    else { S.mix.tempo = S.mix.tempo || {}; S.mix.tempo[v.track.id] = Math.round(v.track.bpm * clampRho(pickRate(playBpm(o.track), v.track.bpm).r) * 100) / 100; }
-    applyTempo(); deckTempoChanged();
-    toast(`${v.track.name} now plays at ${playBpm(v.track).toFixed(1)} BPM, in time with ${o.track.name}.`);
-  },
-  nudge: (v, d) => {
-    if (S.mix.sync?.on) S.mix.sync.bpm = Math.round((syncBpm() + d) * 10) / 10;
-    else { S.mix.tempo = S.mix.tempo || {}; S.mix.tempo[v.track.id] = Math.round(v.track.bpm * clampRho((playBpm(v.track) + d) / v.track.bpm) * 100) / 100; }
-    applyTempo(); deckTempoChanged();
-  },
-  autoSyncOn: () => !!S.mix.sync?.on,
-  autoSync: (on, cur) => {
-    S.mix.sync = { on, bpm: on && cur ? Math.round(playBpm(cur.track) * 10) / 10 : (S.mix.sync?.bpm || syncBpm()) };
-    applyTempo(); deckTempoChanged();
-    if (on) toast(`Auto sync on: every song follows ${syncBpm().toFixed(1)} BPM, key unchanged.`);
-  },
-  // stems
-  stemLevels: v => engine.deckLevels(v.track.id),
-  setStems: (v, levels) => {
-    engine.setDeckStems(v.track.id, levels);
-    if (engine.ai.enabled) engine.ai.want([v.track], x => engine.getBuffer(x), { front: true });
-  },
-  // mixing on the decks (the open transition)
-  editing: () => !!(S.draft && editor.tr) && S.play?.kind !== 'mix' && S.play?.kind !== 'lib',
-  dragStart: () => { editor.pushUndo(); deckDrag = { bars: editor.tr.bars, seconds: editor.tr.seconds }; },
-  dragCue: (side, p) => { const T = side === 'a' ? editor.A : editor.B; editor.setCue(side, editor.snap(T, p)); },
-  dragLen: (side, ratio) => {
-    const tr = editor.tr;
-    if (deckDrag.bars != null) {
-      const want = deckDrag.bars * ratio;
-      const n = BAR_OPTIONS.reduce((a, b) => Math.abs(Math.log(b / want)) < Math.abs(Math.log(a / want)) ? b : a);
-      if (n === tr.bars) return;
-      tr.bars = n;
-    } else {
-      const sec = Math.max(1, Math.min(30, Math.round(deckDrag.seconds * ratio * 2) / 2));
-      if (sec === tr.seconds) return;
-      tr.seconds = sec;
-    }
-    tr.auto = false;
-    editor.changed();
-  },
-  dragEnd: hit => {
-    if (hit) { if (S.play?.kind === 'preview') startPreview(engine.now() - S.play.base); return; }
-    if (S.play?.kind === 'mix' && deckScrub != null) { const t = deckScrub; deckScrub = null; startMix(Math.max(0, t), S.play.voices); return; }
-    if (S.play?.kind === 'preview' && S.deckCursor != null) startPreview(S.deckCursor - S.play.base);
-  },
-  scrub: t => {
-    if (S.play?.kind === 'mix') { deckScrub = t; return; }
-    S.deckCursor = Math.max(-4, t);
-  },
-  tapAt: t => {
-    if (deckScrub != null) { t = deckScrub; deckScrub = null; }
-    if (S.play?.kind === 'mix') { startMix(Math.max(0, t), S.play.voices); return; }
-    if (!editor.tr) return;
-    const base = buildTimeline([editor.A, editor.B], [editor.tr])[1].Ts;
-    S.deckCursor = t;
-    startPreview(t - base);
-  },
-  mixState: () => {
-    if (!S.draft || !editor.tr || S.play?.kind === 'mix' || S.play?.kind === 'lib') return null;
-    const { A, B } = editor, tr = S.draft.tr, m = beatMatchable(A, B);
-    const cur = matchPreset(tr.styles);
-    return {
-      i: S.sel, n: Math.max(1, S.mix.trackIds.length - 1), label: `${A.name} → ${B.name}`,
-      previewing: S.play?.kind === 'preview', dirty: !!S.draft.dirty,
-      barsOk: m.ok, why: m.ok ? '' : `Short crossfade: ${m.why}`, bars: tr.bars ?? null, barOptions: BAR_OPTIONS,
-      styles: [{ key: 'auto', label: 'Auto', on: !!tr.auto, title: "Pick position, length and style from both songs' analysis" },
-        ...PRESETS.map(p => ({ key: p.key, label: p.label, stems: !!p.stems, on: !tr.auto && cur?.key === p.key }))],
-    };
-  },
-  mixAction: (a, val) => {
-    if (a === 'prev' || a === 'next') { openEditor(S.sel + (a === 'next' ? 1 : -1)); return; }
-    if (a === 'preview') { if (S.play?.kind === 'preview') stopPreview(); else startPreview(S.deckCursor != null ? S.deckCursor - buildTimeline([editor.A, editor.B], [editor.tr])[1].Ts : undefined); return; }
-    if (a === 'undo') { $('#edUndo').click(); return; }
-    if (a === 'save') { $('#edSave').click(); return; }
-    if (a === 'bars' && val) { $('#barsSel').value = val; $('#barsSel').dispatchEvent(new Event('change')); return; }
-    if (a === 'style') {
-      if (val === 'auto') { $('#presets [data-p="auto"]')?.click(); return; }
-      editor.pushUndo();
-      applyPreset(S.draft.tr, val);
-      editor.changed();
-    }
-  },
-  stemQuality: v => {
-    const st = engine.ai.status(v.track.id);
-    if (st?.state === 'done') return 'AI stems';
-    if (st?.state === 'working') return `Quick split · AI ${Math.round(100 * (st.progress || 0))}%`;
-    return engine.ai.enabled ? 'Quick split · AI queued' : 'Quick split';
-  },
-});
-let deckDrag = null, deckScrub = null;
-// Tempo taps on the decks restart playback from the same spot; wait for a pause in the taps.
-let deckTempoTimer = 0;
-function deckTempoChanged() { renderStrip(); clearTimeout(deckTempoTimer); deckTempoTimer = setTimeout(tempoChanged, 350); }
-
 // Find music (Audius) state: results, per-track download status, and the listen-before-adding player.
 const F = { results: [], busy: new Map(), ctl: null, preview: null, previewId: null, lastQuery: null };
 const findAudio = new Audio();
@@ -173,30 +52,43 @@ function saveMix() {
   saveTimer = setTimeout(() => db.put('mixes', mix).catch(e => toast('Could not save: ' + e.message)), 250);
 }
 // AI stems for every song in this playlist, split in the background in playlist order.
-function wantAi() { if (engine.ai.enabled) engine.ai.want(S.mix.trackIds.map(id => S.tracks.get(id)), id => engine.getBuffer(id)); }
-function saveTrack(T) { const { rho, ...rest } = T; db.put('tracks', rest).catch(e => toast('Could not save: ' + e.message)); }
+function wantAi() { if (engine.ai.enabled) engine.ai.want([...S.mix.trackIds, ...layersOf().map(l => l.t)].map(id => S.tracks.get(id)), id => engine.getBuffer(id)); }
+// A song whose beat the whole mix hides gets it from its drums, once it has AI stems.
+const drumBeats = new DrumBeats(engine, (T, beat) => {
+  if (!S.tracks.has(T.id)) return;
+  T.drumsTried = true;
+  if (beat) {
+    Object.assign(T, { bpm: beat.bpm, firstBeat: beat.firstBeat });
+    regrid(T);
+    T.gridConfidence = beat.conf;
+    refreshAutos(T.id);
+  }
+  saveTrack(T); renderLibrary(); renderStrip();
+});
+const findBeats = () => drumBeats.run([...mixTracks(), ...S.tracks.values()]);
+// The energy of a song, for a set that builds, and as 1-10 on its card.
+const energy = T => energyOf(T, S.cat?.entry(T)?.energy ?? null);
+const energy10 = T => energyLevel(energy(T));
+function saveTrack(T) { const { rho, stems, ...rest } = T; db.put('tracks', rest).catch(e => toast('Could not save: ' + e.message)); }
 
 // ---------- tempo ----------
 // Each mix keeps its own tempo settings: m.tempo = { trackId: bpm } for songs you sped up or
-// slowed down, and m.sync = { on, bpm } for Beat sync, which plays every song at one tempo
-// (half or double time where that's closer). The speed is put on each track as T.rho while
-// this mix is open; the key never changes (pitch-locked stretch).
+// slowed down (put on each track as T.rho while this mix is open), and m.sync = { on } for Beat
+// sync, which eases each song to the next one's tempo just before they mix (see timeline.js).
+// The key never changes (pitch-locked stretch). In the same way m.stems = { trackId: { drums: 0, ... } }
+// holds the stems switched off on a song's deck, put on the track as T.stems.
 const clampRho = r => Math.max(1 - MAX_TEMPO, Math.min(1 + MAX_TEMPO, r));
-function syncBpm(m = S.mix) {
-  if (m.sync?.bpm) return m.sync.bpm;
-  const T = m.trackIds.map(id => S.tracks.get(id)).find(t => t && gridOk(t));
-  return T ? Math.round(T.bpm * 10) / 10 : 120;
-}
+const syncOn = (m = S.mix) => !!m?.sync?.on;
 function rhoFor(T, m = S.mix) {
-  if (!m) return 1;
-  if (m.sync?.on) return syncRate(T, syncBpm(m));
-  const b = m.tempo?.[T.id];
+  const b = m?.tempo?.[T.id];
   return b ? clampRho(b / T.bpm) : 1;
 }
 function applyTempo() {
   for (const T of S.tracks.values()) {
     const r = S.mix?.trackIds.includes(T.id) ? rhoFor(T) : 1;
     if (Math.abs(r - 1) > 1e-6) T.rho = r; else delete T.rho;
+    const off = S.mix?.stems?.[T.id];
+    if (off) T.stems = off; else delete T.stems;
   }
 }
 const playBpm = T => T.bpm * rhoOf(T);
@@ -209,8 +101,7 @@ function tempoChanged() {
   const at = v ? { i: old.indexOf(v), p: posAt(v, now) } : null;
   renderStrip();
   if (S.draft && editor.tr) { editor.recalc(); editor.refreshHeads(); editor.draw(); renderControls(); }
-  if (S.play?.kind === 'preview') { stopAll(); startPreview(); }
-  else if (at && !$('#shuffleChk').checked) {
+  if (at && !$('#shuffleChk').checked) {
     const vs = fullTimeline(), nv = vs[at.i];
     if (nv) startMix(Math.max(nv.Ts, timeAtPos(nv, at.p)), vs);
   }
@@ -251,17 +142,79 @@ function toast(msg) {
   toast._t = setTimeout(() => t.classList.remove('show'), 3600);
 }
 
+// ---------- Deck 3 ----------
+// The parts of songs this mix plays on top (see layerVoice in timeline.js).
+const layersOf = (m = S.mix) => (m.deck3 ||= []);
+const layerList = () => layersOf().map(l => ({ ...l, track: S.tracks.get(l.t) }));
+// Hear Deck 3 and stem changes at once, in whatever is playing.
+function playLayers() {
+  if (S.play?.kind !== 'mix') return;
+  const songs = S.play.voices.filter(v => !v.layer);
+  for (const v of songs) v.stems = v.track.stems;
+  if (engine.looping) { toast('You\'ll hear that once you leave the loop.'); S.layersLate = true; return; }
+  S.play.voices = [...songs, ...layerList().map(l => layerVoice(l, songs)).filter(Boolean)];
+  engine.swap(S.play.voices, splitStatus).catch(e => console.warn(e));
+}
+// Turns one stem of song T off or on for this mix. You hear it at once if the mix is playing.
+function toggleStem(T, k) {
+  const all = S.mix.stems ||= {}, off = { ...all[T.id] };
+  if (off[k] === 0) delete off[k]; else off[k] = 0;
+  if (Object.keys(off).length) all[T.id] = off; else delete all[T.id];
+  applyTempo(); saveMix(); playLayers();
+}
+function addToDeck3(id) {
+  const T = S.tracks.get(id), live = S.play?.kind === 'mix' ? editor.live : null;
+  if (!T) return;
+  if (!live && !editor.tr) { toast('Put a song in the playlist first. Deck 3 plays on top of it.'); return; }
+  const r = editor.makeLayer(T, live ? live.now - live.base + 3 : 0);
+  if (!r.ok) { toast(`Can't lock it to the beat: ${r.why}.`); return; }
+  const l = r.layer;
+  if (live) { // the next bar that is still far enough away to get ready for
+    const v = live.vA, bar = 240 / v.track.bpm;
+    while (timeAtPos(v, l.at) < live.now + 1.5) l.at += bar;
+    const voice = layerVoice({ ...l, track: T }, S.play.voices.filter(x => !x.layer));
+    if (!voice) { toast('Not enough of this song left. Try again on the next one.'); return; }
+  }
+  layersOf().push(l);
+  editor.selLayer = l;
+  if (editor.tr) editor.layersChanged(); else { saveMix(); renderStrip(); playLayers(); }
+  wantAi();
+  if (window.innerWidth <= 760) setSide(false, false);
+  toast(live ? `${T.name} comes in on the next bar.` : `${T.name} is on Deck 3, vocals only. Drag it where you want it.`);
+}
+
+// ---------- drums ----------
+// Listens to where each playlist song's drums really land, so Beat sync can line up the drums of two
+// songs and not just their grids (see pulse.js). One song at a time, once each.
+let pulsing = false;
+const noPulse = new Set();
+async function pulseSongs() {
+  if (pulsing) return;
+  pulsing = true;
+  try {
+    for (;;) {
+      const T = [...mixTracks(), ...layerList().map(l => l.track)].find(t => t && needsPulse(t) && gridOk(t) && !noPulse.has(t.id));
+      if (!T) break;
+      try {
+        const buf = await engine.getBuffer(T.id);
+        await new Promise(r => setTimeout(r, 30));
+        T.pulse = pulseOf(buf, T.bpm, T.firstBeat);
+        if (S.tracks.has(T.id)) saveTrack(T);
+        if (editor.tr && (editor.A === T || editor.B === T) && !editor.drag) { editor.recalc(); editor.refreshHeads(); editor.draw(); renderControls(); }
+      } catch (e) { console.warn('could not hear the drums of', T.name, e); noPulse.add(T.id); }
+    }
+  } finally { pulsing = false; }
+}
+
 // ---------- transitions ----------
 const pairKey = (a, b) => `${a}>${b}`;
 
-// A pair's automatic transition: the usual placement, or a radio edit when the mix asks for one.
-function autoFor(A, B, m = S.mix) { return m?.radio ? radioTransition(A, B) : autoTransition(A, B); }
 function transitionAt(i) {
   const ids = S.mix.trackIds;
   const A = S.tracks.get(ids[i]), B = S.tracks.get(ids[i + 1]);
   if (!A || !B) return null;
   const k = pairKey(ids[i], ids[i + 1]);
-  if (!S.mix.trans[k]) { S.mix.trans[k] = autoFor(A, B); saveMix(); }
+  if (!S.mix.trans[k]) { S.mix.trans[k] = autoTransition(A, B); saveMix(); }
   return { A, B, tr: S.mix.trans[k], k };
 }
 
@@ -276,15 +229,15 @@ function fullTimeline() {
     const t = transitionAt(i);
     trans.push(S.draft && S.draft.k === t.k ? S.draft.tr : t.tr);
   }
-  return buildTimeline(tracks, trans, { mixOn: S.mix.mixOn !== false });
+  return buildTimeline(tracks, trans, { mixOn: S.mix.mixOn !== false, sync: syncOn(), layers: layerList() });
 }
 
 // Shuffled play: a new order each time, with Auto transitions for every new pair.
 function shuffledTimeline() {
   const tracks = mixTracks();
   for (let i = tracks.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [tracks[i], tracks[j]] = [tracks[j], tracks[i]]; }
-  const trans = tracks.slice(1).map((B, i) => autoFor(tracks[i], B));
-  return buildTimeline(tracks, trans, { mixOn: S.mix.mixOn !== false });
+  const trans = tracks.slice(1).map((B, i) => autoTransition(tracks[i], B));
+  return buildTimeline(tracks, trans, { mixOn: S.mix.mixOn !== false, sync: syncOn() });
 }
 
 // Re-run Auto for saved transitions still marked Auto that involve this track.
@@ -295,7 +248,7 @@ function refreshAutos(trackId) {
       const [a, b] = k.split('>');
       if (!tr.auto || (a !== trackId && b !== trackId)) continue;
       const A = S.tracks.get(a), B = S.tracks.get(b);
-      if (A && B) { m.trans[k] = autoFor(A, B, m); changed = true; }
+      if (A && B) { m.trans[k] = autoTransition(A, B); changed = true; }
     }
     if (changed) db.put('mixes', m);
   }
@@ -306,39 +259,65 @@ async function analyseBuffer(buf, keep = null) {
   await new Promise(r => setTimeout(r, 0));
   const a = analyze(buf, keep);
   try { a.key = await detectKey(buf); } catch (e) { console.warn('key detection failed', e); a.key = null; }
+  a.pulse = pulseOf(buf, a.bpm, a.firstBeat);
   return a;
 }
 
 // meta: optional per-file extras for the track (a name, and where it came from).
 async function addFiles(files, meta = null) {
   const all = [...files];
-  const list = all.filter(f => f.type.startsWith('audio/') || /\.(mp3|m4a|aac|wav|flac|ogg|opus|aiff?)$/i.test(f.name));
+  const list = all.filter(f => f.type.startsWith('audio/') || /\.(mp3|m4a|mp4|aac|wav|flac|ogg|opus|aiff?)$/i.test(f.name));
   const added = [];
-  if (!list.length) { toast('No audio files found in that drop.'); return added; }
+  if (!list.length) { toast('No audio files found there.'); return added; }
   for (const f of list) {
     const extra = meta?.[all.indexOf(f)] || {};
     const name = extra.name || f.name.replace(/\.[^.]+$/, '');
     S.busy.push(name); renderLibrary();
     try {
-      const buf = await engine.decodeBlob(f);
+      // Read the bytes first: phones hand over a file that may still be in iCloud, and Safari can't always store it as it is.
+      const bytes = await f.arrayBuffer().catch(() => { throw new Error('unreadable'); });
+      const file = new Blob([bytes], { type: f.type || 'audio/mpeg' });
+      const buf = await engine.decodeBlob(file);
       const a = await analyseBuffer(buf);
       const id = uid();
       const T = { id, name, addedAt: Date.now(), ...a, ...(extra.source ? { source: extra.source } : {}) };
-      await db.put('files', f, id);
+      await db.put('files', file, id);
       await db.put('tracks', T);
       S.tracks.set(id, T);
       engine.cacheBuffer(id, buf);
       added.push(id);
-      toast(`${name}: ${a.bpm.toFixed(1)} BPM · ${a.key?.camelot || 'key ?'}${mixGridOk(a) ? '' : ' · no clear beat grid'}. Finding its verses and choruses while the stems split…`);
-      findLyricMap(T);
+      toast(`${name}: ${a.bpm.toFixed(1)} BPM · ${a.key?.camelot || 'key ?'}${gridOk(a) ? '' : ' · no clear beat grid'}`);
     } catch (e) {
       console.error(e);
-      toast(`Couldn't read ${f.name}. Is it an audio format this browser can play?`);
+      toast(e.message === 'unreadable' ? `Couldn't open ${f.name}. If it's in iCloud, download it in the Files app first.` : `Couldn't read ${f.name}. Is it an audio format this browser can play?`);
     }
     S.busy.splice(S.busy.indexOf(name), 1);
     renderLibrary();
   }
+  listenToSongs();
+  if (S.draft) editor.renderDeck3();
   return added;
+}
+
+// Songs that aren't in the catalogue are listened to in the background, once each, so they get sound
+// matches too. The playlist goes first. What was heard is kept with the song.
+let listening = false;
+async function listenToSongs() {
+  if (listening || !S.cat?.ear) return;
+  listening = true;
+  const ears = new Listener(S.cat.ear);
+  try {
+    for (;;) {
+      const T = [...mixTracks(), ...S.tracks.values()].find(t => S.cat.unheard(t) && !S.deaf.has(t.id));
+      if (!T) break;
+      try {
+        const x = await ears.listen(await engine.getBuffer(T.id));
+        T.ear = { id: S.cat.ear.id, x };
+        if (S.tracks.has(T.id)) saveTrack(T);
+      } catch (e) { console.warn('could not listen to', T.name, e); S.deaf.add(T.id); }
+      renderStrip();
+    }
+  } finally { ears.stop(); listening = false; }
 }
 
 // Songs added before key/loudness analysis existed get it in the background, keeping their grid.
@@ -350,20 +329,9 @@ async function upgradeOldTracks() {
       const blob = await db.get('files', T.id);
       if (blob) {
         const buf = await engine.decodeBlob(blob);
-        // A grid you fixed by hand is kept. Otherwise the new tempo detection wins if the song
-        // keeps to its grid better than to the old one.
-        const kept = await analyseBuffer(buf, { bpm: T.bpm, firstBeat: T.firstBeat });
-        let a = kept;
-        if (!T.gridFixed) {
-          const fresh = analyze(buf);
-          if (fresh.gridConfidence > kept.gridConfidence + 0.02) a = { ...fresh, key: kept.key };
-        }
+        const a = await analyseBuffer(buf, { bpm: T.bpm, firstBeat: T.firstBeat });
         Object.assign(T, a);
-        delete T.vocalBars;       // per-bar, so redo it on the new grid
-        applyTempo();             // Beat sync can only stretch songs with a usable grid
         saveTrack(T);
-        refreshAutos(T.id);
-        if (engine.ai.has(T.id)) learnVocals(T.id);
       }
     } catch (e) { console.warn('re-analysis failed for', T.name, e); }
     S.busy.splice(S.busy.indexOf(T.name), 1);
@@ -380,6 +348,7 @@ async function deleteTrack(id) {
   engine.ai.forget(id).catch(() => {});
   S.tracks.delete(id); engine.forget(id);
   for (const m of S.mixes) {
+    if (m.deck3) m.deck3 = m.deck3.filter(l => l.t !== id && l.host !== id);
     if (m.trackIds.includes(id)) { m.trackIds = m.trackIds.filter(x => x !== id); await db.put('mixes', m); }
   }
   closeEditor(true);
@@ -390,7 +359,7 @@ function keyBadge(T) {
   const c = camelotOf(T);
   return c ? `<span class="key k${c.slice(0, -1)}">${c}</span>` : '<span class="key">—</span>';
 }
-const gridWarn = T => (mixGridOk(T) ? '' : '<span class="warn" title="No clear beat grid: transitions with this song are short crossfades">!</span>');
+const gridWarn = T => (gridOk(T) ? '' : '<span class="warn" title="No clear beat grid: transitions with this song are short crossfades">!</span>');
 
 function aiBadge(T) {
   const st = engine.ai.status(T.id);
@@ -412,64 +381,12 @@ function renderAiStatus() {
   el.textContent = t;
   $('#aiRetry').hidden = m.state !== 'error';
 }
-// Once a song has AI stems, its vocals come from the vocal stem: the DJ then really knows where
-// the singing is, and never stacks two vocals.
-async function learnVocals(id) {
-  const T = S.tracks.get(id);
-  if (!T || !T.bars) return;
-  const pk = await engine.ai.peaks(id);
-  const vb = pk && vocalBarsFrom(T, pk);
-  if (!vb) return;
-  T.vocalBars = vb;
-  saveTrack(T); refreshAutos(id);
-  decks?.refreshPeaks?.();
-  // line the synced lyrics up with the real vocal stem now that it's here
-  if (T.lyricMap && !T.lyricMap.vocalAligned) findLyricMap(T, { force: true, vocal: pk.vocals });
-  if (S.draft && editor.tr) renderControls();
-  renderStrip();
-}
-// Song structure from the internet: synced lyrics from LRCLIB give when each line is sung and
-// which lines repeat (the chorus), so the cue points name real verses, choruses and the bridge.
-// Runs right after a song is analysed, while its stems are still splitting.
-const lyricQueue = [];
-let lyricBusy = false;
-function findLyricMap(T, opts = {}) {
-  if (!T || (!opts.force && T.lyricTried)) return;
-  lyricQueue.push([T, opts]);
-  pumpLyrics();
-}
-async function pumpLyrics() {
-  if (lyricBusy) return;
-  lyricBusy = true;
-  while (lyricQueue.length) {
-    const [T, { vocal: v0, quiet, force } = {}] = lyricQueue.shift();
-    if (!force && T.lyricTried) continue;
-    let vocal = v0 || null;
-    try {
-      if (!vocal && engine.ai.has(T.id)) vocal = (await engine.ai.peaks(T.id))?.vocals || null;
-      const r = await lyricSections(T, { vocal });
-      T.lyricTried = Date.now();
-      if (r) {
-        T.lyricMap = { ...r, vocalAligned: !!vocal };
-        if (!quiet) {
-          const parts = songMap(T).sections.map(x => x.name);
-          toast(`${T.name.slice(0, 40)}: cue points from synced lyrics (LRCLIB${r.source.offset ? `, lined up ${r.source.offset > 0 ? '+' : ''}${r.source.offset} s` : ''}): ${parts.slice(0, 8).join(', ')}${parts.length > 8 ? '…' : ''}`);
-        }
-      }
-      saveTrack(T);
-      decks?.refreshPeaks?.();
-    } catch (e) { console.warn('lyrics lookup failed', e); }
-    await new Promise(r => setTimeout(r, 400));   // be gentle with the free API
-  }
-  lyricBusy = false;
-}
-
 let aiRender = 0;
-engine.ai.on((what, id) => {
+engine.ai.on(what => {
   if (what === 'model' || what === 'state') { renderAiStatus(); return; }
   const now = performance.now();
   if (what === 'done' || what === 'failed' || !engine.ai.current || now - aiRender > 500) { aiRender = now; renderAiStatus(); if (!S.lib || S.play?.kind !== 'lib') renderLibrary(); }
-  if (what === 'done') { decks?.refreshPeaks?.(); learnVocals(id); }
+  if (what === 'done') { editor.waves.refresh(); editor.redraw(); findBeats(); }
 });
 
 function renderLibrary() {
@@ -484,7 +401,7 @@ function renderLibrary() {
       return `<div class="song ${busy.has(T.name) ? 'busy' : ''} ${open ? 'open' : ''}" data-id="${T.id}">
       <span class="n" title="${esc(T.name)}">${esc(T.name)}</span>
       <span class="m">${aiBadge(T)}${T.source?.kind === 'audius' && T.source.url ? `<a href="${esc(T.source.url)}" target="_blank" rel="noopener" class="src">Audius</a> · ` : ''}${T.bpm.toFixed(1)} BPM${gridWarn(T)} · ${keyBadge(T)} · ${fmtDur(T.duration)}${busy.has(T.name) ? ' · analysing…' : ''}</span>
-      <span class="acts"><button data-act="stems" class="${open ? 'on' : ''}" title="Listen with stems: mute or solo drums, bass, vocals and other">${playing ? '■' : '▶'} Stems</button><button data-act="add" title="Add to the end of this playlist">+ Add</button><button data-act="del" title="Delete">✕</button></span>
+      <span class="acts"><button data-act="stems" class="${open ? 'on' : ''}" title="Listen with stems: mute or solo drums, bass, vocals and other">${playing ? '■' : '▶'} Stems</button><button data-act="add" title="Add to the end of this playlist">+ Playlist</button><button data-act="deck3" class="d3" title="Play it on top of the mix, on Deck 3">Deck 3</button><button data-act="del" title="Delete" aria-label="Delete">✕</button></span>
       ${open ? `<div class="stemrow">
         <div class="stemchips">${STEMS.map(k => `<button data-stem="${k}" class="st ${L.modes[k]}" title="Tap: mute, then solo, then back on">${STEM_LABELS[k]}${L.modes[k] === 'solo' ? ' · solo' : ''}</button>`).join('')}</div>
         <div class="seek" data-seek title="Tap to jump"><div class="fill" style="width:${(100 * (L.pos || 0) / T.duration).toFixed(2)}%"></div></div>
@@ -558,8 +475,9 @@ $('#libList').addEventListener('click', e => {
     startLibPreview(id);
   } else if (act === 'add') {
     S.mix.trackIds.push(id);
-    saveMix(); renderStrip(); renderEditor();
-  } else if (act === 'del') {
+    saveMix(); renderStrip(); renderEditor(); pulseSongs();
+  } else if (act === 'deck3') addToDeck3(id);
+  else if (act === 'del') {
     if (S.lib?.id === id) { if (S.play?.kind === 'lib') stopAll(); S.lib = null; }
     deleteTrack(id);
   }
@@ -575,32 +493,12 @@ function newMix(name) {
 async function selectMix(m) {
   if (!(await confirmDiscard())) { renderMixSelect(); return; }
   stopAll();
-  S.mix = m; S.draft = null; S.sel = null; S.reorderUndo = null; S.djUndo = null;
+  S.mix = m; S.draft = null; S.sel = null; lastSel = 0; S.reorderUndo = null;
   try { localStorage.setItem('seam.mix', m.id); } catch (e) { /* private mode */ }
   renderAll();
-  offerReplan();
+  pulseSongs();
 }
 
-// AI DJ plans made before the placement fix still mix A's end into B's start. Offer to re-plan.
-const replanAsked = new Set();
-async function offerReplan() {
-  const m = S.mix;
-  if (!m || replanAsked.has(m.id)) return;
-  const ids = m.trackIds;
-  let old = 0;
-  for (let i = 0; i < ids.length - 1; i++) {
-    const tr = m.trans[pairKey(ids[i], ids[i + 1])];
-    if (tr && tr.dj && tr.pv !== PLACEMENT_V) old++;
-  }
-  if (!old) return;
-  replanAsked.add(m.id);
-  const go = await ask({
-    title: 'Re-plan with the new mix points?',
-    body: `${old} transition${old > 1 ? 's' : ''} in "${m.name}" ${old > 1 ? 'were' : 'was'} planned by the AI DJ before its fix, so ${old > 1 ? 'they still mix' : 'it still mixes'} the end of one song into the start of the next. Re-plan them now? Undo DJ brings them back.`,
-    ok: 'Re-plan', cancel: 'Not now',
-  });
-  if (go && S.mix === m) $('#djBtn').click();
-}
 function renderMixSelect() {
   $('#mixSelect').innerHTML = S.mixes.map(m => `<option value="${m.id}" ${m === S.mix ? 'selected' : ''}>${esc(m.name)}</option>`).join('');
   $('#mixOn').checked = S.mix.mixOn !== false;
@@ -625,7 +523,7 @@ $('#exportMix').addEventListener('click', () => {
   const data = {
     app: 'seam', version: 2, name: S.mix.name, mixOn: S.mix.mixOn !== false,
     tracks: S.mix.trackIds.map(id => { const T = S.tracks.get(id); return T && { id, name: T.name, bpm: T.bpm, firstBeat: T.firstBeat, duration: T.duration, key: camelotOf(T) }; }).filter(Boolean),
-    trans: S.mix.trans,
+    trans: S.mix.trans, deck3: layersOf(), sync: S.mix.sync,
   };
   ask({
     title: 'Export mix',
@@ -651,13 +549,15 @@ $('#importMix').addEventListener('change', async e => {
     const lib = [...S.tracks.values()];
     const idMap = {};
     const missing = [];
-    for (const t of data.tracks) {
+    for (const t of [...data.tracks]) {
       const hit = S.tracks.get(t.id) || lib.find(x => x.name === t.name && Math.abs(x.duration - t.duration) < 2);
       if (hit) idMap[t.id] = hit.id; else missing.push(t.name);
     }
     const m = newMix(data.name + ' (imported)');
     m.mixOn = data.mixOn !== false;
     m.trackIds = data.tracks.map(t => idMap[t.id]).filter(Boolean);
+    m.deck3 = (data.deck3 || []).filter(l => idMap[l.host] && S.tracks.has(l.t)).map(l => ({ ...l, host: idMap[l.host] }));
+    if (data.sync) m.sync = data.sync;
     let bad = 0;
     for (const [k, tr0] of Object.entries(data.trans || {})) {
       const [a, b] = k.split('>');
@@ -687,74 +587,78 @@ function renderStrip() {
   const el = $('#strip');
   const ids = S.mix.trackIds;
   const on = S.mix.mixOn !== false;
-  $('#mixState').textContent = !ids.length ? '' : on ? `${ids.length} songs · mixed` : `${ids.length} songs · Mix is off, songs play back to back`;
+  $('#mixState').textContent = !ids.length ? '' : on ? `${ids.length} songs` : `${ids.length} songs · Mix is off, songs play back to back`;
   $('#reorderBtn').disabled = ids.length < 3;
   $('#undoReorder').hidden = !S.reorderUndo;
-  $('#djBtn').disabled = ids.length < 2 || !!S.djRun;
-  $('#wordBtn').disabled = ids.length < 2 || !!S.djRun;
-  $('#undoDj').hidden = !S.djUndo || !!S.djRun;
+  $('#buildOn').checked = S.mix.build !== false;
+  $('#ideasBtn').hidden = !S.cat;
+  $('#ideasBtn').disabled = !ids.length;
+  renderIdeas();
   applyTempo();
-  $('#syncOn').checked = !!S.mix.sync?.on;
-  $('#radioChk').checked = !!S.mix.radio;
-  $('#syncBpm').hidden = !S.mix.sync?.on;
-  if (document.activeElement !== $('#syncBpm')) $('#syncBpm').value = syncBpm().toFixed(1);
-  if (!ids.length) { el.innerHTML = '<div class="empty" style="padding:20px">Add songs from the library with <b>+ Add</b>.</div>'; return; }
+  $('#syncOn').checked = syncOn();
+  if (!ids.length) { el.innerHTML = '<div class="empty" style="padding:14px">Add songs from the library with <b>+ Playlist</b>.</div>'; return; }
   let html = '';
   ids.forEach((id, i) => {
     const T = S.tracks.get(id);
     if (!T) return;
-    const cls = S.sel != null && i === S.sel ? 'selA' : S.sel != null && i === S.sel + 1 ? 'selB' : '';
+    const cls = S.sel != null && (i === S.sel || i === S.sel + 1) ? `sel k${i % 2}` : '';
     html += `<div class="card ${cls}" data-i="${i}">
       <span class="n" title="${esc(T.name)}">${i + 1}. ${esc(T.name)}</span>
-      <span class="m">${tempoBtn(T)}${gridWarn(T)} · ${keyBadge(T)} · ${fmtDur(T.duration)}</span>
+      <span class="m">${tempoBtn(T)}${gridWarn(T)} · ${keyBadge(T)} · <button class="energy ${T.energySet ? 'chg' : ''}" data-act="energy" title="${T.energySet ? 'Energy, as you set it' : "Energy, 1 calm to 10 full on: Seam's estimate from the drums, tempo and loudness"}. Click to change it.">⚡${energy10(T)}</button> ${layersOf().some(l => l.host === id) ? ' · <span class="on3" title="Something plays on top of this song">3</span>' : ''}</span>
       <span class="acts"><button data-act="left" ${i === 0 ? 'disabled' : ''} title="Move earlier">◀</button><button data-act="right" ${i === ids.length - 1 ? 'disabled' : ''} title="Move later">▶</button><button data-act="rm" title="Remove from playlist">✕</button></span>
     </div>`;
     if (i < ids.length - 1) {
       const t = transitionAt(i);
       let label = '';
       if (t) {
-        const tm = transitionTiming(t.A, t.B, t.tr);
-        label = `${t.tr.auto ? 'Auto' : 'Custom'} · ${tm.matched ? `${t.tr.bars} bar${t.tr.bars === 1 ? '' : 's'}` : `${tm.D.toFixed(0)} s fade`}`;
+        const tm = transitionTiming(t.A, t.B, t.tr, undefined, syncOn());
+        label = `${tm.sync ? '⇄ ' : ''}${t.tr.auto ? 'Auto' : 'Custom'} · ${!tm.secs ? `${tm.D.toFixed(1)} s` : hasGap(t.tr) ? gapName(t.tr) : `${tm.D.toFixed(1)} s fade`}`;
       }
-      const why = t?.tr.dj?.why;
-      html += `<button class="chip ${i === S.sel ? 'on' : ''} ${on ? '' : 'off'} ${t?.tr.dj ? 'djc' : ''}" data-sel="${i}" title="${esc(why ? `${({ ai: 'AI DJ', model: 'Learned from you', wordplay: 'Wordplay' })[t.tr.dj.by] || 'DJ rules'}: ${why}\nClick to edit.` : 'Edit this transition')}">${t?.tr.dj ? '✦ ' : ''}${esc(label)}</button>`;
+      html += `<button class="chip ${i === S.sel ? 'on' : ''} ${on ? '' : 'off'} " data-sel="${i}" title="Edit this transition">${esc(label)}</button>`;
     }
   });
   el.innerHTML = html;
 }
 function tempoBtn(T) {
   const r = rhoOf(T), pct = (r - 1) * 100;
-  const reached = gridOk(T) && Math.abs(syncRate(T, syncBpm()) - pickRate(syncBpm(), T.bpm).r) < 1e-6;
-  const tip = S.mix.sync?.on ? (reached ? `Beat sync: plays at ${playBpm(T).toFixed(1)} BPM (its own is ${T.bpm.toFixed(1)}). Key unchanged.` : `Beat sync can't take this song to ${syncBpm().toFixed(1)} BPM (${gridOk(T) ? 'more than 20% away' : 'no clear beat grid'}), so it keeps its own tempo.`)
-    : `Tempo: its own is ${T.bpm.toFixed(1)} BPM. Click to speed it up or slow it down (key stays the same).`;
-  return `<button class="tempo ${Math.abs(pct) > 0.05 ? 'chg' : ''} ${S.mix.sync?.on ? 'synced' : ''}" data-act="tempo" title="${esc(tip)}">${S.mix.sync?.on && reached ? '⇄ ' : ''}${playBpm(T).toFixed(1)} BPM${Math.abs(pct) > 0.05 && !S.mix.sync?.on ? ` <i>${pct > 0 ? '+' : ''}${pct.toFixed(1)}%</i>` : ''}</button>`;
+  const tip = `Tempo: its own is ${T.bpm.toFixed(1)} BPM. Click to speed it up or slow it down (key stays the same).`;
+  return `<button class="tempo ${Math.abs(pct) > 0.05 ? 'chg' : ''}" data-act="tempo" title="${esc(tip)}">${playBpm(T).toFixed(1)} BPM${Math.abs(pct) > 0.05 ? ` <i>${pct > 0 ? '+' : ''}${pct.toFixed(1)}%</i>` : ''}</button>`;
 }
 
+// Plays song T at r times its own speed in this mix. Its transitions keep their place in both songs.
+function setTempo(T, r) {
+  const was = rhoOf(T);
+  S.mix.tempo = S.mix.tempo || {};
+  r = clampRho(r);
+  if (Math.abs(r - 1) < 1e-4) delete S.mix.tempo[T.id]; else S.mix.tempo[T.id] = Math.round(T.bpm * r * 100) / 100;
+  applyTempo();
+  const now = rhoOf(T);
+  if (now === was) return;
+  const drafts = S.draft ? [S.draft.tr, ...editor.undo.map(u => u.tr)].map(tr => [S.draft.k, tr]) : [];
+  for (const [k, tr] of [...Object.entries(S.mix.trans), ...drafts]) {
+    const [a, b] = k.split('>');
+    if (a === T.id) keepPlace(tr, 'a', was, now, rhoOf(S.tracks.get(b)));
+    if (b === T.id) keepPlace(tr, 'b', was, now);
+  }
+}
 // The tempo control for one song: a ±20% fader, a BPM box, Reset, and Sync (to the song before).
 function openTempo(i, anchor) {
   const T = S.tracks.get(S.mix.trackIds[i]);
   if (!T) return;
   const pop = $('#tempoPop');
   const prev = i > 0 ? S.tracks.get(S.mix.trackIds[i - 1]) : null;
-  const synced = !!S.mix.sync?.on;
   const render = () => {
-    const bpm = synced ? syncBpm() : playBpm(T), pct = (rhoOf(T) - 1) * 100;
+    const bpm = playBpm(T), pct = (rhoOf(T) - 1) * 100;
     pop.innerHTML = `<div class="th"><b>${esc(T.name)}</b><button class="x" data-t="close" title="Close">✕</button></div>
-      ${synced ? `<p class="muted">Beat sync is on, so this sets the tempo of every song in the mix.</p>` : `<p class="muted">Own tempo ${T.bpm.toFixed(1)} BPM. The key stays the same.</p>`}
-      <div class="tr"><input type="range" id="tpRange" min="${-MAX_TEMPO * 100}" max="${MAX_TEMPO * 100}" step="0.1" value="${synced ? 0 : pct.toFixed(1)}" ${synced ? 'hidden' : ''}>
-      <label><input type="number" id="tpBpm" step="0.1" min="40" max="250" value="${bpm.toFixed(1)}"> BPM</label>${synced ? '' : `<span class="pct">${pct >= 0 ? '+' : ''}${pct.toFixed(1)}%</span>`}</div>
+      <p class="muted">Own tempo ${T.bpm.toFixed(1)} BPM. The key stays the same.</p>
+      <div class="tr"><input type="range" id="tpRange" min="${-MAX_TEMPO * 100}" max="${MAX_TEMPO * 100}" step="0.1" value="${pct.toFixed(1)}">
+      <label><input type="number" id="tpBpm" step="0.1" min="40" max="250" value="${bpm.toFixed(1)}"> BPM</label><span class="pct">${pct >= 0 ? '+' : ''}${pct.toFixed(1)}%</span></div>
       <div class="tb">
-        ${synced ? '' : `<button data-t="reset">Reset</button>`}
-        ${!synced && prev && gridOk(prev) && gridOk(T) ? `<button data-t="sync" title="Match the tempo of ${esc(prev.name)} (${playBpm(prev).toFixed(1)} BPM), so they mix without stretching">⇄ Sync to previous</button>` : ''}
-        ${!synced && gridOk(T) ? `<button data-t="all" class="primary" title="Turn on Beat sync with this song's tempo">Beat sync all to ${playBpm(T).toFixed(1)}</button>` : ''}
+        <button data-t="reset">Reset</button>
+        ${prev && gridOk(prev) && gridOk(T) ? `<button data-t="sync" title="Match the tempo of ${esc(prev.name)} (${playBpm(prev).toFixed(1)} BPM), so they mix without stretching">⇄ Sync to previous</button>` : ''}
       </div>`;
   };
-  const setRho = r => {
-    S.mix.tempo = S.mix.tempo || {};
-    r = clampRho(r);
-    if (Math.abs(r - 1) < 1e-4) delete S.mix.tempo[T.id]; else S.mix.tempo[T.id] = Math.round(T.bpm * r * 100) / 100;
-    applyTempo();
-  };
+  const setRho = r => setTempo(T, r);
   render();
   pop.hidden = false;
   const box = anchor.getBoundingClientRect();
@@ -773,8 +677,7 @@ function openTempo(i, anchor) {
     if (e.target.id === 'tpBpm') {
       const b = +e.target.value;
       if (!(b >= 40 && b <= 250)) return;
-      if (synced) { S.mix.sync.bpm = b; applyTempo(); }
-      else setRho(b / T.bpm);
+      setRho(b / T.bpm);
       render(); tempoChanged();
     }
   };
@@ -783,7 +686,6 @@ function openTempo(i, anchor) {
     if (t === 'close') { pop.hidden = true; return; }
     if (t === 'reset') setRho(1);
     if (t === 'sync') setRho(pickRate(playBpm(prev), T.bpm).r);
-    if (t === 'all') { S.mix.sync = { on: true, bpm: Math.round(playBpm(T) * 10) / 10 }; pop.hidden = true; applyTempo(); tempoChanged(); toast(`Beat sync on: every song plays at ${S.mix.sync.bpm.toFixed(1)} BPM.`); return; }
     if (t) { render(); tempoChanged(); }
   };
 }
@@ -792,191 +694,61 @@ document.addEventListener('pointerdown', e => {
   if (!pop.hidden && !pop.contains(e.target) && !e.target.closest('[data-act="tempo"]')) pop.hidden = true;
 });
 $('#syncOn').addEventListener('change', e => {
-  S.mix.sync = { ...(S.mix.sync || {}), on: e.target.checked };
-  if (e.target.checked && !S.mix.sync.bpm) S.mix.sync.bpm = syncBpm();
+  S.mix.sync = { on: e.target.checked };
   $('#tempoPop').hidden = true;
   applyTempo(); tempoChanged();
-  if (e.target.checked) {
-    const off = mixTracks().filter(T => Math.abs(syncRate(T, syncBpm()) - pickRate(syncBpm(), T.bpm).r) > 1e-6);
-    toast(`Beat sync on: songs play at ${syncBpm().toFixed(1)} BPM, key unchanged.${off.length ? ` ${off.length} song${off.length > 1 ? 's' : ''} can't get there and keep${off.length > 1 ? '' : 's'} ${off.length > 1 ? 'their' : 'its'} own tempo.` : ''}`);
-  }
-});
-$('#syncBpm').addEventListener('change', e => {
-  const b = +e.target.value;
-  if (!(b >= 40 && b <= 250)) { e.target.value = syncBpm().toFixed(1); return; }
-  S.mix.sync = { on: true, bpm: b };
-  applyTempo(); tempoChanged();
+  if (!e.target.checked) return;
+  const ts = mixTracks(), off = [...new Set(ts.slice(1).map((B, i) => syncMatch(ts[i], B)).filter(m => !m.ok).map(m => m.why))];
+  toast(`Beat sync on: each song eases to the next one's tempo just before they mix.${off.length ? ` Not where ${off.join(', or ')}: use Grid on its deck to set its beat.` : ''}`);
 });
 
 $('#strip').addEventListener('click', async e => {
   const sel = e.target.closest('[data-sel]')?.dataset.sel;
-  if (sel != null) { openEditor(+sel); return; }
+  if (sel != null) {
+    await openEditor(+sel);
+    if (S.play?.kind === 'mix' && !S.play.shuffled && S.sel === +sel) { const vs = fullTimeline(); startMix(markTime(vs), vs); }   // while playing: hear it
+    return;
+  }
   if (e.target.closest('[data-act="tempo"]')) { openTempo(+e.target.closest('.card').dataset.i, e.target.closest('[data-act="tempo"]')); return; }
   const act = e.target.dataset.act;
   const card = e.target.closest('.card');
   if (!act || !card) return;
+  if (act === 'energy') {
+    const T = S.tracks.get(S.mix.trackIds[+card.dataset.i]);
+    const v = await ask({ title: `Energy of ${T.name}`, body: 'From 1 (calm) to 10 (full on). Low to high uses it to order the set. Clear the box to go back to Seam\'s estimate.', input: String(energy10(T)), ok: 'Save' });
+    if (v === null && $('#dlg').returnValue !== 'ok') return;
+    const n = Math.round(Number(v));
+    if (v && !(n >= 1 && n <= 10)) { toast('Energy goes from 1 to 10.'); return; }
+    if (v) T.energySet = n; else delete T.energySet;
+    saveTrack(T); renderStrip();
+    return;
+  }
   if (!(await confirmDiscard())) return;
   const i = +card.dataset.i, ids = S.mix.trackIds;
   stopAll();
   if (act === 'left') [ids[i - 1], ids[i]] = [ids[i], ids[i - 1]];
   if (act === 'right') [ids[i + 1], ids[i]] = [ids[i], ids[i + 1]];
-  if (act === 'rm') ids.splice(i, 1);
-  S.reorderUndo = null; S.djUndo = null;
+  if (act === 'rm') { const [gone] = ids.splice(i, 1); if (!ids.includes(gone)) S.mix.deck3 = layersOf().filter(l => l.host !== gone); }
+  S.reorderUndo = null;
   closeEditor(true);
   saveMix(); renderStrip(); renderEditor();
 });
 
+const soundOf = () => S.cat && ((A, B) => S.cat.pair(A, B)?.sound ?? null);
+$('#buildOn').addEventListener('change', e => { S.mix.build = e.target.checked; saveMix(); });
 $('#reorderBtn').addEventListener('click', async () => {
   if (!(await confirmDiscard())) return;
   stopAll();
   const before = S.mix.trackIds.slice();
-  const model = modelOn() ? loadModel() : null, byYou = !!model?.nets?.order;
-  const next = (byYou ? modelOrder(model, mixTracks()) : smartReorder(mixTracks())).map(T => T.id);
+  const build = S.mix.build !== false;
+  const next = (build ? lowToHigh(mixTracks(), energy, soundOf()) : smartReorder(mixTracks(), soundOf())).map(T => T.id);
   if (next.join() === before.join()) { toast('This order already flows best.'); return; }
   S.reorderUndo = before;
   S.mix.trackIds = next;
   closeEditor(true);
   saveMix(); renderStrip(); renderEditor();
-  toast(byYou ? 'Reordered the way you order songs (learned from your mixes).' : 'Reordered by tempo, key and energy.');
+  toast(build ? 'Reordered from low to high energy.' : S.cat ? 'Reordered by tempo, key, energy and how alike the songs sound.' : 'Reordered by tempo, key and energy.');
 });
-$('#arcBtn').addEventListener('click', async () => {
-  if (!(await confirmDiscard())) return;
-  stopAll();
-  const before = S.mix.trackIds.slice();
-  const next = energyArc(mixTracks()).map(T => T.id);
-  if (next.join() === before.join()) { toast('Already in an energy arc.'); return; }
-  S.reorderUndo = before;
-  S.mix.trackIds = next;
-  closeEditor(true);
-  saveMix(); renderStrip(); renderEditor();
-  toast('Ordered as an energy arc: warm up, peak in the middle, wind down.');
-});
-
-// ---------- radio edits ----------
-function setRadio(on) {
-  if (!!S.mix.radio === on) return;
-  S.mix.radio = on;
-  let planned = 0;
-  for (const [k, tr] of Object.entries(S.mix.trans)) {
-    const [a, b] = k.split('>'), A = S.tracks.get(a), B = S.tracks.get(b);
-    if (!A || !B) continue;
-    if (tr.auto) S.mix.trans[k] = autoFor(A, B); else planned++;
-  }
-  if (S.draft) { const t = S.mix.trans[S.draft.k]; if (t?.auto && !S.draft.dirty) { S.draft.tr = cloneTr(t); renderEditor(); } }
-  saveMix(); renderStrip();
-  toast(on ? `Radio edits on: songs leave after their first chorus.${planned ? ` Tap AI DJ to re-plan the ${planned} transition${planned > 1 ? 's' : ''} it or you set by hand.` : ''}` : 'Radio edits off: songs play out to their last chorus.');
-}
-$('#radioChk').addEventListener('change', e => setRadio(e.target.checked));
-
-// ---------- build a set from text ----------
-let setMatches = [];
-const setBusy = new Map(), setBound = new Map();   // phrase -> track found for it on Audius
-function renderSetMatches() {
-  const text = $('#setText').value;
-  setMatches = matchSet(text, [...S.tracks.values()].filter(T => ![...setBound.values()].includes(T.id)))
-    .map(m => (!m.T && setBound.has(m.q) && S.tracks.get(setBound.get(m.q)) ? { ...m, T: S.tracks.get(setBound.get(m.q)) } : m));
-  $('#setMatches').innerHTML = setMatches.length ? setMatches.map((m, i) => `<div class="sm ${m.T ? 'ok' : 'miss'}">
-      <span class="si">${i + 1}</span>
-      <span class="sq">${esc(m.q)}</span>
-      <span class="sa">${m.T ? `→ ${esc(m.T.name)}` : setBusy.has(m.q) ? esc(setBusy.get(m.q)) : `not in your library <button type="button" data-find="${esc(m.q)}">Find on Audius</button>`}</span>
-    </div>`).join('') : '<p class="muted">Songs appear here as you type.</p>';
-  const miss = setMatches.filter(m => !m.T).length, got = setMatches.length - miss;
-  $('#setOk').disabled = !setMatches.length || setBusy.size > 0;
-  $('#setOk').textContent = !setMatches.length ? 'Build' : pairMode(text) ? (miss ? `Find ${miss} on Audius and mix` : 'Find the best mix') : `Build (${got} song${got === 1 ? '' : 's'}${miss ? `, find ${miss} on Audius` : ''})`;
-}
-let setTimer = 0;
-$('#setText').addEventListener('input', () => { clearTimeout(setTimer); setTimer = setTimeout(renderSetMatches, 120); });
-$('#setBtn').addEventListener('click', () => {
-  try { $('#setText').value = localStorage.getItem('seam.setText') || ''; } catch (e) { /* private mode */ }
-  $('#setRadio').checked = !!S.mix.radio;
-  renderSetMatches();
-  $('#setDlg').showModal();
-  $('#setText').focus();
-});
-$('#setCancel').addEventListener('click', () => $('#setDlg').close());
-// Get a song you named that isn't in your library from Audius (free, legal streams).
-async function findOnAudius(q) {
-  if (setBusy.has(q)) return null;
-  setBusy.set(q, 'Searching Audius…'); renderSetMatches();
-  try {
-    const [t] = await audius.search({ query: q, limit: 5 });
-    if (!t) { setBusy.set(q, 'Not found on Audius either'); renderSetMatches(); setTimeout(() => { setBusy.delete(q); renderSetMatches(); }, 2500); return null; }
-    setBusy.set(q, `Downloading ${t.title}…`); renderSetMatches();
-    const file = await audius.fetchTrack(t, p => { setBusy.set(q, `Downloading ${t.title}${p != null ? ` ${Math.round(p * 100)}%` : '…'}`); const el = [...document.querySelectorAll('#setMatches .sm')].find(x => x.querySelector('.sq')?.textContent === q); if (el) el.querySelector('.sa').textContent = setBusy.get(q); });
-    setBusy.set(q, 'Analysing…'); renderSetMatches();
-    const [id] = await addFiles([file], [{ name: `${t.artist} – ${t.title}`, source: { kind: 'audius', id: String(t.id), url: t.url, artist: t.artist, title: t.title, genre: t.genre } }]);
-    if (id) setBound.set(q, id);
-    return id || null;
-  } catch (err) {
-    toast(err.message || "Couldn't get that from Audius.");
-    return null;
-  } finally { setBusy.delete(q); renderSetMatches(); }
-}
-$('#setMatches').addEventListener('click', e => {
-  const q = e.target.closest('[data-find]')?.dataset.find;
-  if (q) findOnAudius(q);
-});
-$('#setForm').addEventListener('submit', async e => {
-  e.preventDefault();
-  const text = $('#setText').value;
-  try { localStorage.setItem('seam.setText', text); } catch (err) { /* private mode */ }
-  // anything not in the library: fetch it from Audius first
-  renderSetMatches();
-  const missing = setMatches.filter(m => !m.T).map(m => m.q);
-  if (missing.length) {
-    $('#setOk').disabled = true; $('#setOk').textContent = 'Getting songs…';
-    for (const q of missing) await findOnAudius(q);
-    renderSetMatches();
-  }
-  const ids = setMatches.filter(m => m.T).map(m => m.T.id);
-  if (!ids.length) { toast("Couldn't find those songs in your library or on Audius."); return; }
-  const pair = pairMode(text);
-  $('#setDlg').close();
-  if (!(await confirmDiscard())) return;
-  stopAll();
-  let order = ids, note = '';
-  if (pair && ids.length === 2) {
-    // "A x B": analyse both ways round and keep the better mix
-    const [A, B] = ids.map(id => S.tracks.get(id));
-    const ab = pairScore(A, B), ba = pair.fixed ? null : pairScore(B, A);
-    if (ba && ba.score > ab.score) order = [B.id, A.id];
-    const win = order[0] === A.id ? ab : ba;
-    note = pair.fixed ? '' : ` Mixes best as ${S.tracks.get(order[0]).name.slice(0, 30)} → ${S.tracks.get(order[1]).name.slice(0, 30)} (${win.score} vs ${(order[0] === A.id ? ba : ab).score}/100).`;
-  } else if ($('#setArc').checked) order = energyArc(order.map(id => S.tracks.get(id))).map(T => T.id);
-  const before = S.mix.trackIds.slice();
-  S.mix.trackIds = $('#setAppend').checked ? [...before, ...order.filter(id => !before.includes(id))] : order;
-  S.reorderUndo = before;
-  closeEditor(true);
-  setRadio(!!$('#setRadio').checked);
-  // plan the new transitions with the AI DJ (32-bar phrases, clean stem moves)
-  const tl = S.mix.trackIds.map(id => S.tracks.get(id));
-  const pairs = [];
-  for (let i = 0; i + 1 < tl.length; i++) {
-    const k = `${tl[i].id}>${tl[i + 1].id}`;
-    const tr = S.mix.trans[k];
-    if (!tr || tr.auto || tr.dj) pairs.push({ i, k, A: tl[i], B: tl[i + 1] });
-  }
-  if (pairs.length && !S.mix.radio) {
-    const model = modelOn() ? loadModel() : null;
-    const rest = [];
-    for (const p of pairs) { const tr = model && modelTransition(model, p.A, p.B); if (tr) S.mix.trans[p.k] = tr; else rest.push(p); }
-    if (rest.length) rulePlan(rest).forEach((tr, n) => { S.mix.trans[rest[n].k] = tr; });
-  }
-  saveMix(); renderStrip(); renderEditor();
-  const first = pair ? S.mix.trackIds.indexOf(order[0]) : 0;
-  if (S.mix.trackIds.length >= 2) {
-    await openEditor(Math.max(0, first));
-    if (pair) {
-      const tr = S.mix.trans[`${order[0]}>${order[1]}`];
-      toast(`${tr?.dj?.why || 'Mix planned.'}${note} Previewing it now.`);
-      startPreview();
-      return;
-    }
-  }
-  const missed = setMatches.filter(m => !m.T).length;
-  toast(`Set built: ${order.length} song${order.length > 1 ? 's' : ''}${missed ? `, ${missed} not found` : ''}, transitions planned by the AI DJ. Undo reorder puts the old playlist back.`);
-});
-
 $('#undoReorder').addEventListener('click', () => {
   if (!S.reorderUndo) return;
   stopAll();
@@ -985,169 +757,72 @@ $('#undoReorder').addEventListener('click', () => {
   saveMix(); renderStrip(); renderEditor();
 });
 
-// ---------- AI DJ ----------
-// Claude, when this page runs inside Claude and the viewer allows it. Elsewhere the DJ rules plan alone.
-let samplePromise = null, aiRefused = false;
-function getSample() {
-  if (aiRefused || !window.claude?.use) return Promise.resolve(null);
-  return (samplePromise ||= window.claude.use('sample').catch(() => null));
+// ---------- mixing ideas ----------
+// What to play after a song (or between two), from the catalogue. Ideas you already have in the
+// library go straight into the playlist; the others link to where you can hear them.
+const DIRS = [['keep', 'Keep the energy'], ['lift', 'Lift it'], ['cool', 'Cool it down']];
+function renderIdeas() {
+  const el = $('#ideas'), ids = S.mix.trackIds;
+  $('#ideasBtn').classList.toggle('on', !!S.ideas);
+  el.hidden = !S.ideas || !S.cat || !ids.length;
+  if (el.hidden) return;
+  const at = S.ideas.at = Math.min(S.ideas.at, ids.length - 1);
+  const A = S.tracks.get(ids[at]), next = S.tracks.get(ids[at + 1]) || null;
+  if (!A) { el.hidden = true; return; }
+  const { known, heard, list } = S.cat.ideas(A, { next, dir: S.ideas.dir, skip: mixTracks(), library: [...S.tracks.values()] });
+  const waiting = !known && S.cat.unheard(A) && !S.deaf.has(A.id);
+  const opts = ids.map((id, i) => `<option value="${i}" ${i === at ? 'selected' : ''}>${i + 1}. ${esc(S.tracks.get(id)?.name || '')}</option>`).join('');
+  el.innerHTML = `<div class="ih"><label>After <select id="ideasAt">${opts}</select></label>
+      ${next ? `<span class="muted">and into ${esc(next.name)}</span>` : ''}
+      ${known ? `<span class="seg" role="group" aria-label="Energy">${DIRS.map(([k, l]) => `<button data-dir="${k}" class="${S.ideas.dir === k ? 'on' : ''}" aria-pressed="${S.ideas.dir === k}">${l}</button>`).join('')}</span>` : ''}
+      <span class="spacer"></span><button data-close title="Close" aria-label="Close ideas">✕</button></div>
+    ${heard ? '<p class="muted heard">Matched by listening to it, as its name isn\'t in the catalogue.</p>'
+      : waiting ? '<p class="note" role="status">Listening to this song… Until then these match its tempo and key only.</p>'
+      : known ? '' : `<p class="note">Seam couldn't listen to this song, so these match its tempo and key only, not its sound. Naming the file "Artist - Title" helps Seam find it in the catalogue.</p>`}
+    ${list.length ? `<ol class="il">${list.map(o => {
+      const pct = o.stretch * 100;
+      const tempo = o.beat ? `${o.s.bpm.toFixed(1)} BPM${Math.abs(pct) >= 0.1 ? ` (${pct > 0 ? '+' : ''}${pct.toFixed(1)}%)` : ''}` : 'no beat match';
+      return `<li><div class="it"><b title="${esc(o.s.title)}">${esc(o.s.title)}</b><span class="muted" title="${esc(o.s.artists)}">${esc(o.s.T ? 'From your library' : o.s.artists)}</span></div>
+        <div class="iw"><span>${esc(o.how[0].toUpperCase() + o.how.slice(1))}</span><span class="muted">${tempo} · <span class="key k${esc(o.s.key.slice(0, -1))}">${esc(o.s.key || '—')}</span> ${keyWords(o.key)} · ${feel(o.s)}${o.sound != null ? ` · ${Math.round(100 * Math.max(0, o.sound))}% sound match` : ''}</span></div>
+        ${o.own ? `<button class="primary" data-own="${o.own.id}" title="It's in your library: put it here in the playlist">+ Add here</button>` : o.s.url ? `<a class="btn" href="${esc(o.s.url)}" target="_blank" rel="noopener" title="Hear it. To mix it, add its audio file to the library.">Listen ↗</a>` : ''}</li>`;
+    }).join('')}</ol>` : '<p class="muted">Nothing in the catalogue fits that. Try another energy.</p>'}`;
 }
-function djStatus(text) {
-  $('#djStatus').hidden = !text;
-  $('#djStatus').textContent = text || '';
-}
-$('#djBtn').addEventListener('click', async () => {
-  if (S.djRun) return;
-  const ids = S.mix.trackIds.slice();
-  // Only the two songs you have selected (the open transition); every other transition stays as it is.
-  const sel = S.sel;
-  if (sel == null || sel >= ids.length - 1) { toast('Tap the transition chip between two songs first. The AI DJ mixes just those two and leaves the rest alone.'); return; }
-  if (!(await confirmDiscard())) return;
+$('#ideasBtn').addEventListener('click', () => {
+  S.ideas = S.ideas ? null : { at: S.sel != null ? S.sel : S.mix.trackIds.length - 1, dir: 'keep' };
+  renderIdeas();
+});
+$('#ideas').addEventListener('change', e => { if (e.target.id === 'ideasAt') { S.ideas.at = +e.target.value; renderIdeas(); } });
+$('#ideas').addEventListener('click', async e => {
+  if (e.target.closest('[data-close]')) { S.ideas = null; renderIdeas(); return; }
+  const dir = e.target.closest('[data-dir]')?.dataset.dir;
+  if (dir) { S.ideas.dir = dir; renderIdeas(); return; }
+  const own = e.target.closest('[data-own]')?.dataset.own;
+  if (!own || !(await confirmDiscard())) return;
   stopAll();
-  const A0 = S.tracks.get(ids[sel]), B0 = S.tracks.get(ids[sel + 1]);
-  if (!A0 || !B0) return;
-  const pairs = [{ A: A0, B: B0, k: pairKey(ids[sel], ids[sel + 1]) }];
-  // The AI DJ plans every transition with the AI DJ Mixing System research (typed mix points
-  // scored out of 100, dynamic overlap, clean stem moves). Your own transitions are still
-  // remembered for Forget my style, and Undo DJ brings back anything it replaced.
-  saveStyle(collectExamples(S.mixes, S.tracks));
-  const style = null;
-  const todo = pairs;
-  const kept = 0, replaced = pairs.filter(p => isMine(S.mix.trans[p.k])).length;
-  const model = modelOn() && !S.mix.radio ? loadModel() : null;
-  const learned = new Map();
-  if (model) for (const p of todo) { const tr = modelTransition(model, p.A, p.B); if (tr) learned.set(p.k, tr); }
-  const ask_ = todo.filter(p => !learned.has(p.k));
-  const ctl = new AbortController();
-  S.djRun = ctl;
-  $('#djStop').hidden = false;
-  djStatus('Reading the songs…');
-  renderStrip();
-  let res;
-  try {
-    const sample = ask_.length ? await getSample() : null;
-    res = !ask_.length ? { plan: [], by: 'model' } : await planMix(ask_, { sample, signal: ctl.signal, style, radio: !!S.mix.radio, onStatus: () => djStatus(`The DJ is planning ${ask_.length} transition${ask_.length > 1 ? 's' : ''}…`) });
-  } finally {
-    S.djRun = null;
-    $('#djStop').hidden = true;
-    djStatus('');
-  }
-  if (res.note === 'cancelled') { renderStrip(); toast('AI DJ stopped. Nothing changed.'); return; }
-  if (['not_granted', 'sampling_disabled', 'not_declared', 'capability_disabled'].includes(res.note)) aiRefused = true;
-  if (S.mix.trackIds.join() !== ids.join()) { renderStrip(); toast('The playlist changed while the DJ was planning. Try again.'); return; }
-  S.djUndo = Object.fromEntries(todo.map(p => [p.k, S.mix.trans[p.k] ? cloneTr(S.mix.trans[p.k]) : null]));
-  ask_.forEach((p, i) => { S.mix.trans[p.k] = res.plan[i]; });
-  for (const [k, tr] of learned) S.mix.trans[k] = tr;
+  S.mix.trackIds.splice(S.ideas.at + 1, 0, own);
+  S.reorderUndo = null;
+  S.ideas.at++;
   closeEditor(true);
   saveMix(); renderStrip(); renderEditor();
-  openEditor(sel);
-  const n = todo.length, s = n > 1 ? 's' : '';
-  const lrn = learned.size ? ` ${learned.size} planned by the nets trained on your mixes.` : '';
-  const keep = kept ? ` Kept ${kept} of yours as you made ${kept > 1 ? 'them' : 'it'}.` : '';
-  if (res.by === 'model') { toast(`Mixed ${A0.name.slice(0, 30)} → ${B0.name.slice(0, 30)} the way you mix (trained on your mixes).${replaced ? ' Undo DJ brings back what you had.' : ''} Other transitions untouched.`); return; }
-  const extra = lrn + keep + (S.mix.radio ? ' Radio edits are on, so songs leave after their first chorus.' : ' Clean moves: one vocal and one bassline at a time.') + (replaced ? ` Replaced ${replaced} you made; Undo DJ brings ${replaced > 1 ? 'them' : 'it'} back.` : '');
-  toast((res.by === 'ai' ? `AI DJ planned ${n} transition${s}. Hover a ✦ chip to see why.`
-    : res.note === 'no-ai' ? `Planned ${n} transition${s} with the DJ rules. (Claude's AI isn't available on this copy of Seam.)`
-      : res.note === 'rate_limited' ? `Claude is busy or you're at your usage limit, so the DJ rules planned ${n} transition${s}.`
-        : `Planned ${n} transition${s} with the DJ rules (Claude didn't answer).`) + extra);
-});
-$('#modelUse').checked = modelOn();
-$('#modelUse').addEventListener('change', e => { setModelOn(e.target.checked); toast(e.target.checked ? 'The AI DJ plans with what it learned from your mixes.' : 'The AI DJ plans with its own rules.'); });
-$('#trainBtn').addEventListener('click', async e => {
-  e.target.closest('details')?.removeAttribute('open');
-  if (S.djRun) return;
-  // read-only: copies of your mixes are trained on; nothing in them is changed or saved
-  const mixes = structuredClone(S.mixes.map(m => ({ id: m.id, trackIds: m.trackIds, trans: m.trans })));
-  try {
-    djStatus('Training on your transitions…');
-    const m = await trainModel(mixes, S.tracks, { onStatus: djStatus });
-    saveModel(m);
-    djStatus('');
-    await ask({ title: '🧠 What the AI DJ learned from you', body: describeModel(m), ok: 'Nice', cancel: 'Close' });
-  } catch (err) {
-    djStatus('');
-    toast(err.message || 'Training failed.');
-  }
-});
-$('#forgetStyle').addEventListener('click', async e => {
-  e.target.closest('details')?.removeAttribute('open');
-  const n = collectExamples([], S.tracks).length;
-  const here = S.mixes.reduce((c, m) => c + Object.values(m.trans).filter(isMine).length, 0);
-  if (!(await ask({ title: 'Forget your mixing style?', body: `The DJ has remembered ${n} transition${n === 1 ? '' : 's'} you made. It forgets them, but still learns from the ${here} hand-made transition${here === 1 ? '' : 's'} saved in your mixes until you change those.`, ok: 'Forget', danger: true }))) return;
-  forgetStyle();
-  toast('Forgot your remembered transitions.');
-});
-// Wordplay: cut A into B on a word they share (from the synced lyrics). Only the selected pair.
-$('#wordBtn').addEventListener('click', async () => {
-  if (S.djRun) return;
-  const ids = S.mix.trackIds, sel = S.sel;
-  if (sel == null || sel >= ids.length - 1) { toast('Tap the transition chip between two songs first, then Wordplay.'); return; }
-  const A = S.tracks.get(ids[sel]), B = S.tracks.get(ids[sel + 1]);
-  if (!A || !B) return;
-  const missing = [A, B].filter(T => !T.lyricMap?.lines?.some(l => l.wp));
-  if (missing.length) {
-    const tried = missing.filter(T => T.lyricTried && T.lyricMap === undefined && Date.now() - T.lyricTried < 6e5);
-    if (tried.length === missing.length) { toast(`No synced lyrics found for ${missing.map(T => T.name.slice(0, 30)).join(' or ')}, so there are no words to play on.`); return; }
-    missing.forEach(T => findLyricMap(T, { force: true, quiet: true }));
-    toast(`Getting the lyrics for ${missing.map(T => T.name.slice(0, 30)).join(' and ')}… press Wordplay again in a few seconds.`);
-    return;
-  }
-  const pts = wordplayPoints(A, B);
-  if (!pts.length) { toast(`No wordplay here: none of ${A.name.slice(0, 30)}'s lines end on a word that ${B.name.slice(0, 30)} starts a line with. Try another pair or order.`); return; }
-  if (!(await confirmDiscard())) return;
-  stopAll();
-  const k = pairKey(ids[sel], ids[sel + 1]);
-  S.wordIdx = S.wordIdx || {};
-  const prev = S.mix.trans[k];
-  const n = prev?.dj?.by === 'wordplay' ? ((S.wordIdx[k] ?? -1) + 1) % pts.length : 0;
-  S.wordIdx[k] = n;
-  if (prev?.dj?.by !== 'wordplay') S.djUndo = { [k]: prev ? cloneTr(prev) : null };
-  S.mix.trans[k] = wordplayTransition(A, B, pts[n], n, pts.length);
-  closeEditor(true);
-  saveMix(); renderStrip(); renderEditor();
-  await openEditor(sel);
-  const fmt = t => `${Math.floor(t / 60)}:${String(Math.floor(t % 60)).padStart(2, '0')}`;
-  toast(`Wordplay ${n + 1} of ${pts.length}: cuts at ${fmt(pts[n].cutA)} in A (${pts[n].partA || 'a line'}) into ${fmt(pts[n].cutB)} in B (${pts[n].partB || 'a line'}). Previewing.${pts.length > 1 ? ' Press again for the next.' : ''} Undo DJ brings back what you had.`);
-  startPreview();
-});
-$('#djStop').addEventListener('click', () => S.djRun?.abort());
-$('#undoDj').addEventListener('click', () => {
-  if (!S.djUndo) return;
-  stopAll();
-  for (const [k, tr] of Object.entries(S.djUndo)) { if (tr) S.mix.trans[k] = tr; else delete S.mix.trans[k]; }
-  S.djUndo = null;
-  closeEditor(true);
-  saveMix(); renderStrip(); renderEditor();
-  toast('Back to the transitions you had before.');
 });
 
 // ---------- editor ----------
 const editor = new Editor($('#editor'), {
+  sync: () => syncOn(),
   onChange: () => { markDirty(); renderControls(); },
-  onTrackChange: T => { regrid(T); saveTrack(T); refreshAutos(T.id); renderLibrary(); renderStrip(); renderControls(); },
-  onSeek: t => startPreview(t),
+  onTrackChange: T => { if (T.rho) setTempo(T, T.rho); regrid(T); T.gridBy = 'hand'; delete T.pulse; saveTrack(T); refreshAutos(T.id); renderLibrary(); renderStrip(); renderControls(); },
+  onSeekMix: t => seekMix(t),
+  onTempo: (T, r) => setTempo(T, r),
+  onTempoDone: () => tempoChanged(),
+  onStem: (T, k) => toggleStem(T, k),
+  onTempoBox: (T, at) => openTempo(S.mix.trackIds.indexOf(T.id), at),
+  getStemPeaks: id => engine.ai.peaks(id),
+  library: () => [...S.tracks.values()].sort((a, b) => a.name.localeCompare(b.name)),
+  onAddLayer: id => addToDeck3(id),
+  onLayers: () => { S.mix.deck3 = editor.layers; saveMix(); renderStrip(); playLayers(); },
 });
+editor.liveLoop = () => engine.loopRange;
 $('#editor').addEventListener('lengthchange', () => { markDirty(); renderControls(); });
-
-// The decks are where transitions are edited now: the editor's moves (volume, EQ, filter, effect,
-// loop, stems), tempo match and its menu move under the decks' mix bar, and its own waveform
-// view goes. Customize opens a curves-only view there to draw a move's curves over the window.
-{
-  const tools = decks.tools;
-  const row = document.createElement('div');
-  row.className = 'trow';
-  row.append($('#ings'));
-  const opts = document.createElement('div');
-  opts.className = 'topts';
-  opts.append($('#tempoWrap'), $('#noGrid'), $('#syncInfo'), $('#editor .ed-toolbar details.menu'));
-  const curves = document.createElement('div');
-  curves.className = 'dcurves';
-  curves.hidden = true;
-  curves.append($('#editor .canvasWrap'));
-  tools.append(row, opts, $('#sheet'), $('#curvebar'), curves);
-  editor.curvesOnly = true;
-  $('#editor').classList.add('ondecks');
-}
 $('#editor').addEventListener('selpoint', () => renderCurveBar());
 
 function markDirty() {
@@ -1167,7 +842,6 @@ async function confirmDiscard() {
 async function openEditor(i) {
   if (S.sel === i && S.draft) return;
   if (!(await confirmDiscard())) return;
-  stopPreview();
   const t = transitionAt(i);
   if (!t) return;
   S.sel = i;
@@ -1175,13 +849,16 @@ async function openEditor(i) {
   editor.setCustomize(null);
   closeSheet();
   renderStrip(); renderEditor();
+  const strip = $('#strip'), chip = strip.querySelector('.chip.on');
+  if (chip) strip.scrollLeft += chip.getBoundingClientRect().left + chip.offsetWidth / 2 - strip.getBoundingClientRect().left - strip.clientWidth / 2;
 }
 
+let lastSel = 0; // the transition to show again after the playlist changed
 function closeEditor(force = false) {
   if (!force && S.draft?.dirty) return;
+  if (S.sel != null) lastSel = S.sel;
   S.sel = null; S.draft = null;
-  editor.tr = null;
-  stopPreview();
+  editor.clear();
 }
 
 function saveDraft() {
@@ -1192,7 +869,6 @@ function saveDraft() {
   S.mix.trans[S.draft.k] = cloneTr(S.draft.tr);
   S.draft.dirty = false;
   saveMix();
-  saveStyle(collectExamples(S.mixes, S.tracks)); // the DJ remembers how you mix
   $('#edDirty').hidden = true;
   $('#edSave').disabled = true;
   renderStrip();
@@ -1200,37 +876,28 @@ function saveDraft() {
 }
 
 $('#edSave').addEventListener('click', () => { if (saveDraft()) toast('Transition saved.'); });
-$('#edClose').addEventListener('click', async () => {
-  if (S.draft?.dirty) {
-    const discard = await ask({ title: 'Discard changes?', body: 'Your edits to this transition will be lost.', ok: 'Discard', cancel: 'Keep editing', danger: true });
-    if (!discard) return;
-  }
-  closeEditor(true);
-  renderStrip(); renderEditor();
-});
 $('#edUndo').addEventListener('click', () => { if (!editor.popUndo()) toast('Nothing to undo.'); });
 
 function renderEditor() {
   const ids = S.mix.trackIds;
   const ok = S.draft && S.sel != null && S.sel < ids.length - 1 && transitionAt(S.sel)?.k === S.draft.k;
   if (!ok && S.draft) { S.draft = null; S.sel = null; }
-  $('#editor').style.display = ok ? '' : 'none';
+  if (!ok && ids.length > 1) { openEditor(Math.min(lastSel, ids.length - 2)); return; } // the decks always show a transition
+  $('#editor').style.display = ok || ids.length ? '' : 'none';
+  $('#editor').classList.toggle('solo', !ok);
   $('#emptyEd').style.display = ok ? 'none' : '';
   if (!ok) {
     $('#emptyEd').innerHTML = S.tracks.size < 2
       ? '<b>Add at least two songs</b> to the library: use <b>+ Add songs</b> or drop files here.'
-      : ids.length < 2 ? '<b>Put two songs in the playlist</b> with <b>+ Add</b> to get a transition between them.'
-        : 'Pick a transition chip between two songs to edit it.';
+      : ids.length < 2 ? '<b>Put two songs in the playlist</b> with <b>+ Playlist</b> to get a transition between them.'
+        : '';
     return;
   }
   const { A, B } = transitionAt(S.sel);
-  $('#edSub').textContent = `${S.sel + 1} → ${S.sel + 2}`;
-  const dj = S.draft.tr.dj;
-  $('#edWhy').hidden = !dj;
-  $('#edWhy').textContent = dj ? `✦ ${dj.by === 'ai' ? 'AI DJ' : 'DJ rules'}: ${dj.why}` : '';
+  $('#edSub').textContent = `Song ${S.sel + 1} → ${S.sel + 2}`;
   $('#edDirty').hidden = !S.draft.dirty;
   $('#edSave').disabled = !S.draft.dirty;
-  editor.set(A, B, S.draft.tr, { keepView: true });
+  editor.set(A, B, S.draft.tr, { keepView: true, deck: S.sel % 2, layers: layersOf(), songs: S.tracks });
   renderControls();
 }
 
@@ -1239,44 +906,45 @@ function renderControls() {
   if (!S.draft || !editor.tr) return;
   const { A, B } = editor;
   const tr = S.draft.tr;
-  const tm = transitionTiming(A, B, tr);
-  const m = beatMatchable(A, B);
+  const tm = transitionTiming(A, B, tr, undefined, syncOn());
+  const plain = beatMatchable(A, B), m = syncOn() && !plain.ok && tr.tempoMatch !== false ? syncMatch(A, B) : plain;
 
   // No preset buttons: Auto, or build it yourself from the ingredients below.
   $('#presets').innerHTML = `<button data-p="auto" class="${tr.auto ? 'on' : ''}" title="Pick position, length and style from both songs' analysis">Auto</button>` +
     `<span class="custom ${!tr.auto ? 'on' : ''}" title="Your own mix: set each ingredient below, drag the window, draw curves">Custom</span>`;
 
-  $('#barsWrap').hidden = !m.ok;
-  $('#tempoWrap').hidden = !m.ok;
-  if (m.ok) {
-    $('#barsSel').innerHTML = BAR_OPTIONS.map(n => `<option value="${n}">${n} bar${n === 1 ? '' : 's'}</option>`).join('');
-    $('#barsSel').value = String(tr.bars ?? 8);
-    $('#tempoChk').checked = tr.tempoMatch !== false;
-    $('#noGrid').textContent = tr.bars == null ? 'Short crossfade. Pick a length to beat-match.' : '';
-  } else {
-    $('#noGrid').textContent = `Can't beat-match (${m.why}), so this is a ${tm.D.toFixed(1)} s crossfade. Drag the yellow window to move it, or its edges to make it longer or shorter.`;
-  }
-  const el = $('#syncInfo');
-  if (!tm.matched) el.textContent = '';
-  else if (tr.tempoMatch === false) el.textContent = `B plays at its ${rhoOf(B) !== 1 ? 'set' : 'own'} ${playBpm(B).toFixed(1)} BPM`;
-  else {
-    const pct = (tm.r / rhoOf(B) - 1) * 100;
-    el.textContent = Math.abs(pct) < 0.05 ? (rhoOf(A) !== 1 || rhoOf(B) !== 1 ? `Both at ${playBpm(B).toFixed(1)} BPM, no stretch needed` : 'Same tempo, no stretch needed')
-      : `B ${playBpm(B).toFixed(1)} → ${(B.bpm * tm.r).toFixed(1)} BPM in the window (${pct >= 0 ? '+' : ''}${pct.toFixed(1)}%), then eases back to its own tempo over ${Math.round(tm.R / tm.beat)} beats. Key unchanged.`;
-  }
-  if (tm.matched && tr.aligned) el.textContent += ` B's entry nudged ${tr.aligned > 0 ? '+' : ''}${tr.aligned} ms so the kicks line up.`;
-  $('#tempoWrap').title = el.textContent || "Stretch B to A's tempo during the window, without changing its key";
-
-  $('#ings').innerHTML = ING_KEYS.map(ing => {
-    const I = INGREDIENTS[ing];
-    const st = I.styles[tr.styles[ing] ?? 'none'];
-    const dis = ing === 'loop' && !tm.matched;
-    const edited = I.params.some(k => tr.curves?.[k]);
-    return `<button class="ing ${sheetIng === ing ? 'open' : ''} ${editor.ing === ing ? 'editing' : ''}" data-ing="${ing}" ${dis ? 'disabled title="Loops need a beat grid"' : ''} style="--c:${I.color}">
-      <span class="dot"></span><span class="il">${I.label}</span><span class="is">${esc(st?.label || '')}${edited ? ' · edited' : ''}</span></button>`;
+  $('#noGrid').textContent = m.ok ? '' : 'No beat-match';
+  $('#noGrid').title = m.ok ? '' : m.why;
+  const lock = lockState(A, B, tr, tm);
+  $('#ings').innerHTML = `<button class="ing ${sheetIng === 'beat' ? 'open' : ''}" data-ing="beat" style="--c:#ffd36e"><span class="il">Beat</span><span class="is"><span class="lock ${lock.state}">${esc(lock.short)}</span></span></button>` + ING_KEYS.map(ing => {
+    const I = INGREDIENTS[ing], key = tr.styles[ing] ?? 'none', st = I.styles[key];
+    const dis = ing === 'loop' && !tm.matched, edited = I.params.some(k => tr.curves?.[k]);
+    const loop = ing === 'loop' && loopOf(tr);
+    const label = loop ? `${loop.halving ? 'Halving from ' : ''}${beatsLabel(loop.beats)} beat${loop.beats === 1 ? '' : 's'}${loop.times ? ` ×${loop.times}` : ''}${tr.loopKey && keyShift(A, B) ? ` → ${camelotOf(B)}` : ''}` : st?.label || '';
+    return `<button class="ing ${sheetIng === ing ? 'open' : ''} ${key !== 'none' ? 'set' : ''}" data-ing="${ing}" ${dis ? 'disabled title="Loops need a beat grid"' : ''} style="--c:${I.color}">
+      <span class="il">${I.label}${edited ? ' · drawn' : ''}</span><span class="is">${esc(label)}</span></button>`;
   }).join('');
+  $('.canvasWrap').classList.toggle('curves', !!editor.ing);
   if (sheetIng) renderSheet();
   renderCurveBar();
+}
+
+// How the two songs' beats meet in this transition, in a few words and in full.
+function lockState(A, B, tr, tm) {
+  const s = tm.sync, a = playBpm(A), b = playBpm(B), pct = x => `${x >= 0 ? '+' : ''}${(x * 100).toFixed(1)}%`;
+  if (!tm.matched) {
+    if (hasGap(tr)) return { state: 'no', short: 'Clean break', full: 'One song stops, then the other starts, so there are no beats to line up. Pick another Volume style to overlap them.' };
+    return { state: 'no', short: 'Not locked', full: `Not beat-matched: ${tm.why || 'this is a plain fade'}.` };
+  }
+  if (tr.tempoMatch === false) return { state: 'no', short: 'Off', full: 'Tempo match is off, so each song keeps its own tempo.' };
+  const drums = tm.tight ? ' The drums themselves are lined up, not just the grids.' : '';
+  if (!s) return { state: 'ok', short: 'Locked', full: `The next song is stretched ${pct(tm.r / rhoOf(B) - 1)} to match, then eases back over ${RAMP_BEATS / 4} bars. Turn Beat sync on to move the outgoing song instead.${drums}` };
+  const off = s.ones || 0, gap = Math.abs(off), ratio = s.ratio.name ? `, ${s.ratio.a} beats to ${s.ratio.b} (${s.ratio.name})` : '';
+  return {
+    state: off ? 'near' : 'ok', off,
+    short: off ? `1s are ${gap} beat${gap > 1 ? 's' : ''} apart` : s.ratio.name ? `Locked, ${s.ratio.name}` : 'Locked on the 1',
+    full: `The outgoing song ${s.beats ? `eases from ${a.toFixed(1)} to ${(A.bpm * s.rateA).toFixed(1)} BPM (${pct(s.gap)}) over the ${s.beats / 4} bars before the mix` : 'is already at the right tempo'}${ratio}. The next one plays at its own ${b.toFixed(1)}. Keys don't change.${drums}`,
+  };
 }
 
 $('#presets').addEventListener('click', e => {
@@ -1285,37 +953,75 @@ $('#presets').addEventListener('click', e => {
   editor.pushUndo();
   if (k === 'auto') {
     // Auto resets everything, position and length included.
-    const fresh = autoFor(editor.A, editor.B);
+    const fresh = autoTransition(editor.A, editor.B);
     for (const key of Object.keys(S.draft.tr)) delete S.draft.tr[key];
     Object.assign(S.draft.tr, fresh);
     editor.fit();
   } else return;
   editor.changed();
 });
-$('#barsSel').addEventListener('change', e => {
-  editor.pushUndo();
-  S.draft.tr.bars = +e.target.value; S.draft.tr.auto = false;
-  editor.changed(); editor.fit();
-});
-$('#tempoChk').addEventListener('change', e => {
-  editor.pushUndo();
-  S.draft.tr.tempoMatch = e.target.checked; S.draft.tr.auto = false;
-  editor.changed();
-});
 
 // Ingredient sheets: pick a style, or Customize to draw its curves.
 let sheetIng = null;
 function closeSheet() { sheetIng = null; $('#sheet').hidden = true; }
+const NOTE = { effect: 'On the outgoing song. Only its last beat rings on, with no bass in it.', loop: 'Repeats part of the outgoing song. Drag the green box on the waveform too.', stems: "Mix the two songs' drums, bass, vocals and other parts separately." };
 function renderSheet() {
-  const ing = sheetIng;
-  const I = INGREDIENTS[ing];
-  const cur = S.draft.tr.styles[ing] ?? 'none';
-  $('#sheet').hidden = false;
-  $('#sheet').style.setProperty('--c', I.color);
-  $('#sheet').innerHTML = `<div class="sheethead"><b>${I.label}</b>${ing === 'effect' ? '<span class="muted">Effects apply to the outgoing song (A).</span>' : ''}${ing === 'loop' ? '<span class="muted">Loops A from the start of the window until it ends.</span>' : ''}${ing === 'stems' ? '<span class="muted">Splits both songs into drums, bass, vocals and other inside the window (a quick signal split, so expect some bleed). Customize draws each stem\'s volume.</span>' : ''}<span class="spacer"></span>
-    ${I.params.length ? `<button data-cust="${ing}" class="${editor.ing === ing ? 'on' : ''}">${editor.ing === ing ? 'Done customizing' : 'Customize'}</button>` : ''}<button data-closesheet>✕</button></div>
-    <div class="styles">${Object.entries(I.styles).map(([k, st]) => `<button data-style="${k}" class="${k === cur ? 'on' : ''}">${esc(st.label)}</button>`).join('')}</div>`;
+  const ing = sheetIng, el = $('#sheet'), tr = S.draft.tr;
+  el.hidden = false;
+  if (ing === 'beat') {
+    el.style.setProperty('--c', '#ffd36e');
+    el.innerHTML = `<div class="sheethead"><b>Beat</b><span class="spacer"></span><button data-closesheet aria-label="Close">✕</button></div>${beatSheet()}`;
+    return;
+  }
+  const I = INGREDIENTS[ing], cur = ing === 'effect' ? effectKey(tr.styles.effect) : tr.styles[ing] ?? 'none';
+  el.style.setProperty('--c', I.color);
+  el.innerHTML = `<div class="sheethead"><b>${I.label}</b><span class="muted small">${NOTE[ing] || ''}</span><span class="spacer"></span>
+    ${I.params.length && (ing !== 'effect' || cur !== 'none') ? `<button data-cust="${ing}" class="${editor.ing === ing ? 'on' : ''}">${editor.ing === ing ? 'Done' : 'Customize'}</button>` : ''}<button data-closesheet aria-label="Close">✕</button></div>
+    ${ing === 'loop' ? loopSheet() : `<div class="styles">${Object.entries(I.styles).filter(([, st]) => !st.was).map(([k, st]) => `<button data-style="${k}" class="${k === cur ? 'on' : ''}">${esc(st.label)}</button>`).join('')}</div>`}${ing === 'effect' ? effectRow() : ''}`;
 }
+const btn = (attr, v, label, on, title = '') => `<button data-${attr}="${v}" class="${on ? 'on' : ''}" ${title ? `title="${title}"` : ''}>${label}</button>`;
+function beatSheet() {
+  const { A, B } = editor, tr = S.draft.tr, tm = editor.timing, lock = lockState(A, B, tr, tm), on = syncOn() && !hasGap(tr) && syncMatch(A, B).ok;
+  const ratios = on ? syncRatios(A, B) : [], names = { '1:1': 'Beat for beat', '2:1': 'Half time', '1:2': 'Double time', '3:2': '3 beats to 2', '2:3': '2 beats to 3', '4:3': '4 beats to 3', '3:4': '3 beats to 4' };
+  return `<div class="lock ${lock.state}">${esc(lock.full)}</div>
+    ${lock.off ? `<div class="srow"><button data-ones="${lock.off}" class="on">Line up the 1s</button><span class="muted">Moves where the outgoing song leaves by ${Math.abs(lock.off)} beat${Math.abs(lock.off) > 1 ? 's' : ''}, so both songs' bars start together.</span></div>` : ''}
+    ${!tm.matched && tr.bars == null && !hasGap(tr) && beatMatchable(A, B).ok ? '<div class="srow"><button data-lockbeats class="on">Lock the beats</button><span class="muted">Stretches the next song so its beats land on this one\'s.</span></div>' : ''}
+    ${on ? `<div class="srow"><span class="lab">Lock</span>${btn('ratio', '', 'Best fit', !tr.ratio)}${ratios.map(q => btn('ratio', q.key, `${names[q.key]} <span class="small">${q.gap >= 0 ? '+' : ''}${(q.gap * 100).toFixed(0)}%</span>`, tr.ratio === q.key)).join('')}</div>
+    <div class="srow"><span class="lab">Ease over</span>${btn('ease', '', 'Best fit', !tr.ease)}${EASES.map(b => btn('ease', b, `${b / 4} bars`, tr.ease === b)).join('')}</div>` : ''}
+    ${tm.matched || tr.tempoMatch === false ? `<div class="srow"><span class="lab">By ear</span><button data-fine="-0.005">Out 5 ms earlier</button><button data-fine="0.005">Out 5 ms later</button><label class="chk"><input type="checkbox" id="tempoChk" ${tr.tempoMatch !== false ? 'checked' : ''}> Match tempo</label></div>` : ''}`;
+}
+function loopSheet() {
+  const tr = S.draft.tr, l = loopOf(tr), W = editor.timing.D / editor.timing.beat;
+  return `<div class="srow"><span class="lab">Length</span>${btn('len', 0, 'Off', !l)}${LOOP_LENGTHS.map(b => btn('len', b, beatsLabel(b), l?.beats === b, `${beatsLabel(b)} beat${b === 1 ? '' : 's'}`)).join('')}${l ? `<button data-len="${l.beats / 2}" ${l.beats <= 0.125 ? 'disabled' : ''} title="Half as long">÷2</button><button data-len="${l.beats * 2}" ${l.beats >= 64 ? 'disabled' : ''} title="Twice as long">×2</button>${LOOP_LENGTHS.includes(l.beats) ? '' : `<span class="val">${beatsLabel(l.beats)} beats</span>`}` : ''}</div>
+    ${l ? `<div class="srow"><span class="lab">Starts</span><button data-start="-1" ${l.start > 0 ? '' : 'disabled'} title="One beat earlier">‹</button><span class="val">${l.start ? `beat ${beatsLabel(l.start + 1)}` : 'with the mix'}</span><button data-start="1" ${(l.start || 0) + l.beats < W ? '' : 'disabled'} title="One beat later">›</button></div>
+    <div class="srow"><span class="lab">Repeats</span><select id="loopTimes" aria-label="Repeats"><option value="">Until the mix ends</option>${[2, 3, 4, 6, 8, 16].map(n => `<option value="${n}" ${l.times === n ? 'selected' : ''}>${n} times, then plays on</option>`).join('')}</select>
+      <label class="chk"><input type="checkbox" id="loopHalve" ${l.halving ? 'checked' : ''}> Get shorter as it goes</label></div>${loopKeyRow()}` : ''}`;
+}
+function effectRow() {
+  const fx = effectOf(S.draft.tr);
+  if (!fx) return '';
+  return `<div class="srow"><span class="lab">Amount</span><input type="range" id="fxAmount" min="0" max="1" step="0.05" value="${fx.amount}" aria-label="Amount"><span class="val">${Math.round(fx.amount * 100)}%</span></div>
+    ${fx.kind === 'room' ? '' : `<div class="srow"><span class="lab">Every</span>${[0.25, 0.5, 0.75, 1].map(b => btn('fxbeats', b, `${beatsLabel(b)} beat`, fx.beats === b)).join('')}</div>`}`;
+}
+// Loop: glide to the incoming song's key.
+function loopKeyRow() {
+  const { A, B } = editor, n = keyShift(A, B), a = camelotOf(A), b = camelotOf(B);
+  const info = n == null ? "Seam doesn't know the key of both songs." : !n ? `A (${a}) and B (${b}) already share a key, so there's nothing to change.`
+    : `${a} → ${b}: the loop slides ${n > 0 ? 'up' : 'down'} ${Math.abs(n)} semitone${Math.abs(n) > 1 ? 's' : ''}, then holds. Same tempo.${Math.abs(n) > 3 ? " That's a big change, so voices may sound unnatural." : ''} If Stems is on, the drums keep their pitch.`;
+  return `<div class="srow"><span class="lab">Key</span><label class="chk"><input type="checkbox" id="loopKeyChk" ${S.draft.tr.loopKey ? 'checked' : ''} ${n ? '' : 'disabled'}> Slide into the next song's key</label><span class="muted">${esc(info)}</span></div>`;
+}
+$('#sheet').addEventListener('change', e => {
+  const tr = S.draft?.tr, { id, checked, value } = e.target;
+  if (!tr || !['loopKeyChk', 'tempoChk', 'loopTimes', 'loopHalve', 'fxAmount'].includes(id)) return;
+  editor.pushUndo();
+  if (id === 'loopKeyChk') { if (checked) tr.loopKey = true; else delete tr.loopKey; }
+  if (id === 'tempoChk') tr.tempoMatch = checked;
+  if (id === 'loopTimes') setLoop(tr, { ...loopOf(tr), times: +value || null });
+  if (id === 'loopHalve') setLoop(tr, { ...loopOf(tr), halving: checked });
+  if (id === 'fxAmount') tr.fx = { ...tr.fx, amount: +value };
+  tr.auto = false;
+  editor.changed();
+});
 $('#ings').addEventListener('click', e => {
   const b = e.target.closest('[data-ing]');
   if (!b || b.disabled) return;
@@ -1327,21 +1033,27 @@ $('#sheet').addEventListener('click', e => {
   if (e.target.closest('[data-closesheet]')) { closeSheet(); renderControls(); return; }
   const cust = e.target.dataset.cust;
   if (cust) { editor.setCustomize(editor.ing === cust ? null : cust); renderControls(); return; }
-  const st = e.target.dataset.style;
+  const tr = S.draft?.tr, b = e.target.closest('button'), d = b?.dataset || {};
+  const edit = f => { editor.pushUndo(); f(); tr.auto = false; editor.changed(); };
+  if (tr && 'lockbeats' in d) edit(() => { tr.bars = editor.timing.D / (4 * editor.timing.beat); delete tr.seconds; });
+  if (tr && 'ones' in d) edit(() => { tr.aOut = Math.max(0, tr.aOut - d.ones * 60 / editor.A.bpm); });
+  if (tr && 'ratio' in d) edit(() => { if (d.ratio) tr.ratio = d.ratio; else delete tr.ratio; });
+  if (tr && 'ease' in d) edit(() => { if (d.ease) tr.ease = +d.ease; else delete tr.ease; });
+  if (tr && 'fine' in d) edit(() => { tr.aOut = Math.max(0, tr.aOut - d.fine * editor.ra); });
+  if (tr && 'len' in d) edit(() => setLoop(tr, +d.len ? { ...loopOf(tr), beats: +d.len } : null));
+  if (tr && 'start' in d) edit(() => setLoop(tr, { ...loopOf(tr), start: Math.max(0, (loopOf(tr).start || 0) + +d.start) }));
+  if (tr && 'fxbeats' in d) edit(() => { tr.fx = { ...tr.fx, beats: +d.fxbeats }; });
+  const st = d.style;
   if (st && S.draft) {
     editor.pushUndo();
     setStyle(S.draft.tr, sheetIng, st); // a new style drops that ingredient's hand-drawn curves
+    if (editor.ing === sheetIng) editor.setCustomize(sheetIng);
     editor.changed();
   }
 });
 
-let curvesFor = null;
 function renderCurveBar() {
   const bar = $('#curvebar');
-  const cv = document.querySelector('.dcurves');
-  if (cv && cv.hidden !== !editor.ing) cv.hidden = !editor.ing;
-  if (editor.ing && curvesFor !== editor.ing) requestAnimationFrame(() => { editor.resize?.(); editor.fit(); });
-  curvesFor = editor.ing;
   if (!editor.ing) { bar.hidden = true; return; }
   const I = INGREDIENTS[editor.ing];
   const seg = editor.selSeg();
@@ -1368,107 +1080,97 @@ $('#curvebar').addEventListener('click', e => {
 $('#fitBtn').addEventListener('click', () => editor.fit());
 $('#zoomIn').addEventListener('click', () => editor.zoom(1.5));
 $('#zoomOut').addEventListener('click', () => editor.zoom(1 / 1.5));
+$('#zoomR').addEventListener('input', e => editor.setZoomLevel(+e.target.value));
+editor.onView = () => { const r = $('#zoomR'), v = editor.zoomLevel.toFixed(3); if (r.dataset.v !== v) { r.dataset.v = v; r.value = v; } };
+function setWave(mode) {
+  editor.waves.mode = mode;
+  for (const b of $('#waveSeg').children) { b.classList.toggle('on', b.dataset.wave === mode); b.setAttribute('aria-pressed', String(b.dataset.wave === mode)); }
+  editor.redraw();
+}
+$('#waveSeg').addEventListener('click', e => {
+  const mode = e.target.closest('[data-wave]')?.dataset.wave;
+  if (!mode) return;
+  setWave(mode);
+  try { localStorage.setItem('seam.wave', mode); } catch (err) { /* private mode */ }
+});
+{ let mode = 'stems'; try { mode = localStorage.getItem('seam.wave') || mode; } catch (e) { /* private mode */ } setWave(mode); }
 
 // ---------- playback ----------
-// Preview loops the window (with a little pre-roll) until stopped.
 function leaveLibPreview() { stopFindPreview(); if (S.play?.kind === 'lib') { engine.stop(); S.play = null; renderLibrary(); } }
-async function startPreview(fromRel) {
-  if (!editor.tr) return;
-  leaveLibPreview();
-  const { A, B, tr } = editor;
-  const voices = buildTimeline([A, B], [tr]);
-  const base = voices[1].Ts;
-  const D = voices[1].D0;
-  const rel = fromRel ?? -(+$('#prerollSel').value);
-  const play = { kind: 'preview', base, voices };
-  S.play = play;
-  $('#previewBtn').textContent = '■ Stop';
-  await engine.play(voices, {
-    from: Math.max(0, base + rel), until: base + D + (tr.wordplay ? 6 : 1.5),
-    onEnd: () => { if (S.play === play) startPreview(); },
-    onStatus: splitStatus,
-  });
+// Play starts at the marker and carries on through the set. With Shuffle on there is no marker in the
+// new order, so it starts at the top.
+function playFromMark() {
+  if ($('#shuffleChk').checked || !editor.tr) return startMix(0);
+  const voices = fullTimeline();
+  return startMix(markTime(voices), voices);
 }
-function stopPreview() { if (S.play?.kind === 'preview') stopAll(); }
-async function startMix(from = 0, voices = null) {
+// The marker is kept in seconds from the start of the edited transition. On the whole set's clock the
+// songs may have come in elsewhere, so outside the window it goes by the place in the song.
+function markTime(voices) {
+  const vA = voices[S.sel], vB = voices[S.sel + 1], t = editor.mark, D = editor.timing.D;
+  if (vA.out && t >= 0 && t <= D) return vA.out.start + t;
+  const [v, own] = t <= 0 ? [vA, editor.vA] : [vB, editor.vB];
+  return Math.max(v.Ts, timeAtPos(v, posAt(own, editor.base + t)));
+}
+// Go to mix time t while playing, and leave the marker there for the next Play.
+async function seekMix(t) {
+  if (S.play?.kind !== 'mix') return;
+  const { voices, shuffled } = S.play, vs = voices.filter(v => !v.layer);
+  t = Math.max(0, t);
+  startMix(t, voices, shuffled);
+  if (shuffled || vs.length < 2) return;
+  let i = vs.findIndex(v => t < v.end);
+  i = Math.min(i < 0 ? vs.length : i, vs.length - 2);
+  if (i !== S.sel) { if (S.draft?.dirty) return; await openEditor(i); }
+  if (S.sel !== i || !editor.tr) return;
+  const { out } = vs[i], rel = out ? t - out.start : -1;
+  if (out && rel >= 0 && rel <= out.dur) editor.setMark(rel);
+  else if (t < vs[i].end && rel < 0) editor.setMark(timeAtPos(editor.vA, posAt(vs[i], t)) - editor.base);
+  else editor.setMark(timeAtPos(editor.vB, posAt(vs[i + 1], t)) - editor.base);
+}
+async function startMix(from = 0, voices = null, shuffled = !voices && $('#shuffleChk').checked) {
   leaveLibPreview();
-  voices = voices || ($('#shuffleChk').checked ? shuffledTimeline() : fullTimeline());
+  voices = voices || (shuffled ? shuffledTimeline() : fullTimeline());
   if (!voices.length) return toast('Add songs to the playlist first.');
-  S.play = { kind: 'mix', voices };
-  $('#playMix').textContent = '■ Stop mix';
+  S.play = { kind: 'mix', voices, shuffled };
+  $('#playBtn').textContent = '■ Stop';
   await engine.play(voices, { from, onEnd: () => stopAll(), onStatus: splitStatus });
 }
 function splitStatus(st) { $('#nowPlaying').textContent = st === 'stems' ? 'Splitting stems…' : ''; }
 function stopAll() {
   engine.stop();
-  engine.clearDeckStems();
   if (F.previewId) { findAudio.pause(); F.previewId = null; renderFind(); }
   const wasLib = S.play?.kind === 'lib';
   S.play = null;
   if (wasLib) { if (S.lib) S.lib.status = ''; renderLibrary(); }
-  $('#previewBtn').textContent = '▶ Play';
-  $('#playMix').textContent = '▶ Play mix';
+  $('#playBtn').textContent = '▶ Play';
   $('#nowPlaying').textContent = '';
-  $('#decks').hidden = true;
-  editor.setPlayhead(null);
+  S.loopIn = null;
+  editor.follow([], null);
+  renderLoopBar();
 }
 // Skip: to the next song's start, or, during a transition, to just after the window.
 function skip() {
   if (S.play?.kind !== 'mix') return;
   const now = engine.now();
-  const vs = S.play.voices;
+  const vs = S.play.voices.filter(v => !v.layer);
   const next = vs.find(v => v.Ts > now || (v.in && now < v.Ts + v.D0));
   if (!next) return stopAll();
-  startMix(next.in ? next.Ts + next.D0 : next.Ts, vs);
+  seekMix(next.in ? next.Ts + next.D0 : next.Ts);
 }
-$('#previewBtn').addEventListener('click', () => (S.play?.kind === 'preview' ? stopAll() : startPreview()));
-$('#playMix').addEventListener('click', () => (S.play?.kind === 'mix' ? stopAll() : startMix(0)));
+$('#playBtn').addEventListener('click', () => (S.play?.kind === 'mix' ? stopAll() : playFromMark()));
+$('#startBtn').addEventListener('click', async () => {
+  if (S.play?.kind === 'mix') { seekMix(0); return; }
+  if (S.mix.trackIds.length > 1) { await openEditor(0); editor.setMark(-Infinity, true); }
+});
 $('#skipBtn').addEventListener('click', skip);
-$('#pinStyleBtn').addEventListener('click', e => {
-  e.target.closest('details')?.removeAttribute('open');
-  if (!S.draft) return;
-  if (S.draft.dirty && !saveDraft()) return;
-  const tr = S.mix.trans[S.draft.k] || S.draft.tr;
-  if (tr.auto) { toast('Make this transition your own first (change anything), then pick it.'); return; }
-  const ex = exampleOf(editor.A, editor.B, { ...tr, dj: undefined }, 'pin');
-  if (!ex) { toast("Couldn't read this transition."); return; }
-  pinStyle(ex);
-  toast(`Favourite set: ${editor.A.name.slice(0, 30)} → ${editor.B.name.slice(0, 30)}. The AI DJ uses it more where it fits, and your other transitions where they fit better.`);
-});
-$('#mixHereBtn').addEventListener('click', () => {
-  const voices = fullTimeline();
-  const v = voices[S.sel + 1];
-  if (v) startMix(Math.max(0, v.Ts - (+$('#prerollSel').value)), voices);
-});
-$('#stopAll').addEventListener('click', stopAll);
 $('#master').addEventListener('input', e => engine.setMaster(+e.target.value));
 
-// The decks follow the open transition when nothing is playing: its two songs at the cursor.
-let decksSel = null;
-function idleDecks() {
-  const show = !!(S.draft && editor.tr) && !S.play;
-  if ($('#decks').hidden === show) { $('#decks').hidden = !show; if (show) decks.decks.forEach(d => (d.dirtySize = true)); }
-  if (!show) return;
-  const voices = buildTimeline([editor.A, editor.B], [editor.tr]);
-  if (decksSel !== S.draft.k || S.deckCursor == null) {
-    decksSel = S.draft.k;
-    const D = voices[1].in?.dur || 8;
-    S.deckCursor = voices[1].Ts + D / 2;          // the window in the middle, all of it in view
-    decks.fitTo(D);
-  }
-  decks.frame(S.deckCursor, voices, { loopsAllowed: false });
-}
 function frame() {
   requestAnimationFrame(frame);
   const now = engine.now();
-  if (!S.play && !document.hidden) { idleDecks(); return; }
   if (now == null || !S.play) return;
-  if (S.play.kind === 'preview') S.deckCursor = now;
   $('#clock').textContent = fmtClock(now);
-  const showDecks = S.play.kind === 'mix' || S.play.kind === 'preview';
-  if (S.play.kind === 'mix') decksSel = null;
-  if ($('#decks').hidden === showDecks) { $('#decks').hidden = !showDecks; if (showDecks) decks.decks.forEach(d => (d.dirtySize = true)); }
-  if (showDecks) decks.frame(now, S.play.kind === 'preview' && editor.tr ? buildTimeline([editor.A, editor.B], [editor.tr]) : S.play.voices, { loopsAllowed: S.play.kind === 'mix' });
   if (S.play.kind === 'lib') {
     if (S.lib) {
       S.lib.pos = now;
@@ -1477,21 +1179,70 @@ function frame() {
     }
     return;
   }
-  if (S.play.kind === 'preview') {
-    editor.setPlayhead(now - S.play.base);
-  } else {
-    const vs = S.play.voices;
-    const live = vs.filter(v => now >= v.Ts && now < v.end).map(v => v.track.name);
-    $('#nowPlaying').textContent = live.join('  ⇄  ');
-    const vB = S.sel != null && !$('#shuffleChk').checked ? vs[S.sel + 1] : null;
-    editor.setPlayhead(vB ? now - vB.Ts : null);
-  }
+  editor.follow(S.play.voices, now);
+  renderLoopBar();
+  $('#nowPlaying').textContent = S.play.voices.filter(v => now >= v.Ts && now < v.end).map(v => v.track.name).join('  ⇄  ');
 }
 requestAnimationFrame(frame);
 
+// ---------- live loops ----------
+// While the mix plays: loop the song that's on, any length, and move or resize it as it goes round.
+let loopBarKey = '';
+function renderLoopBar() {
+  const el = $('#loopbar'), live = S.play?.kind === 'mix' && editor.live;
+  el.hidden = !live;
+  if (!live) { loopBarKey = ''; return; }
+  const L = engine.looping, v = live.vA, alone = !S.play.voices.some(o => o !== v && live.now >= o.Ts - 0.5 && live.now < o.end), ok = !!L || alone;
+  const key = [L?.beats, L?.exiting, ok, S.loopIn?.p].join();
+  if (key === loopBarKey) return;
+  loopBarKey = key;
+  const off = ok && !L?.exiting ? '' : 'disabled', b = (l, t, title, cls = '') => `<button data-l="${l}" class="${cls}" title="${title}" ${off}>${t}</button>`;
+  el.innerHTML = `<b>Loop</b>${LOOP_LENGTHS.map(n => b(n, beatsLabel(n), `Loop ${beatsLabel(n)} beat${n === 1 ? '' : 's'}`, L?.beats === n ? 'on' : '')).join('')}<span class="gap"></span>${b('in', 'In', 'Start a loop of your own here', S.loopIn ? 'armed' : '')}${b('out', 'Out', 'End it here and loop it')}
+    ${L ? `<span class="gap"></span>${b('half', '÷2', 'Half as long')}${b('dbl', '×2', 'Twice as long')}${b('back', '‹', 'Move the loop a beat earlier')}${b('fwd', '›', 'Move the loop a beat later')}<button data-l="exit" class="primary" ${L.exiting ? 'disabled' : ''}>${L.exiting ? 'Leaving…' : 'Exit'}</button>${LOOP_LENGTHS.includes(L.beats) ? '' : `<span class="muted">${beatsLabel(L.beats)} beats</span>`}` : ok ? '' : '<span class="muted small">Ready when one song plays on its own</span>'}`;
+}
+async function loopDo(what) {
+  const v = editor.live?.vA, T = v?.track, L = engine.looping;
+  if (!v) return;
+  const beat = 60 / T.bpm, here = T.firstBeat + Math.round((posAt(v, engine.now()) - T.firstBeat) / beat) * beat;
+  let r;
+  if (what === 'exit') { await engine.exitLoop(); if (S.layersLate && S.play) { S.layersLate = false; setTimeout(playLayers, 300); } return; }
+  if (what === 'in') { S.loopIn = S.loopIn ? null : { v, p: here }; return; }
+  if (what === 'out') {
+    if (S.loopIn?.v !== v) { toast('Tap In where the loop should start, then Out where it should end.'); return; }
+    const beats = Math.round((here - S.loopIn.p) / beat), pb = S.loopIn.p;
+    S.loopIn = null;
+    if (beats < 1) { toast('Out has to come after In.'); return; }
+    r = await engine.liveLoop(v, { beats: Math.min(64, beats), pb });
+  } else if (what === 'half') r = await engine.liveLoop(v, { beats: Math.max(0.125, L.beats / 2) });
+  else if (what === 'dbl') r = await engine.liveLoop(v, { beats: Math.min(64, L.beats * 2) });
+  else if (what === 'back' || what === 'fwd') r = await engine.liveLoop(v, { shift: what === 'back' ? -1 : 1 });
+  else r = await engine.liveLoop(v, { beats: +what });
+  if (r && !r.ok && r.why) toast(r.why);
+}
+$('#loopbar').addEventListener('click', e => { const w = e.target.closest('[data-l]')?.dataset.l; if (w) loopDo(w); });
+
+// ---------- sidebar ----------
+function setSide(on, keep = true) {
+  document.body.classList.toggle('side-off', !on);
+  $('#sideBtn').setAttribute('aria-expanded', String(on));
+  if (keep) try { localStorage.setItem('seam.side', on ? '1' : '0'); } catch (e) { /* private mode */ }
+}
+{
+  let on = window.innerWidth > 760;                    // on a phone it opens over the page, so it starts closed
+  try { if (on) on = localStorage.getItem('seam.side') !== '0'; } catch (e) { /* private mode */ }
+  setSide(on, false);
+  requestAnimationFrame(() => requestAnimationFrame(() => document.body.classList.add('moves')));   // no sliding while the page opens
+}
+$('#sideBtn').addEventListener('click', () => setSide(document.body.classList.contains('side-off'), window.innerWidth > 760));
+$('#scrim').addEventListener('click', () => setSide(false, false));
+if (PHONE) $('#folderBtn').hidden = true;              // phones can't pick folders
+
 document.addEventListener('keydown', e => {
   if (e.target.matches('input, select, textarea')) return;
-  if (e.code === 'Space') { e.preventDefault(); S.play ? stopAll() : startPreview(); }
+  if (e.key === '[') { e.preventDefault(); $('#sideBtn').click(); }
+  if (e.key.toLowerCase() === 'l' && !e.metaKey && !e.ctrlKey && S.play?.kind === 'mix') loopDo(engine.looping ? 'exit' : '4');
+  if (e.code === 'Space') { e.preventDefault(); S.play ? stopAll() : playFromMark(); }
+  if ((e.key === '+' || e.key === '=' || e.key === '-') && !e.metaKey && !e.ctrlKey) { e.preventDefault(); editor.zoom(e.key === '-' ? 1 / 1.4 : 1.4); }
   if (e.code === 'Escape') stopAll();
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z' && S.draft) { e.preventDefault(); editor.popUndo(); }
   if ((e.key === 'Delete' || e.key === 'Backspace') && editor.selPt) { e.preventDefault(); editor.deleteSelected(); }
@@ -1701,9 +1452,22 @@ $('#findAddAll').addEventListener('click', async () => {
 // ---------- boot ----------
 function renderAll() { renderMixSelect(); renderLibrary(); renderStrip(); renderEditor(); }
 
+// Clears what the AI DJ kept in this browser: its map of every song and the style it had learned. The
+// drive it measured stays, as the energy on the cards goes by it.
+function forgetDj(tracks) {
+  for (const T of tracks) if (T.map) {
+    if (T.map.drive != null) T.drive = T.map.drive;
+    if (T.map.v === 2 && !gridOk(T)) T.drumsTried = true;
+    delete T.map;
+    saveTrack(T);
+  }
+  try { localStorage.removeItem('seam.style.v1'); localStorage.removeItem('seam.style.pin'); } catch (e) { /* private mode */ }
+}
+
 async function boot() {
   const [tracks, mixes] = await Promise.all([db.getAll('tracks'), db.getAll('mixes')]);
   for (const T of tracks) S.tracks.set(T.id, T);
+  forgetDj(tracks);
   S.mixes = mixes.sort((a, b) => a.createdAt - b.createdAt);
   // Old mixes: move every transition to the ingredient model.
   for (const m of S.mixes) {
@@ -1712,9 +1476,10 @@ async function boot() {
       if (tr.v !== 2 || !tr.styles?.stems) { m.trans[k] = migrateTransition(tr); changed = true; }
       // Auto transitions planned with the old placement (A's end into B's start): plan them again.
       const t2 = m.trans[k];
+      if (t2.dj && t2.dj !== true) { t2.dj = true; changed = true; } // planned by the old AI DJ, not by you: the mark stays, its notes go
       if (t2.auto && t2.pv !== PLACEMENT_V) {
         const [a, b] = k.split('>'), A = S.tracks.get(a), B = S.tracks.get(b);
-        if (A && B) { m.trans[k] = autoFor(A, B, m); changed = true; }
+        if (A && B) { m.trans[k] = autoTransition(A, B); changed = true; }
       }
     }
     if (m.mixOn == null) { m.mixOn = true; changed = true; }
@@ -1727,24 +1492,20 @@ async function boot() {
   try { await engine.ai.init(); } catch (e) { console.warn('AI stems store unavailable', e); }
   renderAll();
   renderAiStatus();
-  for (const T of S.tracks.values()) if (!T.vocalBars && engine.ai.has(T.id)) learnVocals(T.id);
-  // lyric maps from an older version: work them out again from the stored line times, or look again
-  for (const T of S.tracks.values()) if (T.lyricMap && T.lyricMap.v !== LYRIC_V) {
-    if (T.lyricMap.lines && T.lyricMap.lines.some(l => l.wp)) { const sec = sectionsFromLines(T.lyricMap.lines, T.duration); if (sec) { T.lyricMap.sections = sec; T.lyricMap.v = LYRIC_V; saveTrack(T); continue; } }
-    delete T.lyricTried; delete T.lyricMap;
-  }
-  // songs added before cue points came from the lyrics: look them up quietly, playlist first
-  for (const id of S.mix.trackIds) findLyricMap(S.tracks.get(id), { quiet: true });
-  for (const T of S.tracks.values()) findLyricMap(T, { quiet: true });
-  if (S.mix.trackIds.length >= 2) openEditor(0);
-  offerReplan();
+  if (!S.tracks.size && window.innerWidth <= 760) setSide(true, false);
   wantAi();
+  findBeats();
+  pulseSongs();
   if (!db.persistent) toast('This browser is blocking storage, so songs and mixes last only until you close the page.');
   upgradeOldTracks();
+  S.cat = await loadCatalogue();
+  if (!S.cat) return;
+  renderStrip();
+  if (S.cat.useEar(await loadEar())) { renderStrip(); listenToSongs(); } // the cards' energy uses what it heard
 }
 boot().catch(e => { console.error(e); toast('Storage error: ' + e.message); });
 
-window.__seam = { S, engine, editor, addFiles, decks };
+window.__seam = { S, engine, editor, addFiles, addToDeck3, loopDo };
 
 // ⋯ menus: close on a click outside, after choosing an action, or on Escape.
 document.addEventListener('click', e => {

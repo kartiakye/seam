@@ -6,6 +6,7 @@
 // Stored per song at 44.1 kHz, 16-bit: drums, bass and vocals. "Other" is always the song minus
 // those three, so the four stems add back up to the original exactly.
 import * as db from './db.js';
+import { PHONE } from './device.js';
 
 export const MODEL_URL = 'https://huggingface.co/timcsy/demucs-web-onnx/resolve/main/htdemucs_embedded.onnx';
 export const MODEL_MB = 172;
@@ -16,7 +17,8 @@ const PEAK_RATE = 100;        // waveform peaks per second, per stem
 const STORED = ['drums', 'bass', 'vocals'];
 export const AI_STEMS = ['drums', 'bass', 'vocals', 'other'];
 
-const pref = () => { try { return localStorage.getItem('seam.aiStems') !== '0'; } catch (e) { return true; } };
+// Off on phones unless you turn it on: the model needs more memory than most phone browsers allow a page.
+const pref = () => { try { return (localStorage.getItem('seam.aiStems') ?? (PHONE ? '0' : '1')) !== '0'; } catch (e) { return !PHONE; } };
 
 export class AiStems {
   constructor() {
