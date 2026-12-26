@@ -286,6 +286,7 @@ dialog textarea { width: 100%; height: 160px; font: 11px/1.4 ui-monospace, Menlo
 @media (max-width: 1000px) { .ings { grid-template-columns: repeat(4, minmax(0, 1fr)); } }
 @media (max-width: 1400px) { .ed-toolbar .ed-title { display: none; } }
 @media (max-width: 1100px) { .vol { display: none; } .stage { grid-template-columns: 184px minmax(0, 1fr); } }
+.song .acts button.primary { background: var(--amber); color: var(--ink); }
 .ptabs { display: none; }
 
 /* A phone is one fixed screen: nothing moves sideways, and Decks, Mix and Playlist take turns on it. */
