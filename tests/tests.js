@@ -1,7 +1,7 @@
 // Acceptance tests from the reproduction spec, plus unit tests. DSP tests render the real
 // engine graph with OfflineAudioContext and measure the output.
 import { analyze, keyFromSamples, camelot, loudness, fft, GRID_OK } from '../js/analysis.js';
-import { Engine, renderOffline, loopBuffer, TARGET_LUFS, stemRegions } from '../js/engine.js';
+import { Engine, renderOffline, loopBuffer, limiter, loudGain, TARGET_LUFS, stemRegions } from '../js/engine.js';
 import { splitRegion, regionSlice, STEMS } from '../js/stems.js';
 import { AiStems, stemPeaks } from '../js/aistems.js';
 import { buildTimeline, transitionTiming, posAt, rateAt, timeAtPos, syncMatch, keyShift, keyAt, syncRatios, keepPlace, mixLoop, heardPos, unlooped, loopNow } from '../js/timeline.js';
@@ -463,6 +463,37 @@ await test('Key detection finds C major and A minor', async () => {
   const kC = keyFromSamples(cat([chord(C, 4), chord(F, 2), chord(G, 2), chord(C, 4)]), sr);
   const kA = keyFromSamples(cat([chord(Am, 4), chord(Dm, 2), chord(E, 2), chord(Am, 4)]), sr);
   return { ok: kC.camelot === '8B' && kA.camelot === '8A', detail: `C–F–G–C → ${kC.name} (${kC.camelot}); Am–Dm–E–Am → ${kA.name} (${kA.camelot})` };
+});
+
+// How far x[a..b) is from the song itself, in dB below it, volume aside, at the best whole-sample shift near `at` seconds into the song.
+function farFrom(x, song, a, b, at) {
+  const i0 = Math.round(a * SR), n = Math.round((b - a) * SR), mid = Math.round(at * SR); let best = Infinity, shift = 0;
+  const err = (s, m) => { let xy = 0, yy = 0, e = 0; for (let i = 0; i < m; i++) { const y = song[mid + s + i]; xy += x[i0 + i] * y; yy += y * y; } for (let i = 0; i < m; i++) e += (x[i0 + i] - xy / yy * song[mid + s + i]) ** 2; return e / yy; };
+  for (let s = -40; s <= 40; s++) { const e = err(s, 2000); if (e < best) { best = e; shift = s; } }
+  return 10 * Math.log10(err(shift, n) + 1e-16);
+}
+await test('Untouched audio: a loud or quiet song on its own plays exactly as it was added, from any point', async () => {
+  const b = noiseBuf(30, 0.999, 21), far = [];
+  for (const lufs of [-20, null]) for (const from of [0, 5.1234567]) {
+    const T = { ...track(clickBuf(30, 120)), lufs }, r = await renderOffline(buildTimeline([T], []), new Map([[T.id, b]]), { from, dur: 8, sampleRate: SR, useLimiter: true });
+    far.push(farFrom(r.getChannelData(0), b.getChannelData(0), 1, 7, from + 1 - 0.006));   // the limiter looks 6 ms ahead
+  }
+  return { ok: far.every(d => d < -90) && loudGain({ lufs: -20 }) === 1, detail: far.map(d => d.toFixed(0) + ' dB').join(', ') };
+});
+
+await test('Untouched audio: both songs of a mix are exact outside the transition, and the change is smooth', async () => {
+  const a = noiseBuf(60, 0.3, 22), b = noiseBuf(60, 0.3, 23), A = track(clickBuf(60, 120)), B = track(clickBuf(60, 120));
+  const { x, voices: [u, v] } = await render([A, B], [tr({ aOut: 20.0123, bIn: 4, styles: { eq: 'centerSwap' } })], [a, b], 0, 50), w = v.in, e = w.start + w.dur, p = v.in ? e + 0.2 : 0;
+  const one = farFrom(x, a.getChannelData(0), 1, w.start - 0.1, posAt(u, 1)), two = farFrom(x, b.getChannelData(0), p, p + 5, posAt(v, p));
+  const flat = rms(a.getChannelData(0), 1, 9), dips = [w.start - 0.03, e + 0.03].map(t => db(rms(x, t - 0.01, t + 0.01) / flat));
+  return { ok: one < -90 && two < -90 && dips.every(d => Math.abs(d) < 1.5), detail: `before ${one.toFixed(0)} dB, after ${two.toFixed(0)} dB; level across the change ${dips.map(d => d.toFixed(2)).join(', ')} dB` };
+});
+
+await test('Limiter: two full-level songs together stay at full level', async () => {
+  const ctx = new OfflineAudioContext(1, SR * 3, SR), o = sineBuf(3, 80, 1), n = noiseBuf(3, 1, 24);
+  for (const q of [o, n]) { const s = ctx.createBufferSource(); s.buffer = q; s.connect(ctx.limit ||= (() => { const g = ctx.createGain(); g.connect(limiter(ctx)); return g; })()); s.start(); }
+  const y = (await ctx.startRendering()).getChannelData(0); let pk = 0, over = 0; for (let i = 4410; i < y.length; i++) { const m = Math.abs(y[i]); pk = Math.max(pk, m); if (m > 1) over++; }
+  return { ok: db(pk) < 0.7, detail: `peak ${db(pk).toFixed(2)} dBFS, ${(100 * over / y.length).toFixed(2)}% over` };
 });
 
 await test('Loudness: a −20 dBFS 1 kHz tone reads −20 LUFS', async () => {
