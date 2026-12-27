@@ -115,6 +115,8 @@ body.moves.side-off .library { transition: margin-left .2s ease, visibility 0s .
 .aibox #aiStatus { flex: 1 1 100%; line-height: 1.35; }
 .aib { display: inline-block; padding: 0 5px; border-radius: 4px; font-size: 10.5px; background: var(--hover); color: var(--muted); }
 .aib.done { background: none; padding: 0; color: var(--b); font-weight: 600; font-size: 12px; }
+button.aib { border: 0; min-height: 0; line-height: 1.6; cursor: pointer; color: var(--text); }
+.space { flex: 1 1 100%; display: flex; white-space: nowrap; align-items: center; justify-content: space-between; gap: 8px; }
 .aib.work { color: var(--b); }
 .key { font-weight: 600; }
 .warn { display: inline-flex; align-items: center; justify-content: center; width: 14px; height: 14px; margin-left: 4px; border-radius: 50%; background: #e5484d; color: #fff; font-size: 10px; font-weight: 800; vertical-align: 1px; cursor: help; }
