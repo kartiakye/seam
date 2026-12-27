@@ -227,7 +227,10 @@ body.moves.side-off .library { transition: margin-left .2s ease, visibility 0s .
 .dk .menu-pop button { min-height: 30px; background: var(--hover); }
 .dk .menu-pop { min-width: 250px; }
 .dk .keyset.set > summary { background: var(--on); color: var(--dc); } .keyset > summary { white-space: nowrap; }
-.dk .keyset .row button { flex: 1; min-width: 0; font-size: 14px; font-variant-numeric: tabular-nums; } .dk .keyset .row button.on { background: var(--text); color: var(--bg); }
+.keyset > summary b { font-weight: 700; } .keyset .ps { font-variant-numeric: tabular-nums; }
+.keyset .prow { flex-wrap: nowrap; align-items: center; } .keyset .prow button { flex: none; width: 36px; font-size: 18px; } .keyset .semis { flex: 1; min-width: 0; height: 30px; color: var(--accent); }
+.dk .keyset .menu-pop { width: 280px; max-width: calc(100vw - 24px); } .keyset .kinfo { white-space: normal; padding: 0; }
+.keyset .pnow { align-items: center; min-height: 30px; } .keyset .pval { font-variant-numeric: tabular-nums; }
 .d3.empty3 { padding: 5px 12px; justify-content: center; background: var(--panel2); color: var(--c3); }
 .d3.empty3 select { background: none; }
 .dk .add3 { flex: 1; min-width: 0; }
@@ -385,6 +388,7 @@ dialog textarea { width: 100%; height: 160px; font: 11px/1.4 ui-monospace, Menlo
   .dk .dbeats { display: none; }
   .dk [data-act^=nudge] { grid-row: 1; min-width: 32px; min-height: 30px; }
   .dkp { margin: 0; } .dk .pitch { height: 30px; } .dk :is(.fixgrid, .keyset) > summary { min-height: 30px; padding: 1px 6px; line-height: 28px; } .dk .pct { min-width: 46px; padding: 0 2px; }
+  .dk .keyset > summary { display: flex; flex-direction: column; align-items: center; justify-content: center; line-height: 14px; font-size: 12px; } .dk .keyset .ps { font-size: 10.5px; }
   .dk .chips3 button { flex: 1 1 0; min-width: 0; font-size: 11px; padding: 0; }
   .dk .cuepos .long { display: none; } .dk .cuepos { font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .d3 { grid-column: 1 / -1; } .d3 .mini { height: 24px; }
