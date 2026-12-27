@@ -148,7 +148,7 @@ its own keeps its own sound; only its volume may be lowered to match the others.
 
 ## Stems
 
-With **AI stems** on, each song in your playlist is split once, in your browser, in two steps:
+With **AI stems** on, each song you add is split once, in your browser, in two steps:
 
 1. **The voice**, by a model that does only that: Mel-Band RoFormer Duality, the smaller version by
    [Musetric](https://huggingface.co/musetric/mel-band-roformer-duality-student-onnx) (Apache-2.0).
@@ -156,8 +156,12 @@ With **AI stems** on, each song in your playlist is split once, in your browser,
    without its voice, so there is little voice left to leak into them.
 
 The models download once (about 400 MB). On phones, and where the graphics chip can't do 16-bit sums, HTDemucs does it
-all (180 MB). Songs split the older way are split again when nothing else is waiting; until then they play from the
-stems they have. The four stems always add up to the song exactly.
+all (180 MB). The four stems always add up to the song exactly.
+
+A song is split when you add it, and only then. When the last one is done the models shut down, and only the songs that
+are open stay in memory. Songs without AI stems, or with older ones, have a **Split** button in the library. Songs and
+stems are kept on disk, roughly 130 MB for a four-minute song; the library shows how much Seam uses, and **Remove all**
+clears it.
 
 ## Tests
 

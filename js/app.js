@@ -49,13 +49,16 @@ findAudio.preload = 'none';
 // ---------- persistence ----------
 let saveTimer = null;
 function saveMix() {
-  wantAi();
   clearTimeout(saveTimer);
   const mix = S.mix;
   saveTimer = setTimeout(() => db.put('mixes', mix).catch(e => toast('Could not save: ' + e.message)), 250);
 }
-// AI stems for every song in this playlist, split in the background in playlist order.
-function wantAi() { if (engine.ai.enabled) engine.ai.want([...S.mix.trackIds, ...layersOf().map(l => l.t)].map(id => S.tracks.get(id)), id => engine.getBuffer(id)); }
+// AI stems are made once, when a song is added (T.splitDue until then, so closing the page in between loses
+// nothing), or when you tap Split on one that has none.
+function wantAi() { if (engine.ai.enabled) engine.ai.want([...S.tracks.values()].filter(T => T.splitDue && !S.lost.has(T.id)).sort((a, b) => a.addedAt - b.addedAt), id => engine.peek(id)); }
+function splitSong(T) { T.splitDue = true; saveTrack(T); wantAi(); renderLibrary(); }
+// Give back the memory of every song but the two that are open.
+function freeSongs() { if (!S.play) engine.free([editor.A?.id, editor.B?.id]); }
 // Songs without a beat are listened to again (see drumbeats.js).
 const drumBeats = new DrumBeats(engine, (T, beat) => {
   if (!S.tracks.has(T.id)) return;
@@ -238,7 +241,7 @@ async function pulseSongs() {
       const T = [...mixTracks(), ...layerList().map(l => l.track)].find(t => t && needsPulse(t) && gridOk(t) && !noPulse.has(t.id));
       if (!T) break;
       try {
-        const buf = await engine.getBuffer(T.id);
+        const buf = await engine.peek(T.id);
         await new Promise(r => setTimeout(r, 30));
         T.pulse = pulseOf(buf, T.bpm, T.firstBeat);
         if (S.tracks.has(T.id)) saveTrack(T);
@@ -392,18 +395,16 @@ async function addFiles(files, meta = null, into = null) {
         const T = S.tracks.get(twin);
         const kept = await saveAudio(twin, T.name, bytes, type);
         S.lost.delete(twin);
-        engine.cacheBuffer(twin, buf);
         if (kept) { saveTrack(T); toast(`${T.name} is back.`); }
         S.busy.splice(S.busy.indexOf(name), 1); renderLibrary();
         continue;
       }
       const a = await analyseBuffer(buf);
       const id = uid();
-      const T = { id, name, addedAt: Date.now(), ...a, ...(extra.source ? { source: extra.source } : {}) };
+      const T = { id, name, addedAt: Date.now(), ...(engine.ai.enabled ? { splitDue: true } : {}), ...a, ...(extra.source ? { source: extra.source } : {}) };
       const kept = await saveAudio(id, name, bytes, type);
       if (kept) await db.put('tracks', T);
       S.tracks.set(id, T);
-      engine.cacheBuffer(id, buf);
       added.push(id);
       if (kept) toast(`${name}: ${a.bpm.toFixed(1)} BPM · ${a.key ? `${keyName(a.key.camelot, true)} (${a.key.camelot})` : 'key ?'}${gridOk(a) ? '' : ' · no clear beat grid'}`);
     } catch (e) {
@@ -413,7 +414,9 @@ async function addFiles(files, meta = null, into = null) {
     S.busy.splice(S.busy.indexOf(name), 1);
     renderLibrary();
   }
+  wantAi();
   learnSongs();
+  renderSpace();
   if (S.draft) editor.renderDeck3();
   return added;
 }
@@ -432,7 +435,7 @@ async function learnSongs() {
       const T = all.find(t => S.cat.unheard(t) && !S.deaf.has(t.id));
       if (!T) break;
       try {
-        await S.cat.listen(T, await engine.getBuffer(T.id));
+        await S.cat.listen(T, await engine.peek(T.id));
         if (S.tracks.has(T.id)) saveTrack(T);
       } catch (e) {
         if (!S.cat.up) throw e;
@@ -476,6 +479,32 @@ async function deleteTrack(id) {
   }
   closeEditor(true);
   renderAll();
+  renderSpace();
+}
+// Every song, its stems and the playlists made of them. What Seam learned from your saves stays.
+async function deleteAll() {
+  const n = S.tracks.size;
+  if (!(await ask({ title: `Remove all ${n} songs?`, body: 'Their audio, stems and every playlist and transition made with them are deleted from this browser. This can\'t be undone. Your own music files are not touched.', ok: 'Remove all', danger: true }))) return;
+  stopAll();
+  clearTimeout(saveTimer);
+  closeEditor(true);
+  await engine.ai.forgetAll();
+  for (const s of ['files', 'tracks', 'mixes']) await db.clear(s);
+  S.tracks.clear(); S.lost.clear(); S.unsaved.clear(); S.lib = null;
+  engine.free();
+  S.mixes.length = 0;
+  S.mix = newMix('My mix');
+  renderAll();
+  renderAiStatus();
+  renderSpace();
+}
+// How much of the disk Seam takes here: songs, stems and the AI models.
+async function renderSpace() {
+  const el = $('#space');
+  el.hidden = !S.tracks.size;
+  let used = 0;
+  try { used = (await navigator.storage.estimate()).usage || 0; } catch (e) { /* not told */ }
+  $('#spaceText').textContent = `${S.tracks.size} song${S.tracks.size === 1 ? '' : 's'}${used ? ` · ${used >= 1e9 ? (used / 1e9).toFixed(1) + ' GB' : Math.round(used / 1e6) + ' MB'} on disk` : ''}`;
 }
 
 const signed = n => (n > 0 ? `+${n}` : `−${-n}`);
@@ -488,8 +517,9 @@ const gridWarn = T => (gridOk(T) ? '' : '<span class="warn" title="No clear beat
 
 function aiBadge(T) {
   const st = engine.ai.status(T.id);
-  if (!st) return '';
-  if (st.state === 'done') return `<span class="aib done" title="${st.old ? 'AI stems ready. This song will be split again, more cleanly, when its turn comes.' : 'AI stems ready'}">AI stems</span> `;
+  const split = (label, title) => (engine.ai.enabled && !S.lost.has(T.id) ? `<button class="aib" data-act="split" title="${title}">${label}</button> ` : '');
+  if (!st) return split('Split', 'Split this song into AI stems, once');
+  if (st.state === 'done') return `<span class="aib done" title="AI stems ready">AI stems</span> ${st.old ? split('Split again', 'These stems were made the older way. Make cleaner ones') : ''}`;
   if (st.state === 'working') return `<span class="aib work" title="Splitting into AI stems in the background">AI ${Math.round(100 * (st.progress || 0))}%</span> `;
   return '<span class="aib" title="Waiting its turn for AI stems">AI queued</span> ';
 }
@@ -502,15 +532,18 @@ function renderAiStatus() {
   else if (m.state === 'starting') t = 'Starting the AI stem model…';
   else if (m.state === 'error') t = `AI stems couldn't start: ${m.error}`;
   else if (ai.current) { const T = S.tracks.get(ai.current.id); t = `${ai.has(ai.current.id) ? 'Cleaner stems for' : 'Splitting'} ${T ? T.name : 'a song'}: ${Math.round(100 * (ai.current.progress || 0))}%${m.backend ? ` (${m.backend === 'webgpu' ? 'GPU' : 'CPU'})` : ''}${ai.queue.length ? ` · ${ai.queue.length} more waiting` : ''}`; }
-  else t = ai.done.size ? `${ai.done.size} song${ai.done.size > 1 ? 's' : ''} with AI stems. Songs in your playlist are split automatically.` : 'Songs in your playlist are split automatically.';
+  else t = ai.done.size ? `${ai.done.size} song${ai.done.size > 1 ? 's' : ''} with AI stems. Songs are split once, when you add them.` : 'Songs are split once, when you add them.';
   el.textContent = t;
   $('#aiRetry').hidden = m.state !== 'error';
 }
 let aiRender = 0;
 engine.ai.on((what, id) => {
   if (what === 'model' || what === 'state') { renderAiStatus(); return; }
+  if (what === 'rest') { freeSongs(); renderAiStatus(); renderSpace(); return; }
+  if (what === 'done' || what === 'failed' || what === 'full') { const T = S.tracks.get(id); if (T?.splitDue) { delete T.splitDue; saveTrack(T); } }
+  if (what === 'full') toast('No room left in this browser for more stems. Remove some songs first.');
   const now = performance.now();
-  if (what === 'done' || what === 'failed' || !engine.ai.current || now - aiRender > 500) { aiRender = now; renderAiStatus(); if (!S.lib || S.play?.kind !== 'lib') renderLibrary(); }
+  if (what === 'done' || what === 'failed' || what === 'full' || !engine.ai.current || now - aiRender > 500) { aiRender = now; renderAiStatus(); if (!S.lib || S.play?.kind !== 'lib') renderLibrary(); }
   if (what === 'done') { editor.waves.refresh(id); editor.redraw(); findBeats(); loadLevels(); }
 });
 
@@ -548,7 +581,6 @@ function stemLevels(modes) {
 async function startLibPreview(id, from) {
   const T = S.tracks.get(id);
   if (!T) return;
-  if (engine.ai.enabled) engine.ai.want([T], x => engine.getBuffer(x), { front: true });
   if (!S.lib || S.lib.id !== id) S.lib = { id, modes: Object.fromEntries(STEMS.map(k => [k, 'on'])), pos: 0 };
   S.lib.pos = from ?? S.lib.pos ?? 0;
   if (S.lib.pos >= T.duration - 1) S.lib.pos = 0;
@@ -603,6 +635,7 @@ $('#libList').addEventListener('click', e => {
     S.mix.trackIds.push(id);
     saveMix(); renderStrip(); renderEditor(); pulseSongs();
   } else if (act === 'deck3') addToDeck3(id);
+  else if (act === 'split') splitSong(S.tracks.get(id));
   else if (act === 'del') {
     if (S.lib?.id === id) { if (S.play?.kind === 'lib') stopAll(); S.lib = null; }
     deleteTrack(id);
@@ -1358,8 +1391,10 @@ function cantPlay(e, songs) {
   toast(`${names.length > 1 ? `${names.length} songs aren't` : `${names[0]} isn't`} fully saved here. Tap Add audio and pick the file again. Your mix stays as it is.`);
 }
 function splitStatus(st) { $('#nowPlaying').textContent = st === 'stems' ? 'Splitting stems…' : st === 'pitch' ? 'Changing the pitch…' : ''; }
+let freeT = null;
 function stopAll() {
   engine.stop();
+  clearTimeout(freeT); freeT = setTimeout(freeSongs, 20000);
   if (F.previewId) { findAudio.pause(); F.previewId = null; renderFind(); }
   const wasLib = S.play?.kind === 'lib';
   S.play = null;
@@ -1549,6 +1584,7 @@ $('#demoBtn').addEventListener('click', async () => {
   }
 });
 $('#aiOn').addEventListener('change', e => { engine.ai.setEnabled(e.target.checked); if (e.target.checked) wantAi(); renderAiStatus(); renderLibrary(); });
+$('#clearAll').addEventListener('click', deleteAll);
 $('#aiRetry').addEventListener('click', () => { engine.ai.retry(); wantAi(); renderAiStatus(); });
 $('#fileInput').addEventListener('change', e => { addFiles(e.target.files, null, S.addInto); e.target.value = ''; S.addInto = null; e.target.multiple = true; });
 $('#fileInput').addEventListener('cancel', e => { S.addInto = null; e.target.multiple = true; });
@@ -1750,6 +1786,7 @@ async function boot() {
   try { await engine.ai.init(); await loadLevels(); } catch (e) { console.warn('AI stems store unavailable', e); }
   renderAll();
   renderAiStatus();
+  renderSpace();
   if (!S.tracks.size && window.innerWidth <= 760) setSide(true, false);
   wantAi();
   findBeats();

@@ -1013,7 +1013,7 @@ await test('AI stems: songs split the older way are split again once, after song
     ai.done.add('old'); ai.old.add('old'); ai.done.add('new');
     ai.store = async () => {};
     let meanwhile = true;
-    ai.worker = { postMessage: m => { order.push(m.id); if (m.id === 'old') meanwhile &&= ai.has('old'); setTimeout(() => { const j = ai.jobs.get(m.id); ai.jobs.delete(m.id); j.resolve({ stems: {}, v: voice ? 2 : 1 }); }, 5); } };
+    ai.worker = { terminate() {}, postMessage: m => { order.push(m.id); if (m.id === 'old') meanwhile &&= ai.has('old'); setTimeout(() => { const j = ai.jobs.get(m.id); ai.jobs.delete(m.id); j.resolve({ stems: {}, v: voice ? 2 : 1 }); }, 5); } };
     const b = new AudioBuffer({ length: 100, numberOfChannels: 2, sampleRate: 44100 }), all = ['old', 'new', 'none', 'none2'].map(T);
     ai.want(all, async () => b);
     await new Promise(r => setTimeout(r, 400));
@@ -1023,6 +1023,38 @@ await test('AI stems: songs split the older way are split again once, after song
   };
   const a = await go(true), b = await go(false);
   return { ok: a.order === 'none,none2,old' && a.meanwhile && b.order === 'none,none2', detail: `with the voice model: ${a.order}; without: ${b.order}` };
+});
+
+await test('Memory: the AI models shut down after the last song, a song deleted mid-split is dropped, and only what is open stays', async () => {
+  const ai = new AiStems(), seen = [], b = new AudioBuffer({ length: 100, numberOfChannels: 2, sampleRate: 44100 });
+  let running = true, stored = [], erased = [];
+  ai.enabled = true; ai.model = { state: 'ready', backend: 'webgpu' };
+  ai.store = async id => { stored.push(id); }; ai.erase = async id => { erased.push(id); };
+  ai.on(w => { if (w === 'rest') seen.push(w); });
+  const worker = () => ({ terminate() { running = false; }, postMessage: m => { if (m.id !== 'gone') setTimeout(() => { const j = ai.jobs.get(m.id); ai.jobs.delete(m.id); j.resolve({ stems: {}, v: 2 }); }, 5); } });
+  ai.worker = worker();
+  ai.want([{ id: 'x' }, { id: 'y' }], async () => b);
+  await new Promise(r => setTimeout(r, 600));
+  const during = running && ai.done.size === 2;
+  await new Promise(r => setTimeout(r, 3000));
+  const after = !running && !ai.worker && ai.model.state === 'idle' && ai.mem.size === 0 && seen.length === 1;
+  ai.model.state = 'ready'; ai.worker = worker();
+  ai.want([{ id: 'gone' }], async () => b);
+  await new Promise(r => setTimeout(r, 50));
+  await ai.forget('gone');
+  await new Promise(r => setTimeout(r, 50));
+  const dropped = !ai.current && !ai.done.has('gone') && !stored.includes('gone') && erased.includes('gone');
+  // split regions are kept up to a size, and free() keeps the songs it is told to
+  const e = new Engine(), sr = 44100, song = new AudioBuffer({ length: sr * 60, numberOfChannels: 2, sampleRate: sr }), zero = n => ({ L: new Float32Array(n), R: new Float32Array(n) });
+  e.ensure();
+  e.ai.done.add('a'); e.ai.region = async (id, s0, s1) => ({ drums: zero(s1 - s0), bass: zero(s1 - s0), vocals: zero(s1 - s0) });
+  for (let i = 0; i < 8; i++) await e.stems.get(e.ctx, 'a', song, i, sr * 50);
+  const regions = e.stems.cache.size;
+  for (const id of ['a', 'b', 'c']) e.cacheBuffer(id, song);
+  e.free(['b']);
+  const kept = [...e.cache.keys()].join() + '/' + e.stems.cache.size;
+  e.ctx.close();
+  return { ok: during && after && dropped && regions >= 2 && regions <= 3 && kept === 'b/0', detail: `models off after: ${after}; deleted song dropped: ${dropped}; ${regions} of 8 long regions kept; left after freeing: ${kept}` };
 });
 
 // A stand-in for the ideas server. (Its matching is tested in the recommender: ideas-server/test.py.)

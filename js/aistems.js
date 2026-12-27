@@ -1,7 +1,8 @@
-// AI stems: each song in your playlists is split in the background by AI models running in this
+// AI stems: each song you add is split once, in the background, by AI models running in this
 // browser (see aistems-worker.js): a voice model, then Meta's HTDemucs for the rest. The split is kept in this
 // browser's storage, so it happens once per song. Until a song's AI stems are ready, playback uses
-// the quick signal split in stems.js.
+// the quick signal split in stems.js. When the last song is done the models are shut down, so they take
+// no memory while you mix.
 //
 // Stored per song at 44.1 kHz, 16-bit: drums, bass and vocals. "Other" is always the song minus
 // those three, so the four stems add back up to the original exactly.
@@ -21,7 +22,9 @@ async function canVoice() {
   try { return !!(await navigator.gpu.requestAdapter())?.features.has('shader-f16'); } catch (e) { return false; }
 }
 const SR = 44100;
-const KEEP_IN_MEMORY = 3;     // songs whose stems stay decoded in memory
+const KEEP_IN_MEMORY = 2;     // songs whose stems stay in memory (about 130 MB each)
+const KEEP_MS = 30000;        // and for how long after they were last used
+const REST_MS = 3000;         // the models are shut down this long after the last song
 const PEAK_RATE = 100;        // waveform peaks per second, per stem
 const STORED = ['drums', 'bass', 'vocals'];
 export const AI_STEMS = ['drums', 'bass', 'vocals', 'other'];
@@ -43,6 +46,7 @@ export class AiStems {
     this.listeners = new Set();
     this.worker = null;
     this.jobs = new Map();
+    this.dropped = new Set();       // songs deleted while they were being split
   }
 
   async init() {
@@ -123,10 +127,24 @@ export class AiStems {
     return this.loadP;
   }
 
-  retry() { if (this.model.state === 'error') { this.model.state = 'idle'; this.worker?.terminate(); this.worker = null; this.pump(); } }
+  // Shut the models down and give their memory back. They are kept on disk, and start again when needed.
+  rest() {
+    clearTimeout(this.restT);
+    this.worker?.terminate(); this.worker = null;
+    const stop = new Error('stopped');
+    this.loadWait?.reject(stop); this.loadWait = null; this.loadP = null;
+    for (const j of this.jobs.values()) j.reject(stop);
+    this.jobs.clear();
+    if (this.model.state !== 'error') this.model.state = 'idle';
+    this.mem.clear();
+    this.emit('rest');
+  }
+
+  retry() { if (this.model.state === 'error') { this.model.state = 'idle'; this.rest(); this.pump(); } }
 
   async pump() {
     if (this.current || !this.enabled || !this.queue.length || this.model.state === 'error') return;
+    clearTimeout(this.restT);
     const job = this.queue.shift();
     const T = job.T;
     if (this.done.has(T.id) && !this.redo(T.id)) { this.pump(); return; }
@@ -143,15 +161,18 @@ export class AiStems {
         const l = L.slice(), r = R.slice();
         this.worker.postMessage({ type: 'separate', id, L: l, R: r }, [l.buffer, r.buffer]);
       });
-      await this.store(T.id, L, R, stems, v);
+      try { await this.store(T.id, L, R, stems, v); } catch (e) { await this.erase(T.id); this.done.delete(T.id); throw e; }
+      if (this.dropped.has(T.id)) { await this.erase(T.id); return; }
       this.done.add(T.id); if (v >= SPLIT_V) this.old.delete(T.id); else this.old.add(T.id);
       this.emit('done', T.id);
     } catch (e) {
+      if (this.dropped.has(T.id)) return;
       console.warn('AI stems failed for', T.name, e);
       if (this.done.has(T.id)) this.old.delete(T.id);                // not again in this visit
-      if (this.model.state !== 'error') this.emit('failed', T.id);
+      if (this.model.state !== 'error') this.emit(e?.name === 'QuotaExceededError' ? 'full' : 'failed', T.id);
     } finally {
-      this.current = null;
+      this.current = null; this.dropped.delete(T.id);
+      if (!this.queue.length && this.worker) this.restT = setTimeout(() => { if (!this.current && !this.queue.length) this.rest(); }, REST_MS);
       this.emit('progress', T.id);
       setTimeout(() => this.pump(), 50);
     }
@@ -168,12 +189,13 @@ export class AiStems {
     const peaks = stemPeaks(L, R, stems, len);
     await db.put('aistems', { v, sr: SR, len, peaks, backend: this.model.backend, at: Date.now() }, `${id}|meta`);
     this.peaksById.set(id, peaks);
-    this.remember(id, Promise.resolve({ len, data }));
+    this.mem.delete(id);
   }
 
   remember(id, p) {
     this.mem.delete(id); this.mem.set(id, p);
     while (this.mem.size > KEEP_IN_MEMORY) this.mem.delete(this.mem.keys().next().value);
+    clearTimeout(this.memT); this.memT = setTimeout(() => this.mem.clear(), KEEP_MS);
   }
 
   load(id) {
@@ -224,7 +246,18 @@ export class AiStems {
   async forget(id) {
     this.done.delete(id); this.old.delete(id); this.mem.delete(id); this.peaksById.delete(id);
     this.queue = this.queue.filter(j => j.T.id !== id);
-    for (const k of [...STORED, 'meta']) await db.del('aistems', `${id}|${k}`);
+    if (this.current?.id === id) { this.dropped.add(id); this.rest(); }
+    await this.erase(id);
+    this.emit('state');
+  }
+  async erase(id) { for (const k of [...STORED, 'meta']) await db.del('aistems', `${id}|${k}`); }
+  // Every song's stems, and what is waiting.
+  async forgetAll() {
+    this.queue = [];
+    if (this.current) this.dropped.add(this.current.id);
+    this.rest();
+    this.done.clear(); this.old.clear(); this.peaksById.clear();
+    await db.clear('aistems');
     this.emit('state');
   }
 }

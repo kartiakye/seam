@@ -4,7 +4,10 @@
 // When a song has AI stems (aistems.js), those are used instead of the quick signal split.
 import { splitRegion, regionSlice, STEMS } from './stems.js';
 
-const KEEP = 24;   // regions kept in memory
+import { PHONE } from './device.js';
+
+const KEEP = (PHONE ? 96 : 256) * 1e6;   // bytes of split regions kept in memory (always the last two)
+const bytes = key => { const [, , , a, b] = key.split('|'); return (b - a) * 32; };   // four stems, stereo, 32-bit
 
 export class StemService {
   constructor(ai = null) {
@@ -54,7 +57,8 @@ export class StemService {
     });
     p.catch(() => this.cache.delete(key));
     this.cache.set(key, p);
-    while (this.cache.size > KEEP) this.cache.delete(this.cache.keys().next().value);
+    let held = [...this.cache.keys()].reduce((n, k) => n + bytes(k), 0);
+    for (const k of [...this.cache.keys()].slice(0, -2)) { if (held <= KEEP) break; this.cache.delete(k); held -= bytes(k); }
     return p;
   }
 
