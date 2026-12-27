@@ -79,19 +79,22 @@ else in Seam works as before.
 
 ## A transition
 
-Five ingredients, each set to one style:
+Seven ingredients, each set to one style:
 
 | Ingredient | Styles |
 |---|---|
 | Volume | Stop then restart, Swap at the end, Swap halfway, Smooth crossfade, Overlap, Fade in fade out, Cut in fade out, Fade in cut out, Center cut, Crossfade, Fade in fast out |
-| EQ (3-band kill: <200 Hz, 200 Hz–2.5 kHz, >2.5 kHz) | Center / End / Start bass swap, 3-band fade, Quick / Long bass cut, Start fade out, Bass fade out, None |
+| Chop (both songs) | Cuts a song in and out on the beat. A slider per song: Off, or a cut every 1, ½, ¼ or ⅛ beat. Customize draws how deep the cuts go |
 | Filter (resonant low/high-pass) | Low/high pass in, out and combinations, High pass half out, Noise out end (white-noise riser), None |
-| Effects (outgoing song only) | Echo the last beat, Short room, Beat gate, Off. Quiet, without bass, and gone within a second; set the amount, and the step for the echo and gate |
+| Reverb (both songs) | Reverb in, out and both, Wash at the end, None. Customize draws how much; a slider sets the room, ringing for 1 to 4 seconds |
+| Effects (outgoing song only) | Echo the last beat, Short room, Off. Quiet, without bass, and gone within a second; set the amount, and the step for the echo |
 | Loop (outgoing song) | Any length from ⅛ to 64 beats, starting on any beat of the mix, a set number of times or until the mix ends, and optionally halving as it goes |
 
 - **Loop → Slide into the next song's key** slides the loop's pitch, over the mix, until it shares every note with the
   incoming song (the same Camelot number), by at most 6 semitones, and holds it there. The tempo doesn't change.
   If **Stems** is on, the drums keep their pitch and only the rest moves.
+- **Volume → Hand the bass over** keeps to one song's bass at a time. It is what is left of the EQ card: the picker
+  still chooses how the bass changes hands, and mixes saved with other EQ styles still play them.
 - There are no preset buttons: pick **Auto**, or set each ingredient yourself.
   Choosing one keeps the position and length. **Auto** resets everything (position, length and styles)
   from both songs' analysis.
@@ -136,11 +139,11 @@ Five ingredients, each set to one style:
 ## Playback
 
 Two decks, each: pitch-locked stretch / loop → 3-band isolator → resonant filters → effect send →
-volume → loudness match (to −11 LUFS, only ever turning a song down) → summed → limiter. All automation
+chop → reverb send → volume → loudness match (to −11 LUFS, only ever turning a song down) → summed → limiter. All automation
 runs on the audio clock.
 
 Songs are kept exactly as you added them, byte for byte. Outside its transitions a song skips the EQ,
-filters and effects, and the limiter only acts when songs add up to more than full level, so a song on
+chop, filters, reverb and effects, and the limiter only acts when songs add up to more than full level, so a song on
 its own keeps its own sound; only its volume may be lowered to match the others.
 
 ## Tests

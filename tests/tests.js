@@ -6,7 +6,7 @@ import { splitRegion, regionSlice, STEMS } from '../js/stems.js';
 import { AiStems, stemPeaks } from '../js/aistems.js';
 import { buildTimeline, transitionTiming, posAt, rateAt, timeAtPos, syncMatch, keyShift, keyAt, syncRatios, keepPlace, mixLoop, heardPos, unlooped, loopNow } from '../js/timeline.js';
 import {
-  evalCurve, applyPreset, setLoop, loopOf, loopPlan, setStyle, transitionLabel, validateTransition, migrateTransition, resolveCurves, PRESETS, setCurve, STEM_KEYS,
+  evalCurve, applyPreset, setLoop, loopOf, loopPlan, setStyle, transitionLabel, validateTransition, migrateTransition, resolveCurves, PRESETS, setCurve, STEM_KEYS, setChop, chopOf, reverbOf, matchPreset,
 } from '../js/curves.js';
 import { PRESETS as LEGACY } from '../js/legacy-presets.js';
 import { camelotOf, autoTransition, smartReorder, camelotDistance, pathCost } from '../js/auto.js';
@@ -336,6 +336,43 @@ await test('Beat gate: chops in time with the beat, deeper as it comes in, witho
   const on = rms(x, 14.02, 14.10), off = rms(x, 14.15, 14.23), early = db(rms(x, 1.15, 1.23) / rms(x, 1.02, 1.10));
   let jump = 0; for (let i = 14 * SR; i < 15 * SR; i++) jump = Math.max(jump, Math.abs(x[i] - x[i - 1]));
   return { ok: db(off / on) < -40 && Math.abs(early) < 0.5 && jump < 0.5 * 2 * Math.PI * 500 / SR * 1.4, detail: `second half of each half beat ${db(off / on).toFixed(0)} dB at the end, ${early.toFixed(1)} dB at the start` };
+});
+
+await test('Chop: each song at its own speed, on the beat, only inside the mix, without clicks', async () => {
+  const lo = sineBuf(60, 500, 0.4), hi = sineBuf(60, 2000, 0.4), t = tr({ styles: { volume: 'overlap' } });
+  setChop(t, 'a', 0.5); setChop(t, 'b', 0.25);
+  setCurve(t, 'cut', 'a', [{ t: 0, v: 1 }, { t: 1, v: 1 }]); setCurve(t, 'cut', 'b', [{ t: 0, v: 1 }, { t: 1, v: 1 }]);
+  const x = (await render([gridded(lo), gridded(hi)], [t], [lo, hi], 18, 22)).x;   // the mix runs from 2 s to 18 s of this
+  const at = (f, a, b) => Math.sqrt(goertzel(x, f, a, b)), lv = (f, a, b, c, d) => 20 * Math.log10(at(f, c, d) / at(f, a, b));
+  const A = lv(500, 8.02, 8.11, 8.14, 8.23), B = lv(2000, 8.01, 8.055, 8.0725, 8.1175), before = lv(500, 1.02, 1.11, 1.14, 1.23), after = lv(2000, 19.01, 19.055, 19.0725, 19.1175);
+  let jump = 0; for (let i = 4 * SR; i < 16 * SR; i++) jump = Math.max(jump, Math.abs(x[i] - x[i - 1]));
+  setChop(t, 'b', 0); const one = chopOf(t).b === 0 && !t.curves.cut.b && !!t.curves.cut.a && !validateTransition(t).length;
+  setChop(t, 'a', 0);
+  const ok = A < -40 && B < -40 && Math.abs(before) < 0.1 && Math.abs(after) < 0.1 && jump < 1.15 * 0.4 * 2 * Math.PI * 2500 / SR && one && t.styles.cut === 'none' && !t.chop && !t.curves.cut;
+  return { ok, detail: `gaps ${A.toFixed(0)} / ${B.toFixed(0)} dB, outside the mix ${before.toFixed(2)} / ${after.toFixed(2)} dB, largest step ${jump.toFixed(3)}` };
+});
+
+await test('Reverb: on either song, follows its curve, rings on after the song stops, sized by the slider, and leaves the rest alone', async () => {
+  const hiss = noiseBuf(60, 0.3, 21), silent = makeBuf(60, () => 0), end = 16, full = [{ t: 0, v: 1 }, { t: 1, v: 1 }];
+  const run = async (o, a = hiss, b = silent, dur = 22) => (await render([gridded(a), gridded(b)], [tr({ ...o, styles: { volume: 'fadeInCutOut', ...o.styles } })], [a, b], 20, dur)).x;
+  const plain = await run({}), src = db(rms(plain, 4, 12)), out = [];
+  for (const size of [0, 0.5, 1]) {
+    const x = await run({ styles: { reverb: 'revOut' }, curves: { rev: { a: full } }, reverb: { size } });
+    let t60 = 0; const l0 = db(rms(x, end + 0.02, end + 0.12)); while (t60 < 5 && db(rms(x, end + 0.02 + t60, end + 0.12 + t60)) > l0 - 40) t60 += 0.05;
+    out.push({ mix: db(rms(x, 8, 15)) - src, tail: l0 - src, t60: t60 * 1.5, says: reverbOf({ reverb: { size } }).tail });
+  }
+  const b0 = await run({}, silent, hiss, 24), b1 = await run({ styles: { reverb: 'revIn' } }, silent, hiss, 24);
+  let late = 0; for (let i = 21 * SR; i < 24 * SR; i++) late = Math.max(late, Math.abs(b1[i] - b0[i]));
+  let early = 0; for (let i = 6 * SR; i < 10 * SR; i++) early = Math.max(early, Math.abs(b1[i] - b0[i]));
+  const ok = out.every(o => Math.abs(o.mix) < 3 && o.tail > -12 && o.tail < 1) && out[0].t60 < out[1].t60 && out[1].t60 < out[2].t60 && early > 0.02 && late < 2e-3;
+  return { ok, detail: out.map(o => `mix ${o.mix.toFixed(1)} dB, tail ${o.tail.toFixed(1)} dB for ${o.t60.toFixed(1)} s (says ${o.says.toFixed(1)})`).join('; ') + `; song B ${early.toFixed(3)} in the mix, ${late.toExponential(0)} after it` };
+});
+
+await test('Mixes saved before Chop and Reverb still load, and keep their names', () => {
+  const old = { v: 2, aOut: 20, bIn: 0, bars: 8, tempoMatch: true, auto: false, styles: { volume: 'smooth', eq: 'centerSwap', filter: 'none', effect: 'none', loop: 'none', stems: 'none' }, curves: {} };
+  const c = resolveCurves(old), flat = ['cut', 'rev'].every(k => ['a', 'b'].every(s => c[k][s].every(p => p.v === 0)));
+  const name = matchPreset(old.styles)?.key; setStyle(old, 'cut', 'on');
+  return { ok: flat && name === 'smooth' && !matchPreset(old.styles) && chopOf(old).a === 0.5 && !validateTransition(old).length, detail: name };
 });
 
 await test('Custom loops: any length, starting partway, a set number of times, then the song plays on', async () => {

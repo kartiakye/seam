@@ -1,12 +1,12 @@
 // Playback renderer. Nothing is pre-mixed: each song is played live through
 //   clips (normal / pitch-locked stretch / loop) [-> per-stem volumes, inside windows that use
 //   stems] -> 3-band isolator EQ -> resonant HP + LP
-//   -> effect send (outgoing deck) -> dry -> volume -> loudness match -> sum -> limiter.
+//   -> effect send (outgoing deck) -> dry -> chop -> reverb send -> volume -> loudness match -> sum -> limiter.
 // All automation is scheduled on the audio clock. The same graph code renders offline for tests.
 import * as db from './db.js';
 import { PHONE } from './device.js';
 import { posAt, rateAt, timeAtPos, loopSemis, mixLoop, loopNow } from './timeline.js';
-import { evalCurve, MAP, PARAMS, STEM_PARAM, usesStems, loopPlan } from './curves.js';
+import { evalCurve, MAP, PARAMS, STEM_PARAM, usesStems, loopPlan, chopGate } from './curves.js';
 import { wsola, wsolaSteps, wsolaReplay, pitchGlide, pitchReplay, pitchGrains, pitchSteps, StretchStream } from './stretch.js';
 import { STEMS } from './stems.js';
 import { StemService } from './stemsvc.js';
@@ -21,6 +21,7 @@ const CACHE_SIZE = PHONE ? 3 : 5;
 const MUTED_SIZE = PHONE ? 2 : 4;   // songs with some stems off, as big again
 const PITCHED_SIZE = PHONE ? 2 : 4;  // songs at another pitch, the same
 const AUTO_RATE = 200;      // automation points per second
+const REV_LEVEL = 2.4;       // reverb fully up: about as loud as the song
 
 export const loudGain = T => (T.lufs == null ? 1 : Math.max(0.35, Math.min(1, Math.pow(10, (TARGET_LUFS - T.lufs) / 20))));
 
@@ -294,11 +295,11 @@ export function scheduleVoice(ctx, out, v, buf, { toCtx, startT, stopT, stems = 
   sum.connect(hp).connect(lp);
 
   const dry = gain(), vol = gain(), loud = gain(loudGain(v.track));
-  const gateG = gain();
+  const gateG = gain(), chopG = gain(), duck = gain();   // duck: the dry song steps back a little as its reverb comes up
   // Outside its transitions a song skips the EQ and filters, so it plays exactly as it was uploaded.
   const eqd = gain(), clean = gain();
   input.connect(clean).connect(vol);
-  lp.connect(dry).connect(eqd).connect(gateG).connect(vol).connect(loud).connect(out);
+  lp.connect(dry).connect(eqd).connect(gateG).connect(chopG).connect(duck).connect(vol).connect(loud).connect(out);
 
   // Effects (outgoing deck only). Echo and Room are sends with no bass and little treble, taken before
   // the fader so the last beat rings on; the gate chops the song itself.
@@ -321,6 +322,19 @@ export function scheduleVoice(ctx, out, v, buf, { toCtx, startT, stopT, stems = 
     wet.connect(out);
   }
 
+  // Reverb, on either song, after its fader: it follows the song's level and rings on when the song stops.
+  // Each window has a room of its own, since each can be set to another size.
+  const segs = [[v.in, 'b'], [v.out, 'a']].filter(([s]) => s), rooms = [];
+  let revVol = null;
+  for (const [seg, side] of segs) {
+    if (!seg.curves.rev[side].some(p => p.v > 0)) continue;
+    if (!revVol) { revVol = gain(); chopG.connect(revVol); }
+    const g = gain(0), rv = freeverb(ctx, { room: seg.rev.room, damp: 0.5 });
+    revVol.connect(g).connect(bq('highpass', 220)).connect(bq('lowpass', 7500)).connect(rv.input);
+    rv.output.connect(gain(REV_LEVEL * Math.sqrt(1 - seg.rev.fb ** 2) * loudGain(v.track))).connect(out);
+    rooms.push([seg, side, g]);
+  }
+
   // Noise riser over the outgoing deck.
   if (v.out && v.out.curves.noise.a.some(p => p.v > 0)) {
     const ns = ctx.createBufferSource(); ns.buffer = noise(ctx); ns.loop = true;
@@ -335,8 +349,8 @@ export function scheduleVoice(ctx, out, v, buf, { toCtx, startT, stopT, stems = 
     }
   }
 
-  function curveRaw(param, a, b, f) {
-    const n = Math.max(2, Math.ceil((b - a) * AUTO_RATE));
+  function curveRaw(param, a, b, f, rate = AUTO_RATE) {
+    const n = Math.max(2, Math.ceil((b - a) * rate));
     const arr = new Float32Array(n);
     for (let i = 0; i < n; i++) arr[i] = f(a + (b - a) * i / (n - 1));
     try { param.setValueCurveAtTime(arr, toCtx(a), b - a); } catch (e) { console.warn('automation skipped', e); }
@@ -349,6 +363,7 @@ export function scheduleVoice(ctx, out, v, buf, { toCtx, startT, stopT, stems = 
   if (v.out) windows.push([v.out.start, v.out.start + v.out.dur]);
   const binds = [[vol.gain, 'vol', MAP.gain], [gLow.gain, 'low', MAP.gain], [gMid.gain, 'mid', MAP.gain], [gHigh.gain, 'high', MAP.gain],
     [lp.frequency, 'lp', MAP.lp], [hp.frequency, 'hp', MAP.hp], [dry.gain, 'dry', MAP.gain]];
+  if (rooms.length) binds.push([duck.gain, 'rev', x => 1 - 0.5 * MAP.gain(x)], [revVol.gain, 'vol', MAP.gain]);
   if (send) binds.push([send.gain, 'fx', MAP.gain]);
   for (const k of Object.keys(gStem)) binds.push([gStem[k].gain, STEM_PARAM[k], x => MAP.gain(x) * (v.stems?.[k] ?? 1)]);
   for (const [param, key, map] of binds) {
@@ -378,6 +393,21 @@ export function scheduleVoice(ctx, out, v, buf, { toCtx, startT, stopT, stems = 
     const deep = Math.min(1, fx.amount * 2);
     if (b - a > 0.01) curveRaw(gateG.gain, a, b, t => 1 - deep * MAP.gain(paramAt(v, 'fx', t)) * chop(t));
   }
+
+  // Chops, and each window's reverb send. Both only inside the window they belong to.
+  const inWindow = (param, seg, rest, f, rate) => {
+    const a = Math.max(seg.start, startT), b = Math.min(seg.start + seg.dur, stopT + 0.05);
+    if (b - a < 0.01) return;
+    curveRaw(param, a, b, f, rate);
+    param.setValueAtTime(rest, toCtx(b) + 0.001);
+  };
+  for (const [seg, side] of segs) {
+    const beats = seg.chop?.[side];
+    if (!beats) continue;
+    const step = beats * seg.beat, e = Math.min(0.2, 0.006 / step), pts = seg.curves.cut[side];
+    inWindow(chopG.gain, seg, 1, t => { const x = (t - seg.start) / step + 1e-6; return 1 - evalCurve(pts, (t - seg.start) / seg.dur) * (1 - chopGate(x % 1, e)); }, 1000);
+  }
+  for (const [seg, side, g] of rooms) inWindow(g.gain, seg, 0, t => evalCurve(seg.curves.rev[side], (t - seg.start) / seg.dur));
 
   // Clips: stretched intro, normal playback, loop map. Each fades a few ms at its edges.
   const clips = [];
@@ -919,7 +949,7 @@ export class Engine {
     const sess = this.session;
     if (!sess || sess.loop || sess.ride) return;   // a live loop holds the mix where it is; a ride plays by itself
     const now = this.now();
-    const tail = v => (v.out?.fx ? 2 : 0);
+    const tail = v => Math.max(v.out?.fx ? 2 : 0, v.out?.curves.rev.a.some(p => p.v > 0) ? v.out.rev.tail : 0);
     const endAll = sess.until ?? Math.max(...sess.voices.map(v => v.end + tail(v))) + 1;
     if (now >= endAll) {
       const cb = sess.onEnd;

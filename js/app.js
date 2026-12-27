@@ -4,7 +4,7 @@ import { analyze, detectKey, regrid, ANALYSIS_VERSION } from './analysis.js';
 import { Editor } from './editor.js';
 import {
   PRESETS, INGREDIENTS, ING_KEYS, PARAMS, matchPreset, transitionLabel, hasCustomCurves, hasGap, gapName,
-  applyPreset, setStyle, cloneTr, validateTransition, migrateTransition, loopOf, setLoop, effectOf, effectKey, LOOP_LENGTHS, beatsLabel,
+  applyPreset, setStyle, cloneTr, validateTransition, migrateTransition, loopOf, setLoop, effectOf, effectKey, CHOPS, chopOf, setChop, reverbOf, LOOP_LENGTHS, beatsLabel,
 } from './curves.js';
 import { buildTimeline, transitionTiming, beatMatchable, gridOk, RAMP_BEATS, MAX_TEMPO, rhoOf, syncMatch, keyShift, semisOf, MAX_PITCH, pickRate, posAt, timeAtPos, syncRatios, EASES, layerVoice, keepPlace, heardPos, unlooped } from './timeline.js';
 import { pickTransitions, measure, judge, profile, kind, title, FEATURES } from './picker.js';
@@ -1067,11 +1067,11 @@ function renderControls() {
   $('#noGrid').textContent = m.ok ? '' : 'No beat-match';
   $('#noGrid').title = m.ok ? '' : m.why;
   const lock = lockState(A, B, tr, tm);
-  $('#ings').innerHTML = `<button class="ing ${sheetIng === 'beat' ? 'open' : ''}" data-ing="beat" style="--c:#ffd36e"><span class="il">Beat</span><span class="is"><span class="lock ${lock.state}">${esc(lock.short)}</span></span></button>` + ING_KEYS.map(ing => {
+  $('#ings').innerHTML = `<button class="ing ${sheetIng === 'beat' ? 'open' : ''}" data-ing="beat" style="--c:#ffd36e"><span class="il">Beat</span><span class="is"><span class="lock ${lock.state}">${esc(lock.short)}</span></span></button>` + ING_KEYS.filter(k => !INGREDIENTS[k].hidden).map(ing => {
     const I = INGREDIENTS[ing], key = tr.styles[ing] ?? 'none', st = I.styles[key];
     const edited = I.params.some(k => tr.curves?.[k]);
     const loop = ing === 'loop' && loopOf(tr);
-    const label = loop ? `${loop.halving ? 'Halving from ' : ''}${beatsLabel(loop.beats)} beat${loop.beats === 1 ? '' : 's'}${loop.times ? ` ×${loop.times}` : ''}${tr.loopKey && keyShift(A, B) ? ` → ${camelotOf(B)}` : ''}` : st?.label || '';
+    const label = loop ? `${loop.halving ? 'Halving from ' : ''}${beatsLabel(loop.beats)} beat${loop.beats === 1 ? '' : 's'}${loop.times ? ` ×${loop.times}` : ''}${tr.loopKey && keyShift(A, B) ? ` → ${camelotOf(B)}` : ''}` : ing === 'cut' && chopOf(tr) ? chopSides(chopOf(tr)) : st?.label || '';
     return `<button class="ing ${sheetIng === ing ? 'open' : ''} ${key !== 'none' ? 'set' : ''}" data-ing="${ing}" style="--c:${I.color}">
       <span class="il">${I.label}${edited ? ' · drawn' : ''}</span><span class="is">${esc(label)}</span></button>`;
   }).join('');
@@ -1139,7 +1139,7 @@ $('#presets').addEventListener('click', e => {
 // Ingredient sheets: pick a style, or Customize to draw its curves.
 let sheetIng = null;
 function closeSheet() { sheetIng = null; $('#sheet').hidden = true; }
-const NOTE = { effect: 'On the outgoing song. Only its last beat rings on, with no bass in it.', loop: 'Repeats part of the outgoing song. Drag the green window on the waveform too.', stems: "Mix the two songs' drums, bass, vocals and other parts separately." };
+const NOTE = { cut: 'Cuts each song in and out on the beat, inside the mix. Dark stripes on the waveform are the gaps.', reverb: 'Pick a shape, or Customize to draw how much on each waveform.', effect: 'On the outgoing song. Only its last beat rings on, with no bass in it.', loop: 'Repeats part of the outgoing song. Drag the green window on the waveform too.', stems: "Mix the two songs' drums, bass, vocals and other parts separately." };
 function renderSheet() {
   const ing = sheetIng, el = $('#sheet'), tr = S.draft.tr;
   el.hidden = false;
@@ -1151,8 +1151,8 @@ function renderSheet() {
   const I = INGREDIENTS[ing], cur = ing === 'effect' ? effectKey(tr.styles.effect) : tr.styles[ing] ?? 'none';
   el.style.setProperty('--c', I.color);
   el.innerHTML = `<div class="sheethead"><b>${I.label}</b><span class="muted small">${NOTE[ing] || ''}</span><span class="spacer"></span>
-    ${I.params.length && (ing !== 'effect' || cur !== 'none') ? `<button data-cust="${ing}" class="${editor.ing === ing ? 'on' : ''}">${editor.ing === ing ? 'Done' : 'Customize'}</button>` : ''}<button data-closesheet aria-label="Close">✕</button></div>
-    ${ing === 'loop' ? loopSheet() : `<div class="styles">${Object.entries(I.styles).filter(([, st]) => !st.was).map(([k, st]) => `<button data-style="${k}" class="${k === cur ? 'on' : ''}">${esc(st.label)}</button>`).join('')}</div>`}${ing === 'effect' ? effectRow() : ''}`;
+    ${I.params.length && (!['effect', 'cut'].includes(ing) || cur !== 'none') ? `<button data-cust="${ing}" class="${editor.ing === ing ? 'on' : ''}">${editor.ing === ing ? 'Done' : 'Customize'}</button>` : ''}<button data-closesheet aria-label="Close">✕</button></div>
+    ${ing === 'loop' ? loopSheet() : ing === 'cut' ? chopSheet() : `<div class="styles">${Object.entries(I.styles).filter(([, st]) => !st.was).map(([k, st]) => `<button data-style="${k}" class="${k === cur ? 'on' : ''}">${esc(st.label)}</button>`).join('')}</div>`}${ing === 'effect' ? effectRow() : ing === 'reverb' && Math.max(...['a', 'b'].flatMap(s => editor.curves.rev[s].map(p => p.v))) > 0 ? reverbRow() : ing === 'volume' ? bassRow() : ''}`;
 }
 const btn = (attr, v, label, on, title = '') => `<button data-${attr}="${v}" class="${on ? 'on' : ''}" ${title ? `title="${title}"` : ''}>${label}</button>`;
 function beatSheet() {
@@ -1172,6 +1172,24 @@ function loopSheet() {
     <div class="srow"><span class="lab">Repeats</span><select id="loopTimes" aria-label="Repeats"><option value="">Until the mix ends</option>${[2, 3, 4, 6, 8, 16].map(n => `<option value="${n}" ${l.times === n ? 'selected' : ''}>${n} times, then plays on</option>`).join('')}</select>
       <label class="chk"><input type="checkbox" id="loopHalve" ${l.halving ? 'checked' : ''}> Get shorter as it goes</label></div>${loopKeyRow()}` : ''}`;
 }
+// The two songs in deck order, with the number and name each deck shows.
+const deckSides = () => (editor.deckA ? ['b', 'a'] : ['a', 'b']).map((s, i) => ({ s, n: i + 1, T: s === 'a' ? editor.A : editor.B }));
+const chopName = b => (b ? `${beatsLabel(b)} beat` : 'Off');
+const chopSides = c => deckSides().map(({ s, n }) => `${n}: ${c[s] ? beatsLabel(c[s]) : 'off'}`).join(' · ');
+function chopSheet() {
+  const c = chopOf(S.draft.tr) || { a: 0, b: 0 };
+  return deckSides().map(({ s, n, T }) => `<div class="srow chop d${n}"><span class="lab" title="${esc(T.name)}"><b class="dnum">${n}</b> ${esc(T.name)}</span>
+    <input type="range" data-chop="${s}" min="0" max="${CHOPS.length - 1}" step="1" value="${Math.max(0, CHOPS.indexOf(c[s]))}" aria-label="Chops on song ${n}" aria-valuetext="${chopName(c[s])}"><span class="val">${chopName(c[s])}</span></div>`).join('');
+}
+const tailText = size => `rings ${reverbOf({ reverb: { size } }).tail.toFixed(1)} s`;
+function reverbRow() {
+  const { size } = reverbOf(S.draft.tr);
+  return `<div class="srow"><span class="lab">Room size</span><input type="range" id="revSize" min="0" max="1" step="0.05" value="${size}" aria-label="Room size"><span class="val">${tailText(size)}</span></div>`;
+}
+const swapsBass = tr => tr.styles.eq !== 'none' || ['low', 'mid', 'high'].some(k => tr.curves?.[k]);
+function bassRow() {
+  return `<div class="srow"><label class="chk"><input type="checkbox" id="bassChk" ${swapsBass(S.draft.tr) ? 'checked' : ''}> Hand the bass over</label><span class="muted">One song's bass at a time, so they don't turn to mud.</span></div>`;
+}
 function effectRow() {
   const fx = effectOf(S.draft.tr);
   if (!fx) return '';
@@ -1186,16 +1204,25 @@ function loopKeyRow() {
   return `<div class="srow"><span class="lab">Key</span><label class="chk"><input type="checkbox" id="loopKeyChk" ${S.draft.tr.loopKey ? 'checked' : ''} ${n ? '' : 'disabled'}> Slide into the next song's key</label><span class="muted">${esc(info)}</span></div>`;
 }
 $('#sheet').addEventListener('change', e => {
-  const tr = S.draft?.tr, { id, checked, value } = e.target;
-  if (!tr || !['loopKeyChk', 'tempoChk', 'loopTimes', 'loopHalve', 'fxAmount'].includes(id)) return;
+  const tr = S.draft?.tr, { id, checked, value } = e.target, chop = e.target.dataset.chop;
+  if (!tr || !chop && !['bassChk', 'revSize', 'loopKeyChk', 'tempoChk', 'loopTimes', 'loopHalve', 'fxAmount'].includes(id)) return;
   editor.pushUndo();
   if (id === 'loopKeyChk') { if (checked) tr.loopKey = true; else delete tr.loopKey; }
   if (id === 'tempoChk') tr.tempoMatch = checked;
   if (id === 'loopTimes') setLoop(tr, { ...loopOf(tr), times: +value || null });
   if (id === 'loopHalve') setLoop(tr, { ...loopOf(tr), halving: checked });
+  if (chop) setChop(tr, chop, CHOPS[+value]);
+  if (id === 'revSize') tr.reverb = { size: +value };
+  if (id === 'bassChk') setStyle(tr, 'eq', checked ? 'centerSwap' : 'none');
   if (id === 'fxAmount') tr.fx = { ...tr.fx, amount: +value };
   tr.auto = false;
   editor.changed();
+  if (chop) $(`#sheet [data-chop=${chop}]`)?.focus();       // the sheet was redrawn: arrow keys go on working
+});
+$('#sheet').addEventListener('input', e => {
+  const { id, value, dataset } = e.target, val = e.target.nextElementSibling;
+  if (dataset.chop) val.textContent = chopName(CHOPS[+value]);
+  if (id === 'revSize') val.textContent = tailText(+value);
 });
 $('#ings').addEventListener('click', e => {
   const b = e.target.closest('[data-ing]');
