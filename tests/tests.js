@@ -4,7 +4,7 @@ import { analyze, keyFromSamples, camelot, loudness, fft, GRID_OK } from '../js/
 import { Engine, renderOffline, loopBuffer, limiter, loudGain, TARGET_LUFS, stemRegions } from '../js/engine.js';
 import { splitRegion, regionSlice, STEMS } from '../js/stems.js';
 import { AiStems, stemPeaks } from '../js/aistems.js';
-import { buildTimeline, transitionTiming, posAt, rateAt, timeAtPos, syncMatch, keyShift, keyAt, syncRatios, keepPlace, mixLoop, heardPos, unlooped, loopNow } from '../js/timeline.js';
+import { buildTimeline, transitionTiming, posAt, rateAt, timeAtPos, syncMatch, keyShift, keyAt, keyName, syncRatios, keepPlace, mixLoop, heardPos, unlooped, loopNow } from '../js/timeline.js';
 import {
   evalCurve, applyPreset, setLoop, loopOf, loopPlan, setStyle, transitionLabel, validateTransition, migrateTransition, resolveCurves, PRESETS, setCurve, STEM_KEYS, setChop, chopOf, reverbOf, matchPreset,
 } from '../js/curves.js';
@@ -989,6 +989,42 @@ await test('AI stems: a stored split resamples to the playing rate, and its peak
   return { ok, detail: `48 kHz region error ${err.toFixed(4)}; peaks: vocals ${mean(peaks.vocals).toFixed(0)}, other ${mean(peaks.other).toFixed(0)}, drums ${mean(peaks.drums)}` };
 });
 
+await test('Voice model: the way to its spectrum and back loses nothing, in one piece or several, and its mask is obeyed', async () => {
+  const { voiceOf, PIECE } = await import('../js/vocalsep.js'), out = [];
+  let ok = true;
+  for (const n of [44100 * 3, PIECE + 44100 * 9]) {
+    const L = Float32Array.from({ length: n }, (_, i) => 0.4 * Math.sin(i * 0.05) + 0.3 * (Math.random() - 0.5)), R = Float32Array.from({ length: n }, (_, i) => 0.3 * Math.sin(i * 0.31) + 0.2 * (Math.random() - 0.5));
+    let pieces = 0;
+    const same = await voiceOf(L, R, async S => { pieces++; const M = new Float32Array(S.length); for (let i = 0; i < M.length; i += 2) M[i] = 1; return M; });
+    // a mask of i on the left (a quarter turn) and nothing on the right
+    const turn = await voiceOf(L, R, async S => { const M = new Float32Array(S.length); for (let k = 0; k < 2050; k += 2) for (let f = 0; f < 1100; f++) M[2 * (k * 1100 + f) + 1] = 1; return M; });
+    let e = 0, right = 0, tone = 0;
+    for (let i = 0; i < n; i++) { e = Math.max(e, Math.abs(same.L[i] - L[i]), Math.abs(same.R[i] - R[i])); right = Math.max(right, Math.abs(turn.R[i])); }
+    for (let i = 22050; i < 66150; i++) tone += turn.L[i] * Math.cos(i * 0.05) / 22050;
+    ok &&= e < 1e-5 && right < 1e-5 && Math.abs(tone - 0.4) < 0.02;
+    out.push(`${(n / 44100).toFixed(1)} s in ${pieces} piece${pieces > 1 ? 's' : ''}: off by ${e.toExponential(1)}`);
+  }
+  return { ok, detail: out.join('; ') };
+});
+await test('AI stems: songs split the older way are split again once, after songs with none, and play meanwhile', async () => {
+  const go = async voice => {
+    const ai = new AiStems(), order = [], T = id => ({ id, name: id });
+    ai.enabled = true; ai.voice = voice; ai.model = { state: 'ready', backend: 'webgpu' };
+    ai.done.add('old'); ai.old.add('old'); ai.done.add('new');
+    ai.store = async () => {};
+    let meanwhile = true;
+    ai.worker = { postMessage: m => { order.push(m.id); if (m.id === 'old') meanwhile &&= ai.has('old'); setTimeout(() => { const j = ai.jobs.get(m.id); ai.jobs.delete(m.id); j.resolve({ stems: {}, v: voice ? 2 : 1 }); }, 5); } };
+    const b = new AudioBuffer({ length: 100, numberOfChannels: 2, sampleRate: 44100 }), all = ['old', 'new', 'none', 'none2'].map(T);
+    ai.want(all, async () => b);
+    await new Promise(r => setTimeout(r, 400));
+    ai.want(all, async () => b);
+    await new Promise(r => setTimeout(r, 150));
+    return { order: order.join(), meanwhile };
+  };
+  const a = await go(true), b = await go(false);
+  return { ok: a.order === 'none,none2,old' && a.meanwhile && b.order === 'none,none2', detail: `with the voice model: ${a.order}; without: ${b.order}` };
+});
+
 // A stand-in for the ideas server. (Its matching is tested in the recommender: ideas-server/test.py.)
 async function withServer(answer, fn) {
   const real = window.fetch, asked = [];
@@ -1118,7 +1154,7 @@ await test('Beat finder: swung drums under a loud tune, off-beat hats and a late
 });
 
 // ---------- pitch ----------
-await test('Pitch: 1 or 2 semitones up or down is exact, the beat stays put, and the stems still add up', async () => {
+await test('Pitch: up to 12 semitones up or down is exact, the beat stays put, and the stems still add up', async () => {
   const sr = 44100, dur = 12, ctx = new OfflineAudioContext(2, sr, sr), eng = Object.assign(new Engine(), { ctx });
   const tone = new Float32Array(sr * dur), clicks = new Float32Array(sr * dur);
   for (let i = 0; i < tone.length; i++) tone[i] = 0.2 * Math.sin(2 * Math.PI * 440 * i / sr) + 0.1 * Math.sin(2 * Math.PI * 660 * i / sr);
@@ -1126,7 +1162,7 @@ await test('Pitch: 1 or 2 semitones up or down is exact, the beat stays put, and
   const buf = x => { const b = ctx.createBuffer(2, x.length, sr); b.copyToChannel(x, 0); b.copyToChannel(x, 1); return b; };
   const mix = buf(tone.map((v, i) => v + clicks[i])), out = [];
   let ok = true;
-  for (const n of [-2, -1, 1, 2]) {
+  for (const n of [-12, -7, -2, -1, 1, 2, 7, 12]) {
     const p = await eng.shiftPitch(mix, 'pitch-test', n), y = p.getChannelData(0), want = 440 * 2 ** (n / 12);
     const part = x => { const z = new Float32Array(x.length); for (const _ of pitchSteps(x, 0, sr, p.grains, z)); return z; };
     const a = part(tone), b = part(clicks);
@@ -1143,7 +1179,11 @@ await test('Pitch: 1 or 2 semitones up or down is exact, the beat stays put, and
     ok &&= y.length === mix.length && sum < 1e-5 && Math.abs(best - want) < 1.5 && worst < 0.013;
     out.push(`${n > 0 ? '+' : ''}${n}: ${best.toFixed(1)} Hz (${want.toFixed(1)}), clicks within ${(worst * 1000).toFixed(1)} ms`);
   }
-  const keys = keyAt('8A', 1) === '3A' && keyAt('8A', -2) === '6A' && keyAt('1B', 2) === '3B' && keyAt(null, 1) === null, X = { key: { camelot: '8A' }, semis: 1 }, Y = { key: { camelot: '3A' } };
+  // an octave up, a tone too high to survive is gone, not folded back into the song
+  const top = new Float32Array(sr * 3).map((_, i) => 0.3 * Math.sin(2 * Math.PI * 15000 * i / sr)), up = (await eng.shiftPitch(buf(top), 'pitch-top', 12)).getChannelData(0);
+  let left = 0; for (let i = sr; i < 2 * sr; i++) left = Math.max(left, Math.abs(up[i]));
+  out.push(`a 15 kHz tone an octave up leaves ${(20 * Math.log10(left / 0.3 + 1e-9)).toFixed(0)} dB`); ok &&= left < 0.003;
+  const keys = keyAt('8A', 1) === '3A' && keyAt('8A', 12) === '8A' && keyAt('8B', -7) === '7B' && keyName('8B', true) === 'C major' && keyName('8A') === 'Am' && keyName('4A') === 'Fm' && keyName(null) === '' && keyAt('8A', -2) === '6A' && keyAt('1B', 2) === '3B' && keyAt(null, 1) === null, X = { key: { camelot: '8A' }, semis: 1 }, Y = { key: { camelot: '3A' } };
   return { ok: ok && keys && keyShift(X, Y) === 0 && camelotOf(X) === '3A', detail: out.join('; ') };
 });
 
