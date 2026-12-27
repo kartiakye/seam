@@ -14,8 +14,12 @@ export class Waves {
   // getStemPeaks(id) -> Promise<{drums, bass, vocals, other} | null>
   constructor(getStemPeaks) { this.get = getStemPeaks; this.mode = 'stems'; this.peaks = new Map(); this.strips = new Map(); this.onready = null; }
 
-  // Look again for songs whose stems weren't ready.
-  refresh() { for (const [k, v] of this.peaks) if (!v) this.peaks.delete(k); }
+  // Look again for songs whose stems weren't ready, and for song `id`, which has just been split.
+  refresh(id = null) {
+    this.peaks.delete(id);
+    for (const k of [...this.strips.keys()]) if (k.startsWith(`${id}|s`)) this.strips.delete(k);
+    for (const [k, v] of this.peaks) if (!v) this.peaks.delete(k);
+  }
 
   stemPeaks(T) {
     if (!this.peaks.has(T.id)) {

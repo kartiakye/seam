@@ -1,5 +1,5 @@
-// AI stems: each song in your playlists is split in the background by Meta's HTDemucs model
-// (open source, MIT) running in this browser (see aistems-worker.js). The split is kept in this
+// AI stems: each song in your playlists is split in the background by AI models running in this
+// browser (see aistems-worker.js): a voice model, then Meta's HTDemucs for the rest. The split is kept in this
 // browser's storage, so it happens once per song. Until a song's AI stems are ready, playback uses
 // the quick signal split in stems.js.
 //
@@ -9,8 +9,17 @@ import * as db from './db.js';
 import { PHONE } from './device.js';
 
 export const MODEL_URL = 'https://huggingface.co/timcsy/demucs-web-onnx/resolve/main/htdemucs_embedded.onnx';
-export const MODEL_MB = 172;
-export const ORT_URL = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.22.0/dist/ort.webgpu.bundle.min.mjs';
+// Mel-Band RoFormer Duality, the student model by Musetric (Apache-2.0), at a fixed version.
+const VOICE = 'https://huggingface.co/musetric/mel-band-roformer-duality-student-onnx/resolve/741b477ba585290d0a5ca6310ad44230be544c62/duality_student_core_t1100.onnx';
+export const VOICE_MODEL = { graph: { url: VOICE, size: 5539495 }, data: { url: VOICE + '.data', name: 'duality_student_core_t1100.onnx.data', size: 213244940 } };
+const MODEL_SIZE = 180534758;
+export const ORT_URL = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/ort.webgpu.bundle.min.mjs';
+const SPLIT_V = 2;            // how songs are split: 1 = HTDemucs alone, 2 = the voice model first
+// The voice model needs a graphics chip that can do 16-bit sums, and more memory than phones give a page.
+async function canVoice() {
+  if (PHONE || !navigator.gpu) return false;
+  try { return !!(await navigator.gpu.requestAdapter())?.features.has('shader-f16'); } catch (e) { return false; }
+}
 const SR = 44100;
 const KEEP_IN_MEMORY = 3;     // songs whose stems stay decoded in memory
 const PEAK_RATE = 100;        // waveform peaks per second, per stem
@@ -24,6 +33,8 @@ export class AiStems {
   constructor() {
     this.enabled = pref();
     this.done = new Set();          // track ids with stored AI stems
+    this.old = new Set();           // those of them split the older way: split again when there's time
+    this.voice = false;             // is the voice model used here?
     this.peaksById = new Map();     // track id -> {drums, bass, vocals, other} Uint8Array peaks
     this.queue = [];                // [{ T, getBuffer }]
     this.current = null;            // { id, progress }
@@ -37,8 +48,11 @@ export class AiStems {
   async init() {
     for (const k of await db.keys('aistems')) {
       const [id, part] = String(k).split('|');
-      if (part === 'meta') this.done.add(id);
+      if (part !== 'meta') continue;
+      this.done.add(id);
+      if (((await db.get('aistems', k))?.v || 1) < SPLIT_V) this.old.add(id);
     }
+    this.voice = await canVoice();
   }
 
   on(fn) { this.listeners.add(fn); return () => this.listeners.delete(fn); }
@@ -52,22 +66,25 @@ export class AiStems {
   }
 
   has(id) { return this.done.has(id); }
+  redo(id) { return this.voice && this.old.has(id); }
   status(id) {
-    if (this.done.has(id)) return { state: 'done' };
     if (this.current?.id === id) return { state: 'working', progress: this.current.progress };
+    if (this.done.has(id)) return { state: 'done', old: this.redo(id) };
     if (this.queue.some(j => j.T.id === id)) return { state: 'queued' };
     return null;
   }
 
-  // Split these songs in the background, in this order (songs already split are skipped).
+  // Split these songs in the background, in this order (songs already split are skipped). Songs split
+  // the older way come after those with no stems at all, and play from the stems they have until then.
   want(tracks, getBuffer, { front = false } = {}) {
-    const add = tracks.filter(T => T && !this.done.has(T.id) && this.current?.id !== T.id);
+    const add = tracks.filter(T => T && (!this.done.has(T.id) || this.redo(T.id)) && this.current?.id !== T.id);
     for (const T of add) {
       const i = this.queue.findIndex(j => j.T.id === T.id);
       if (i >= 0) { if (!front) continue; this.queue.splice(i, 1); }
       const job = { T, getBuffer };
       if (front) this.queue.unshift(job); else this.queue.push(job);
     }
+    this.queue.sort((a, b) => this.done.has(a.T.id) - this.done.has(b.T.id));
     if (add.length) this.emit('queue');
     this.pump();
   }
@@ -79,9 +96,9 @@ export class AiStems {
       const m = e.data;
       if (m.type === 'download') { this.model.state = m.cached ? 'starting' : 'downloading'; this.model.got = m.got; this.model.total = m.total; this.emit('model'); }
       else if (m.type === 'status') { this.model.state = m.status; this.emit('model'); }
-      else if (m.type === 'ready') { this.model.state = 'ready'; this.model.backend = m.backend; this.emit('model'); this.loadWait?.resolve(); }
+      else if (m.type === 'ready') { this.model.state = 'ready'; this.model.backend = m.backend; if (!m.voice) this.voice = false; this.emit('model'); this.loadWait?.resolve(); }
       else if (m.type === 'progress') { if (this.current?.id === m.id) { this.current.progress = m.progress; this.emit('progress', m.id); } }
-      else if (m.type === 'done') { const j = this.jobs.get(m.id); this.jobs.delete(m.id); j?.resolve(m.stems); }
+      else if (m.type === 'done') { const j = this.jobs.get(m.id); this.jobs.delete(m.id); j?.resolve({ stems: m.stems, v: m.v }); }
       else if (m.type === 'error') {
         if (m.stage === 'load') { this.model.state = 'error'; this.model.error = m.message; this.emit('model'); this.loadWait?.reject(new Error(m.message)); }
         else { const j = this.jobs.get(m.id); this.jobs.delete(m.id); j?.reject(new Error(m.message)); }
@@ -102,7 +119,7 @@ export class AiStems {
     this.loadP = new Promise((resolve, reject) => { this.loadWait = { resolve, reject }; });
     this.loadP.catch(() => { this.loadP = null; });
     this.model.state = 'downloading'; this.model.error = null; this.emit('model');
-    this.ensureWorker().postMessage({ type: 'load', modelUrl: MODEL_URL, ortUrl: ORT_URL });
+    this.ensureWorker().postMessage({ type: 'load', modelUrl: MODEL_URL, modelSize: MODEL_SIZE, ortUrl: ORT_URL, voiceModel: this.voice ? VOICE_MODEL : null });
     return this.loadP;
   }
 
@@ -112,23 +129,26 @@ export class AiStems {
     if (this.current || !this.enabled || !this.queue.length || this.model.state === 'error') return;
     const job = this.queue.shift();
     const T = job.T;
+    if (this.done.has(T.id) && !this.redo(T.id)) { this.pump(); return; }
     this.current = { id: T.id, progress: 0 };
     this.emit('progress', T.id);
     try {
       await this.loadModel();
+      if (this.done.has(T.id) && !this.redo(T.id)) return;           // the voice model didn't start: what it has is as good
       const buf = await job.getBuffer(T.id);
       const [L, R] = await to44k(buf);
       const id = `${T.id}`;
-      const stems = await new Promise((resolve, reject) => {
+      const { stems, v } = await new Promise((resolve, reject) => {
         this.jobs.set(id, { resolve, reject });
         const l = L.slice(), r = R.slice();
         this.worker.postMessage({ type: 'separate', id, L: l, R: r }, [l.buffer, r.buffer]);
       });
-      await this.store(T.id, L, R, stems);
-      this.done.add(T.id);
+      await this.store(T.id, L, R, stems, v);
+      this.done.add(T.id); if (v >= SPLIT_V) this.old.delete(T.id); else this.old.add(T.id);
       this.emit('done', T.id);
     } catch (e) {
       console.warn('AI stems failed for', T.name, e);
+      if (this.done.has(T.id)) this.old.delete(T.id);                // not again in this visit
       if (this.model.state !== 'error') this.emit('failed', T.id);
     } finally {
       this.current = null;
@@ -137,7 +157,7 @@ export class AiStems {
     }
   }
 
-  async store(id, L, R, stems) {
+  async store(id, L, R, stems, v = 1) {
     const len = L.length;
     const data = {};
     for (const k of STORED) {
@@ -146,7 +166,7 @@ export class AiStems {
       await db.put('aistems', { sr: SR, len, L: data[k][0], R: data[k][1] }, `${id}|${k}`);
     }
     const peaks = stemPeaks(L, R, stems, len);
-    await db.put('aistems', { v: 1, sr: SR, len, peaks, backend: this.model.backend, at: Date.now() }, `${id}|meta`);
+    await db.put('aistems', { v, sr: SR, len, peaks, backend: this.model.backend, at: Date.now() }, `${id}|meta`);
     this.peaksById.set(id, peaks);
     this.remember(id, Promise.resolve({ len, data }));
   }
@@ -202,7 +222,7 @@ export class AiStems {
   }
 
   async forget(id) {
-    this.done.delete(id); this.mem.delete(id); this.peaksById.delete(id);
+    this.done.delete(id); this.old.delete(id); this.mem.delete(id); this.peaksById.delete(id);
     this.queue = this.queue.filter(j => j.T.id !== id);
     for (const k of [...STORED, 'meta']) await db.del('aistems', `${id}|${k}`);
     this.emit('state');

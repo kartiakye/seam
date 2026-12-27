@@ -6,7 +6,7 @@ import {
   PRESETS, INGREDIENTS, ING_KEYS, PARAMS, matchPreset, transitionLabel, hasCustomCurves, hasGap, gapName,
   applyPreset, setStyle, cloneTr, validateTransition, migrateTransition, loopOf, setLoop, effectOf, effectKey, CHOPS, chopOf, setChop, reverbOf, LOOP_LENGTHS, beatsLabel,
 } from './curves.js';
-import { buildTimeline, transitionTiming, beatMatchable, gridOk, RAMP_BEATS, MAX_TEMPO, rhoOf, syncMatch, keyShift, semisOf, MAX_PITCH, pickRate, posAt, timeAtPos, syncRatios, EASES, layerVoice, keepPlace, heardPos, unlooped } from './timeline.js';
+import { buildTimeline, transitionTiming, beatMatchable, gridOk, RAMP_BEATS, MAX_TEMPO, rhoOf, syncMatch, keyShift, semisOf, keyName, MAX_PITCH, pickRate, posAt, timeAtPos, syncRatios, EASES, layerVoice, keepPlace, heardPos, unlooped } from './timeline.js';
 import { pickTransitions, measure, judge, profile, kind, title, FEATURES } from './picker.js';
 import { Taste } from './taste.js';
 import { autoTransition, smartReorder, lowToHigh, energyOf, energyLevel, camelotOf, PLACEMENT_V } from './auto.js';
@@ -405,7 +405,7 @@ async function addFiles(files, meta = null, into = null) {
       S.tracks.set(id, T);
       engine.cacheBuffer(id, buf);
       added.push(id);
-      if (kept) toast(`${name}: ${a.bpm.toFixed(1)} BPM · ${a.key?.camelot || 'key ?'}${gridOk(a) ? '' : ' · no clear beat grid'}`);
+      if (kept) toast(`${name}: ${a.bpm.toFixed(1)} BPM · ${a.key ? `${keyName(a.key.camelot, true)} (${a.key.camelot})` : 'key ?'}${gridOk(a) ? '' : ' · no clear beat grid'}`);
     } catch (e) {
       console.error(e);
       if (e.message !== 'other song') toast(e.message === 'unreadable' ? `Couldn't open ${f.name}. If it's in iCloud, download it in the Files app first.` : `Couldn't read ${f.name}. Is it an audio format this browser can play?`);
@@ -482,14 +482,14 @@ const signed = n => (n > 0 ? `+${n}` : `−${-n}`);
 // mix: as it plays in this mix, not the song's own key.
 function keyBadge(T, mix = false) {
   const c = mix ? camelotOf(T) : T.key?.camelot, n = mix ? semisOf(T) : 0;
-  return c ? `<span class="key k${c.slice(0, -1)}"${n ? ` title="Pitch ${signed(n)}: its own key is ${T.key.camelot}"` : ''}>${c}${n ? ` ${signed(n)}` : ''}</span>` : '<span class="key">—</span>';
+  return c ? `<span class="key k${c.slice(0, -1)}" title="${keyName(c, true)}${n ? `. Pitch ${signed(n)}: its own key is ${keyName(T.key.camelot, true)} (${T.key.camelot})` : ''}">${keyName(c)} ${c}${n ? ` ${signed(n)}` : ''}</span>` : '<span class="key">—</span>';
 }
 const gridWarn = T => (gridOk(T) ? '' : '<span class="warn" title="No clear beat grid: transitions with this song are short crossfades">!</span>');
 
 function aiBadge(T) {
   const st = engine.ai.status(T.id);
   if (!st) return '';
-  if (st.state === 'done') return '<span class="aib done" title="AI stems ready (HTDemucs)">AI stems</span> ';
+  if (st.state === 'done') return `<span class="aib done" title="${st.old ? 'AI stems ready. This song will be split again, more cleanly, when its turn comes.' : 'AI stems ready'}">AI stems</span> `;
   if (st.state === 'working') return `<span class="aib work" title="Splitting into AI stems in the background">AI ${Math.round(100 * (st.progress || 0))}%</span> `;
   return '<span class="aib" title="Waiting its turn for AI stems">AI queued</span> ';
 }
@@ -498,20 +498,20 @@ function renderAiStatus() {
   $('#aiOn').checked = ai.enabled;
   let t = '';
   if (!ai.enabled) t = 'Off: stems use the quick split.';
-  else if (m.state === 'downloading') t = `Downloading the AI stem model, once: ${(m.got / 1e6).toFixed(0)} of ${m.total ? (m.total / 1e6).toFixed(0) : '~172'} MB`;
+  else if (m.state === 'downloading') t = `Downloading the AI stem models, once: ${(m.got / 1e6).toFixed(0)} of ${(Math.max(m.total, m.got) / 1e6).toFixed(0)} MB`;
   else if (m.state === 'starting') t = 'Starting the AI stem model…';
   else if (m.state === 'error') t = `AI stems couldn't start: ${m.error}`;
-  else if (ai.current) { const T = S.tracks.get(ai.current.id); t = `Splitting ${T ? T.name : 'a song'}: ${Math.round(100 * (ai.current.progress || 0))}%${m.backend ? ` (${m.backend === 'webgpu' ? 'GPU' : 'CPU'})` : ''}${ai.queue.length ? ` · ${ai.queue.length} more waiting` : ''}`; }
+  else if (ai.current) { const T = S.tracks.get(ai.current.id); t = `${ai.has(ai.current.id) ? 'Cleaner stems for' : 'Splitting'} ${T ? T.name : 'a song'}: ${Math.round(100 * (ai.current.progress || 0))}%${m.backend ? ` (${m.backend === 'webgpu' ? 'GPU' : 'CPU'})` : ''}${ai.queue.length ? ` · ${ai.queue.length} more waiting` : ''}`; }
   else t = ai.done.size ? `${ai.done.size} song${ai.done.size > 1 ? 's' : ''} with AI stems. Songs in your playlist are split automatically.` : 'Songs in your playlist are split automatically.';
   el.textContent = t;
   $('#aiRetry').hidden = m.state !== 'error';
 }
 let aiRender = 0;
-engine.ai.on(what => {
+engine.ai.on((what, id) => {
   if (what === 'model' || what === 'state') { renderAiStatus(); return; }
   const now = performance.now();
   if (what === 'done' || what === 'failed' || !engine.ai.current || now - aiRender > 500) { aiRender = now; renderAiStatus(); if (!S.lib || S.play?.kind !== 'lib') renderLibrary(); }
-  if (what === 'done') { editor.waves.refresh(); editor.redraw(); findBeats(); loadLevels(); }
+  if (what === 'done') { editor.waves.refresh(id); editor.redraw(); findBeats(); loadLevels(); }
 });
 
 function renderLibrary() {
@@ -929,7 +929,7 @@ function renderIdeas() {
       const pct = o.stretch * 100;
       const tempo = o.beat ? `${o.bpm.toFixed(1)} BPM${Math.abs(pct) >= 0.1 ? ` (${pct > 0 ? '+' : ''}${pct.toFixed(1)}%)` : ''}` : 'no beat match';
       return `<li><div class="it"><b title="${esc(o.title)}">${esc(o.title)}</b><span class="muted" title="${esc(o.artists)}">${esc(o.artists || 'From your library')}</span></div>
-        <div class="iw"><span>${esc(o.how[0].toUpperCase() + o.how.slice(1))}</span><span class="muted">${tempo} · <span class="key k${esc(o.camelot.slice(0, -1))}">${esc(o.camelot || '—')}</span> ${keyWords(o.key)} · ${feel(o)}${o.sound != null ? ` · ${Math.round(100 * Math.max(0, o.sound))}% sound match` : ''}</span></div>
+        <div class="iw"><span>${esc(o.how[0].toUpperCase() + o.how.slice(1))}</span><span class="muted">${tempo} · <span class="key k${esc(o.camelot.slice(0, -1))}">${esc(o.camelot ? `${keyName(o.camelot)} ${o.camelot}` : '—')}</span> ${keyWords(o.key)} · ${feel(o)}${o.sound != null ? ` · ${Math.round(100 * Math.max(0, o.sound))}% sound match` : ''}</span></div>
         ${o.own ? `<button class="primary" data-own="${o.own.id}" title="It's in your library: put it here in the playlist">+ Add here</button>` : o.url ? `<a class="btn" href="${esc(o.url)}" target="_blank" rel="noopener" title="Hear it. To mix it, add its audio file to the library.">Listen ↗</a>` : ''}</li>`;
     }).join('')}</ol>` : '<p class="muted">Nothing in the catalogue fits that. Try another energy.</p>'}`;
 }
@@ -1635,7 +1635,7 @@ function renderFind() {
   el.innerHTML = F.results.map(t => {
     const have = inLibrary(t), busy = F.busy.get(String(t.id));
     const inMix = have && S.mix.trackIds.includes(have.id);
-    const meta = [t.bpm ? `${Math.round(t.bpm)} BPM` : null, t.camelot, fmtDur(t.duration), t.genre].filter(Boolean).join(' · ');
+    const meta = [t.bpm ? `${Math.round(t.bpm)} BPM` : null, t.camelot && `${keyName(t.camelot)} ${t.camelot}`, fmtDur(t.duration), t.genre].filter(Boolean).join(' · ');
     return `<div class="song find" data-fid="${esc(t.id)}">
       ${t.art ? `<img class="art" src="${esc(t.art)}" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.style.visibility='hidden'">` : '<span class="art"></span>'}
       <span class="n"><a href="${esc(t.url || 'https://audius.co')}" target="_blank" rel="noopener" title="Open on Audius">${esc(t.title)}</a></span>

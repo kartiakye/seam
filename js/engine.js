@@ -586,7 +586,11 @@ export class Engine {
   }
 
   forget(id) { this.cache.delete(id); for (const k of [...this.pitched.keys()]) if (k.startsWith(id + '|')) this.pitched.delete(k); this.dropMuted(id); }
-  dropMuted(id) { for (const k of [...this.muted.keys()]) if (k.startsWith(id + '|')) this.muted.delete(k); }
+  // Also what was made from them at another pitch.
+  dropMuted(id) {
+    for (const k of [...this.muted.keys()]) if (k.startsWith(id + '|')) this.muted.delete(k);
+    for (const k of [...this.pitched.keys()]) if (k.startsWith(id + '|') && !k.startsWith(id + '|p')) this.pitched.delete(k);
+  }
 
   // A song (or what is left of it with stems off) `semis` semitones higher or lower, at the same speed and
   // with everything where it was. The grains are kept with it, so its stems can be moved alike.
