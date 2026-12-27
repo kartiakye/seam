@@ -53,9 +53,10 @@
         <label class="btn" id="folderBtn" title="Add every song in a folder">+ Folder<input id="folderInput" class="vh" type="file" webkitdirectory directory multiple></label>
       </div>
       <div class="aibox">
-        <label class="switch" title="Split each song in your playlist into drums, bass, vocals and the rest with AI, in this browser. Downloads the models once (about 400 MB, or 180 MB where the voice model can't run)."><input type="checkbox" id="aiOn"><span></span>AI stems</label>
+        <label class="switch" title="Split each song you add, once, into drums, bass, vocals and the rest with AI, in this browser. Downloads the models once (about 400 MB, or 180 MB where the voice model can't run)."><input type="checkbox" id="aiOn"><span></span>AI stems</label>
         <span id="aiStatus" class="muted"></span>
         <button id="aiRetry" hidden>Retry</button>
+        <span id="space" class="space" hidden><span id="spaceText" class="muted" title="Songs, stems and the AI models, kept in this browser"></span><button id="clearAll" title="Delete every song, its stems and the playlists from this browser">Remove all</button></span>
       </div>
       <div id="libList" class="liblist"></div>
       <p class="hint" id="libHint">Drop audio files or a whole folder anywhere (MP3, M4A, WAV, FLAC), or tap <b>+ Add songs</b>. Or tap <b>Find music</b> to pick songs from Audius. Songs stay in this browser on this device and are never uploaded. Tap <b>▶ Stems</b> on a song to hear it split into drums, bass, vocals and other, and mute or solo each.</p>
