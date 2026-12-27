@@ -6,7 +6,7 @@ ahead, saved with the playlist and rendered live when it plays. Your audio files
 ## Playlist
 
 - Upload songs (MP3, M4A, WAV, FLAC, OGG). Each one is analysed for a 3-band waveform, BPM and beat
-  grid (with a confidence score), key (shown as a Camelot code like 8A), loudness (LUFS), and per-bar
+  grid (with a confidence score), key (shown by name and Camelot code, like Am 8A), loudness (LUFS), and per-bar
   energy and phrase boundaries.
 - The beat is found from how 24 bands of the sound repeat through the whole song (`js/beat.js`), so swung,
   live or vocal-heavy songs get one too. Songs added before are listened to again once, in the background;
@@ -128,8 +128,8 @@ Seven ingredients, each set to one style:
 - **Tempo**: the slider on each deck speeds that song up or slows it down, up to 20% either way, also while
   it plays. Click the BPM to type an exact one, or the percentage to go back. The key never changes. With
   Beat sync on, the outgoing song still eases to the next one, from and to the tempos you set.
-- **Pitch**: tap the key on a deck (such as 8A) to move that song 1 or 2 semitones up or down, also while the
-  mix plays. Its speed doesn't change. The setting belongs to the mix. Seam shows the key the song then
+- **Pitch**: tap the key on a deck (such as Am 8A) to move that song up to 12 semitones up or down, also while
+  the mix plays. Its speed doesn't change. The setting belongs to the mix. Seam shows the key the song then
   plays in, and uses it to choose transitions, order songs and slide loops into key.
 - **Tempo match**: during the window the incoming song is time-stretched to the outgoing song's tempo
   without changing its key, then eases back to its own tempo over 16 beats. Songs more than 10% apart
@@ -145,6 +145,19 @@ runs on the audio clock.
 Songs are kept exactly as you added them, byte for byte. Outside its transitions a song skips the EQ,
 chop, filters, reverb and effects, and the limiter only acts when songs add up to more than full level, so a song on
 its own keeps its own sound; only its volume may be lowered to match the others.
+
+## Stems
+
+With **AI stems** on, each song in your playlist is split once, in your browser, in two steps:
+
+1. **The voice**, by a model that does only that: Mel-Band RoFormer Duality, the smaller version by
+   [Musetric](https://huggingface.co/musetric/mel-band-roformer-duality-student-onnx) (Apache-2.0).
+2. **Drums, bass and the rest**, by Meta's [HTDemucs](https://github.com/facebookresearch/demucs), from the song
+   without its voice, so there is little voice left to leak into them.
+
+The models download once (about 400 MB). On phones, and where the graphics chip can't do 16-bit sums, HTDemucs does it
+all (180 MB). Songs split the older way are split again when nothing else is waiting; until then they play from the
+stems they have. The four stems always add up to the song exactly.
 
 ## Tests
 
