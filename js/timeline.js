@@ -135,7 +135,13 @@ function plainTiming(A, B, tr, rateA) {
 
 // How far a song's pitch is moved in this mix, in semitones (T.semis, up to MAX_PITCH either way), and
 // the key it then plays in. Up a semitone is 7 steps round the Camelot wheel.
-export const MAX_PITCH = 2;
+export const MAX_PITCH = 12;
+// The key a Camelot code stands for: '8B' is C, '8A' is Am. full: 'C major', 'A minor'.
+const MAJORS = ['B', 'F♯', 'D♭', 'A♭', 'E♭', 'B♭', 'F', 'C', 'G', 'D', 'A', 'E'], MINORS = ['A♭', 'E♭', 'B♭', 'F', 'C', 'G', 'D', 'A', 'E', 'B', 'F♯', 'C♯'];
+export function keyName(camelot, full = false) {
+  const m = /^(\d+)([AB])$/.exec(camelot || ''), minor = m?.[2] === 'A', tonic = m && (minor ? MINORS : MAJORS)[m[1] - 1];
+  return !tonic ? '' : tonic + (full ? (minor ? ' minor' : ' major') : minor ? 'm' : '');
+}
 export const semisOf = T => T?.semis || 0;
 export function keyAt(camelot, semis) {
   const n = parseInt(camelot, 10);

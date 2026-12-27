@@ -162,8 +162,28 @@ export function pitchGrains(mono, sr, semis) {
   }
   return Float64Array.from(grains);
 }
+// x with only the lowest `part` of its frequencies (1 = all of them): a windowed sinc, no delay.
+function* lowpass(x, part) {
+  const M = 48, c = part * 0.94, h = new Float32Array(M + 1), n = x.length, y = new Float32Array(n);
+  let sum = 0;
+  for (let k = 0; k <= M; k++) {
+    const w = 0.42 + 0.5 * Math.cos(Math.PI * k / (M + 1)) + 0.08 * Math.cos(2 * Math.PI * k / (M + 1));
+    h[k] = w * (k ? Math.sin(Math.PI * c * k) / (Math.PI * k) : c); sum += k ? 2 * h[k] : h[k];
+  }
+  for (let k = 0; k <= M; k++) h[k] /= sum;
+  for (let i = 0; i < n; i++) {
+    let v = h[0] * x[i];
+    if (i >= M && i + M < n) for (let k = 1; k <= M; k++) v += h[k] * (x[i - k] + x[i + k]);
+    else for (let k = 1; k <= M; k++) v += h[k] * ((i >= k ? x[i - k] : 0) + (i + k < n ? x[i + k] : 0));
+    y[i] = v;
+    if (i % 65536 === 65535) yield;
+  }
+  return y;
+}
 // Plays output samples [s0, s0 + y.length) of those grains into y. x: the song, from song sample x0 on.
 export function* pitchSteps(x, x0, sr, grains, y, s0 = 0) {
+  // Read faster, the top of the sound would fold back down as noise, so it is taken off first.
+  if (grains.length > 2 && grains[2] > 1) x = yield* lowpass(x, 1 / grains[2]);
   const N = grainLen(sr), H = N / 2, win = hann(N), n = x.length, X = i => (i < 0 || i >= n ? 0 : x[i]);
   for (let q = Math.max(0, Math.floor(s0 / H) - 1) * 3, c = 0; q < grains.length; q += 3) {
     const g = grains[q] - s0, src = grains[q + 1] - x0, f = grains[q + 2];
