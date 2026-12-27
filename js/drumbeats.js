@@ -44,12 +44,12 @@ export class DrumBeats {
             w.postMessage({ stems, sr }, Object.values(stems).map(x => x.buffer));
           });
           if (wants(T) && whole(T)) {
-            const { x, sr } = monoOf(await this.engine.getBuffer(T.id)), beat = await ask({ song: x }, sr);
+            const { x, sr } = monoOf(await this.engine.peek(T.id)), beat = await ask({ song: x }, sr);
             T.beatV = BEAT_V;
             this.onBeat(T, beat);
           }
           if (wants(T) && drums(T)) {
-            const { len, data } = await this.engine.ai.load(T.id), beat = await ask(mono(data, len, await this.engine.getBuffer(T.id)), SR);
+            const { len, data } = await this.engine.ai.load(T.id), beat = await ask(mono(data, len, await this.engine.peek(T.id)), SR);
             T.drumsV = BEAT_V;
             this.onBeat(T, beat);
           }

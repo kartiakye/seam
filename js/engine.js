@@ -17,9 +17,9 @@ const XF = 0.012;           // clip crossfade, seconds
 const CLEAN_XF = 0.02;      // in and out of the EQ around a transition
 const LOOP_XF = 0.004;      // loop jump crossfade
 // Decoded songs kept in memory, about 85 MB each: phones close a page that keeps too many.
-const CACHE_SIZE = PHONE ? 3 : 5;
-const MUTED_SIZE = PHONE ? 2 : 4;   // songs with some stems off, as big again
-const PITCHED_SIZE = PHONE ? 2 : 4;  // songs at another pitch, the same
+const CACHE_SIZE = 3;             // decoded songs, about 90 MB each
+const MUTED_SIZE = 2;   // songs with some stems off, as big again
+const PITCHED_SIZE = 2;  // songs at another pitch, the same
 const AUTO_RATE = 200;      // automation points per second
 const REV_LEVEL = 2.4;       // reverb fully up: about as loud as the song
 
@@ -579,6 +579,19 @@ export class Engine {
     this.cache.set(id, p);
     this.trim();
     return p;
+  }
+
+  // The same for work in the background: a song that isn't in memory already isn't kept there after.
+  async peek(id) {
+    if (this.cache.has(id)) return this.cache.get(id);
+    const blob = await db.getFile(id);
+    if (!blob) throw new Error('its audio isn\'t saved here');
+    return this.decodeBlob(blob);
+  }
+  // Let go of every song but these. What is playing goes on.
+  free(keep = []) {
+    const ids = new Set([...this.cache.keys(), ...[...this.pitched.keys(), ...this.muted.keys()].map(k => k.split('|')[0]), ...[...this.stems.cache.keys()].map(k => k.split('|')[1])]);
+    for (const id of ids) if (!keep.includes(id)) { this.forget(id); this.stems.drop(id); }
   }
 
   trim() {

@@ -61,6 +61,14 @@ function failed(e) {
 }
 
 export async function put(store, value, key) {
+  // Stems are far too big to keep a copy of in memory as well. Without room for them, say so.
+  if (store === 'aistems') {
+    try { await run(store, 'readwrite', s => s.put(value, key)); mem.aistems.delete(key); } catch (e) {
+      if (e?.name === 'QuotaExceededError') throw e;
+      failed(e); mem.aistems.set(key, value);
+    }
+    return;
+  }
   mem[store].set(key === undefined ? value[KEYPATH[store]] : key, value);
   try { await run(store, 'readwrite', s => (key === undefined ? s.put(value) : s.put(value, key))); } catch (e) { failed(e); }
 }
@@ -74,6 +82,7 @@ export async function get(store, key) {
 export async function putFile(id, bytes, type) {
   mem.files.set(id, new Blob([bytes], { type }));           // plays on this visit whatever happens
   await run('files', 'readwrite', s => s.put({ bytes, type }, id));
+  mem.files.delete(id);                                     // it's saved: read it from there
 }
 // The song's audio as a Blob, or null if there is none.
 export async function getFile(id) {
@@ -95,6 +104,10 @@ export async function getAll(store) {
 export async function del(store, key) {
   mem[store].delete(key);
   try { await run(store, 'readwrite', s => s.delete(key)); } catch (e) { failed(e); }
+}
+export async function clear(store) {
+  mem[store].clear();
+  try { await run(store, 'readwrite', s => s.clear()); } catch (e) { failed(e); }
 }
 export async function keys(store) {
   try { return await run(store, 'readonly', s => s.getAllKeys()); } catch (e) { failed(e); return [...mem[store].keys()]; }
