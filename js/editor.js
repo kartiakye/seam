@@ -3,7 +3,7 @@
 // loop and Deck 3 clips to drag, and the marker where Play starts. While the mix plays it follows
 // along, with the playhead in the middle. Above it, each song has its whole waveform to seek in.
 import { posAt, timeAtPos, rateAt, transitionTiming, buildTimeline, gridOk, rhoOf, semisOf, keyAt, MAX_PITCH, layerMatch, MAX_TEMPO, loopNow, beatsInto } from './timeline.js';
-import { PARAMS, INGREDIENTS, resolveCurves, setCurve, evalCurve, SEGS, MAP, cloneTr, gapName, loopOf, loopPlan, setLoop, beatsLabel } from './curves.js';
+import { PARAMS, INGREDIENTS, resolveCurves, setCurve, evalCurve, SEGS, MAP, cloneTr, gapName, loopOf, loopPlan, setLoop, beatsLabel, setChop } from './curves.js';
 import { camelotOf } from './auto.js';
 import { cuePoints, CUE_COLORS } from './sections.js';
 import { Waves } from './waves.js';
@@ -492,7 +492,7 @@ export class Editor {
     if (this.tr || this.live) {
       const { D } = m.timing, x0 = this.x(0), x1 = this.x(D), both = Math.min(...this.lanes.slice(0, 2).map(l => l[0])), low = this.lanes[1][0] + this.lanes[1][1];
       if (D) { g.fillStyle = this.hover?.kind === 'win' || this.drag?.kind === 'win' ? 'rgba(255,211,110,0.13)' : 'rgba(255,211,110,0.07)'; g.fillRect(x0, both, x1 - x0, low - both); }
-      for (const side of m.B ? ['a', 'b'] : ['a']) { this.drawWave(m, side); this.drawGrid(m, side); }
+      for (const side of m.B ? ['a', 'b'] : ['a']) { this.drawWave(m, side); this.drawChops(m, side); this.drawGrid(m, side); }
       this.drawDeck3(m);
       if (!this.live) for (const side of ['a', 'b']) this.drawCues(m, side);
       if (D) {
@@ -701,6 +701,22 @@ export class Editor {
     return x < s / 2 || p < 0 ? 0 : Math.round(p * 1e4) / 1e4;
   }
 
+  // Where a song is chopped out: its waveform goes dark there, as far as the cuts go.
+  drawChops(m, side) {
+    const seg = side === 'a' ? m.vA?.out : m.vB?.in, beats = seg?.chop?.[side];
+    if (!beats) return;
+    const g = this.g, [top, h] = this.laneOf(side), step = beats * seg.beat, w = step * this.view.pps / 2, pts = seg.curves.cut[side];
+    g.fillStyle = '#08090d';
+    if (w < 1.5) return;                                // zoomed out too far to show them
+    const n = Math.ceil(seg.dur / step - 1e-6), i0 = Math.max(0, Math.floor(this.tAt(0) / step)), i1 = Math.min(n, Math.ceil(this.tAt(this.cssW) / step));
+    for (let i = i0; i < i1; i++) {
+      const t = (i + 0.5) * step;
+      g.globalAlpha = 0.85 * evalCurve(pts, t / seg.dur);
+      g.fillRect(this.x(t), top, Math.min(w, this.x(seg.dur) - this.x(t)), h);
+    }
+    g.globalAlpha = 1;
+  }
+
   // Every non-neutral curve, coloured by ingredient. The one being edited is bold, with points.
   drawCurves(m) {
     const g = this.g, W = this.cssW, { D } = m.timing, X = t => this.x(t * D), edit = this.live ? null : this.ing;
@@ -824,6 +840,7 @@ export class Editor {
   // Make the edited curve an override the user owns, then return it.
   ownPts(side) {
     const key = this.param;
+    if (key === 'cut' && !this.vA.out.chop?.[side]) setChop(this.tr, side, 0.5);   // drawing on a song turns its chops on
     if (!this.tr.curves?.[key]?.[side]) setCurve(this.tr, key, side, this.curves[key][side].map(p => ({ ...p })));
     this.tr.auto = false;
     this.curves = resolveCurves(this.tr);
@@ -1063,6 +1080,7 @@ export class Editor {
 function valueLabel(key, v) {
   if (key === 'lp') return v >= 0.999 ? 'open' : `low-pass ${Math.round(MAP.lp(v))} Hz`;
   if (key === 'hp') return v <= 0.001 ? 'open' : `high-pass ${Math.round(MAP.hp(v))} Hz`;
+  if (key === 'cut' || key === 'rev') return v <= 0.001 ? 'off' : `${Math.round(v * 100)}%`;
   if (v <= 0.001) return key === 'vol' || key === 'fx' || key === 'noise' ? 'off' : 'kill';
   return `${Math.round(v * 100)}% (${(20 * Math.log10(v)).toFixed(1)} dB)`;
 }

@@ -1,5 +1,5 @@
 // Mix timeline maths: when each song plays, at what speed, and where automation lands.
-import { resolveCurves, effectOf, loopOf, hasGap, evalCurve, stockCurves, STEM_PARAM, loopPlan } from './curves.js';
+import { resolveCurves, effectOf, chopOf, reverbOf, loopOf, hasGap, evalCurve, stockCurves, STEM_PARAM, loopPlan } from './curves.js';
 import { GRID_OK } from './analysis.js';
 import { hasPulse, pulseAt } from './pulse.js';
 
@@ -288,7 +288,7 @@ export function buildTimeline(tracks, trans, { mixOn = true, sync = false, layer
       rateA = rateAt(A, start);
       tm = transitionTiming(A.track, T, tr, rateA);
     }
-    const seg = { start, dur: tm.D, tr, curves: resolveCurves(tr), fx: effectOf(tr), loop: A.track.bpm > 0 ? loopOf(tr) : null, beat: tm.beat, rateA, matched: tm.matched, sync: !!tm.sync };
+    const seg = { start, dur: tm.D, tr, curves: resolveCurves(tr), fx: effectOf(tr), chop: chopOf(tr), rev: reverbOf(tr), loop: A.track.bpm > 0 ? loopOf(tr) : null, beat: tm.beat, rateA, matched: tm.matched, sync: !!tm.sync };
     if (seg.loop) seg.loopKey = loopKeyOf(A.track, T, tr, seg.curves);
     A.out = seg;
     A.end = start + tm.D;

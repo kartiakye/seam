@@ -1,4 +1,4 @@
-// Transition model: six ingredients (volume, EQ, filter, effect, loop, stems), each set to a
+// Transition model: eight ingredients (volume, EQ, chop, filter, reverb, effect, loop, stems), each set to a
 // named style. A style produces stock automation curves; the user can hand-edit any
 // parameter's curve, which is then stored as an override. Presets are recipes of styles.
 //
@@ -35,15 +35,17 @@ export function evalCurve(pts, t) {
 
 // ---------- parameters ----------
 // Every automatable parameter, its neutral value, which decks it applies to and its colour.
-export const BLUE = '#5aa9ff', YELLOW = '#f2c94c', PURPLE = '#b48cff', TEAL = '#36d6c3';
+export const BLUE = '#5aa9ff', YELLOW = '#f2c94c', PURPLE = '#b48cff', MAGENTA = '#ee8cff', TEAL = '#36d6c3';
 export const PARAMS = {
   vol: { label: 'Volume', neutral: 1, decks: 'ab', ing: 'volume', color: BLUE },
   low: { label: 'Bass', neutral: 1, decks: 'ab', ing: 'eq', color: YELLOW },
   mid: { label: 'Mids', neutral: 1, decks: 'ab', ing: 'eq', color: YELLOW },
   high: { label: 'Treble', neutral: 1, decks: 'ab', ing: 'eq', color: YELLOW },
+  cut: { label: 'Chop', neutral: 0, decks: 'ab', ing: 'cut', color: YELLOW },
   lp: { label: 'Low-pass', neutral: 1, decks: 'ab', ing: 'filter', color: PURPLE },
   hp: { label: 'High-pass', neutral: 0, decks: 'ab', ing: 'filter', color: PURPLE },
   noise: { label: 'Noise', neutral: 0, decks: 'a', ing: 'filter', color: PURPLE },
+  rev: { label: 'Reverb', neutral: 0, decks: 'ab', ing: 'reverb', color: MAGENTA },
   fx: { label: 'Effect send', neutral: 0, decks: 'a', ing: 'effect', color: PURPLE },
   dry: { label: 'Dry', neutral: 1, decks: 'a', ing: 'effect', color: PURPLE },
   sDrums: { label: 'Drums stem', neutral: 1, decks: 'ab', ing: 'stems', color: TEAL, stem: 'drums' },
@@ -101,8 +103,9 @@ export const INGREDIENTS = {
       fadeInFastOut: { label: 'Fade in, fast out', curves: () => ({ vol: { a: [P(0, 1), P(0.875, 1, 'sinOut'), P(1, 0)], b: [P(0, 0, 'eased'), P(1, 1)] } }) },
     },
   },
+  // Has no card of its own: the picker uses it to hand the bass over (see the Volume sheet's switch).
   eq: {
-    label: 'EQ', color: YELLOW, params: ['low', 'mid', 'high'],
+    hidden: true, label: 'EQ', color: YELLOW, params: ['low', 'mid', 'high'],
     styles: {
       centerSwap: { label: 'Center bass swap', curves: c => ({ low: swap(0.5, SW(c)) }) },
       endSwap: { label: 'End bass swap', curves: c => ({ low: swap(1 - SW(c), SW(c)) }) },
@@ -136,6 +139,15 @@ export const INGREDIENTS = {
       none: { label: 'None', curves: () => ({}) },
     },
   },
+  // Cuts a song in and out on the beat. The curve is how deep the cuts go; how fast they come is set
+  // per song in tr.chop (see chopOf).
+  cut: {
+    label: 'Chop', color: YELLOW, params: ['cut'],
+    styles: {
+      none: { label: 'Off', curves: () => ({}) },
+      on: { label: 'Chop', curves: () => ({ cut: { a: [P(0, 0, 'eased'), P(0.25, 1), P(1, 1)], b: [P(0, 1), P(0.75, 1, 'eased'), P(1, 0)] } }) },
+    },
+  },
   filter: {
     label: 'Filter', color: PURPLE, params: ['lp', 'hp', 'noise'],
     styles: {
@@ -152,6 +164,17 @@ export const INGREDIENTS = {
       none: { label: 'None', curves: () => ({}) },
     },
   },
+  // A real room on either song, as much of it as the curve says. Its size is in tr.reverb (see reverbOf).
+  reverb: {
+    label: 'Reverb', color: MAGENTA, params: ['rev'],
+    styles: {
+      revOut: { label: 'Reverb out', curves: () => ({ rev: { a: [P(0, 0, 'eased'), P(1, 1)] } }) },
+      revIn: { label: 'Reverb in', curves: () => ({ rev: { b: [P(0, 1, 'eased'), P(1, 0)] } }) },
+      revInOut: { label: 'Reverb in, reverb out', curves: () => ({ rev: { a: [P(0, 0, 'eased'), P(1, 1)], b: [P(0, 1, 'eased'), P(1, 0)] } }) },
+      revEnd: { label: 'Wash at the end', curves: () => ({ rev: { a: [P(0, 0), P(0.7, 0, 'eased'), P(1, 1)] } }) },
+      none: { label: 'None', curves: () => ({}) },
+    },
+  },
   // Effects stay out of the way: no bass in them, well below the song, and gone within about a second.
   // Echo and Room catch only A's last beat before it drops out (see resolveCurves). `was` marks the
   // names older mixes use; they play as the new effect of that kind.
@@ -161,7 +184,7 @@ export const INGREDIENTS = {
       none: { label: 'Off', curves: () => ({}) },
       echo: { label: 'Echo the last beat', fx: { kind: 'echo', beats: 0.5 }, curves: () => ({}) },
       room: { label: 'Short room', fx: { kind: 'room' }, curves: () => ({}) },
-      gate: { label: 'Beat gate', fx: { kind: 'gate', beats: 0.5 }, curves: () => ({ fx: { a: [P(0, 0), P(0.25, 0, 'eased'), P(0.75, 1), P(1, 1)] } }) },
+      gate: { was: 'gate', label: 'Beat gate', fx: { kind: 'gate', beats: 0.5 }, curves: () => ({ fx: { a: [P(0, 0), P(0.25, 0, 'eased'), P(0.75, 1), P(1, 1)] } }) },
       reverbOutCenter: { was: 'room', label: 'Short room', fx: { kind: 'room' }, curves: () => ({ dry: { a: [P(0, 1), P(0.497, 1), P(0.503, 0), P(1, 0)] } }) },
       ...Object.fromEntries([['reverbCutEnd'], ['reverbOutEnd'], ['reverbLastBeat'], ['delayHalfCut', 0.5], ['delayThreeQCut', 0.75], ['echoHalfCut', 0.5], ['echoHalfOut', 0.5], ['echoThreeQCut', 0.75], ['echoThreeQOut', 0.75], ['echoOneCut', 1], ['echoOneOut', 1]]
         .map(([k, beats]) => [k, { was: beats ? 'echo' : 'room', label: beats ? 'Echo the last beat' : 'Short room', fx: beats ? { kind: 'echo', beats } : { kind: 'room' }, curves: () => ({}) }])),
@@ -240,7 +263,7 @@ export const presetByKey = k => PRESETS.find(p => p.key === k);
 export function matchPreset(styles) {
   if ((styles.loop || 'none') !== 'none') return null;
   const now = { ...styles, effect: effectKey(styles.effect) };
-  return PRESETS.find(p => ING_KEYS.every(k => k === 'loop' || p.styles[k] === (now[k] ?? 'none'))) || null;
+  return PRESETS.find(p => ING_KEYS.every(k => k === 'loop' || (p.styles[k] ?? 'none') === (now[k] ?? 'none'))) || null;
 }
 
 // What the chip between two songs says.
@@ -289,6 +312,8 @@ export function resolveCurves(tr) {
       if (sides.b) out[k].b = sides.b;
     }
   }
+  const chop = chopOf(tr);
+  for (const s of ['a', 'b']) if (!chop?.[s]) out.cut[s] = flat(0);
   return out;
 }
 
@@ -308,6 +333,32 @@ export function effectOf(tr) {
   if (!fx) return null;
   const n = (v, d, lo, hi) => (Number.isFinite(v) ? Math.max(lo, Math.min(hi, v)) : d);
   return { ...fx, amount: n(tr.fx?.amount, FX_AMOUNT, 0, 1), beats: n(tr.fx?.beats, fx.beats ?? 0, 0.125, 2) };
+}
+
+// ---------- chops ----------
+// How fast each song is chopped: one cut every this many beats, 0 for not at all. Null when off.
+export const CHOPS = [0, 1, 0.5, 0.25, 0.125];
+export function chopOf(tr) {
+  if (tr.styles.cut !== 'on') return null;
+  const c = s => { const v = tr.chop?.[s]; return v > 0 ? Math.max(0.0625, Math.min(4, v)) : 0; };
+  return { a: c('a'), b: c('b') };
+}
+export function setChop(tr, side, beats) {
+  const now = { a: 0, b: 0, ...chopOf(tr), [side]: beats };
+  if (!beats && tr.curves?.cut) { delete tr.curves.cut[side]; if (!Object.keys(tr.curves.cut).length) delete tr.curves.cut; }
+  tr.styles = { ...tr.styles, cut: now.a || now.b ? 'on' : 'none' };
+  if (now.a || now.b) tr.chop = now; else delete tr.chop;
+  tr.auto = false;
+}
+// How open a chop is at x (0..1 through one cut) with edges e long: open first, so the beat itself is heard.
+export const chopGate = (x, e) => 1 - Math.min(1, Math.max(0, (x - 0.5) / e)) * Math.min(1, Math.max(0, (1 - x) / e));
+
+// ---------- reverb ----------
+// tr.reverb.size: 0 (small room) to 1 (hall). fb is what each pass through the room keeps, tail the seconds it rings.
+export const REV_SIZE = 0.5;
+export function reverbOf(tr) {
+  const s = tr.reverb?.size, size = Number.isFinite(s) ? clamp01(s) : REV_SIZE, room = 0.1 + 0.8 * size, fb = 0.7 + 0.28 * room;
+  return { size, room, fb, tail: 0.0307 * 60 / (-20 * Math.log10(fb)) };
 }
 
 // ---------- loops ----------
@@ -350,13 +401,15 @@ export function setStyle(tr, ing, style) {
   tr.styles = { ...tr.styles, [ing]: style };
   if (ing === 'loop') delete tr.loop;
   if (ing === 'effect') delete tr.fx;
+  if (ing === 'cut') { delete tr.chop; if (style === 'on') tr.chop = { a: 0.5, b: 0.5 }; }
+  if (ing === 'reverb' && style === 'none') delete tr.reverb;
   if (tr.curves) for (const k of INGREDIENTS[ing].params) delete tr.curves[k]; // a new style drops hand-drawn curves
   tr.auto = false;
 }
 export function applyPreset(tr, key) {
   const p = presetByKey(key);
   tr.styles = { ...p.styles, loop: 'none' };
-  delete tr.loop; delete tr.fx;
+  delete tr.loop; delete tr.fx; delete tr.chop; delete tr.reverb;
   tr.curves = {};
   tr.auto = false;
 }
@@ -386,7 +439,7 @@ export function validateTransition(tr) {
   if (!Number.isFinite(tr.bIn) || tr.bIn < -MAX_WINDOW) errs.push('bIn');
   if (tr.bars != null && !(tr.bars > 0 && tr.bars <= MAX_WINDOW)) errs.push('length');   // any length, also part of a bar
   if ((tr.bars == null || tr.seconds != null) && !(tr.seconds > 0 && tr.seconds <= MAX_WINDOW)) errs.push('seconds');
-  for (const ing of ING_KEYS) if (!INGREDIENTS[ing].styles[tr.styles?.[ing] ?? (ing === 'stems' ? 'none' : undefined)]) errs.push('style ' + ing);
+  for (const ing of ING_KEYS) if (!INGREDIENTS[ing].styles[tr.styles?.[ing] ?? (['stems', 'cut', 'reverb'].includes(ing) ? 'none' : undefined)]) errs.push('style ' + ing);
   if (tr.styles?.loop === 'custom' && !(tr.loop?.beats >= 0.125 && tr.loop.beats <= 64)) errs.push('loop length');
   for (const [k, sides] of Object.entries(tr.curves || {})) {
     if (!PARAMS[k]) { errs.push('curve ' + k); continue; }
