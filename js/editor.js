@@ -8,6 +8,7 @@ import { cuePoints, CUE_COLORS } from './sections.js';
 import { Waves } from './waves.js';
 
 export const RULER = 24, PAD = 10;
+const UNSEEN = new Set(Object.values(INGREDIENTS).filter(x => x.hidden).flatMap(x => x.params));   // no panel to edit them in, so no lines
 const COLS = ['#ff7a45', '#3cc6ff', '#b48cff'], LOOP = '#5fe0a0', GOLD = '#ffd36e';
 const ZOOM = [2, 600];          // pixels per second: zoomed all the way out and in
 const fmt = s => { const m = Math.floor(Math.abs(s) / 60); return `${s < 0 ? '-' : ''}${m}:${(Math.abs(s) - m * 60).toFixed(1).padStart(4, '0')}`; };
@@ -791,7 +792,7 @@ export class Editor {
       for (const [key, P] of Object.entries(PARAMS)) {
         if (!P.decks.includes(side)) continue;
         const pts = m.curves[key][side], editing = edit && this.param === key;
-        if (pts.every(p => Math.abs(p.v - P.neutral) < 1e-6) && !editing) continue;
+        if (!editing && (UNSEEN.has(key) || pts.every(p => Math.abs(p.v - P.neutral) < 1e-6))) continue;
         g.save();
         g.strokeStyle = P.color; g.lineWidth = editing ? 2.4 : 1.6; g.globalAlpha = editing ? 1 : edit ? 0.3 : 0.9;
         if (key === 'mid' || key === 'hp') g.setLineDash([6, 3]);
