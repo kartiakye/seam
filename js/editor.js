@@ -21,8 +21,9 @@ const signed = n => (n > 0 ? `+${n}` : `−${-n}`);
 export class Editor {
   // hooks: onChange(tr), onTrackChange(T), onSeekMix(t) to play from mix time t, sync(), getStemPeaks(id), and for Deck 3
   // onLayers() after a clip changed, onAddLayer(track id) and library() -> songs to choose from.
-  constructor(root, { onChange, onTrackChange, sync = () => false, getStemPeaks = null, onLayers = () => {}, onAddLayer = () => {}, library = () => [], onSeekMix = () => {}, onTempo = () => {}, onTempoDone = () => {}, onTempoBox = () => {}, onStem = () => {}, onPitch = () => {} }) {
-    Object.assign(this, { root, onChange, onTrackChange, sync, onLayers, onAddLayer, library, onSeekMix, onTempo, onTempoDone, onTempoBox, onStem, onPitch });
+  constructor(root, { onChange, onTrackChange, sync = () => false, getStemPeaks = null, onLayers = () => {}, onAddLayer = () => {}, library = () => [], onSeekMix = () => {}, onTempo = () => {}, onTempoDone = () => {}, onTempoBox = () => {}, onStem = () => {}, onPitch = () => {}, windows = () => null, onWindow = () => {} }) {
+    Object.assign(this, { root, onChange, onTrackChange, sync, onLayers, onAddLayer, library, onSeekMix, onTempo, onTempoDone, onTempoBox, onStem, onPitch, windows, onWindow });
+    this.from = 0;          // the first place in the outgoing song that a window can start
     this.ing = null;        // ingredient being customised, or null
     this.param = null;      // its param being edited
     this.view = { t0: -8, pps: 40 };
@@ -105,9 +106,9 @@ export class Editor {
     this.overs = [0, 1].map(i => {
       const el = document.createElement('div');
       el.className = `over d${i + 1}`;
-      el.innerHTML = `<b class="dnum">${i + 1}</b><span class="oname"></span><div class="ow"><canvas class="mini" title="The whole song. Click or drag to choose where to play from."></canvas><i class="mk" hidden></i><i class="wedge l" title="Drag to change where the mix starts" hidden></i><i class="wedge r" title="Drag to change where the mix ends" hidden></i></div><span class="otime"></span>`;
+      el.innerHTML = `<b class="dnum">${i + 1}</b><span class="oname"></span><div class="ow"><canvas class="mini" title="The whole song. Click or drag to choose where to play from. Drag the yellow window to move it."></canvas><i class="mk" hidden></i><i class="wedge l" title="Drag to change where the mix starts" hidden></i><i class="wedge r" title="Drag to change where the mix ends" hidden></i><i class="grip" title="Drag to move the window, at the same length (Alt: freely)" hidden></i></div><span class="otime"></span>`;
       host.appendChild(el);
-      const o = { el, cv: el.querySelector('canvas'), mk: el.querySelector('.mk'), name: el.querySelector('.oname'), time: el.querySelector('.otime'), to: null, edges: [...el.querySelectorAll('.wedge')] };
+      const o = { el, cv: el.querySelector('canvas'), mk: el.querySelector('.mk'), name: el.querySelector('.oname'), time: el.querySelector('.otime'), to: null, edges: [...el.querySelectorAll('.wedge')], grip: el.querySelector('.grip'), others: [] };
       const side = () => (i === (this.live || this).deckA ? 'a' : 'b');
       const pick = e => {
         const m = this.live || this, v = side() === 'a' ? m.vA : m.vB, r = o.cv.getBoundingClientRect();
@@ -118,8 +119,49 @@ export class Editor {
         o.to = (t < v.Ts ? v.Ts : t < v.end ? t : v.out ? v.out.start : v.end - 0.5) - m.base;
         if (this.live) this.placeMark(o, posAt(v, o.to + m.base), v.track); else this.setMark(o.to, true);
       };
-      o.cv.addEventListener('pointerdown', e => { o.cv.setPointerCapture(e.pointerId); o.drag = true; pick(e); });
-      o.cv.addEventListener('pointermove', e => { if (o.drag) pick(e); });
+      // Another window of this song under the pointer, or true for the open one.
+      const under = e => {
+        if (this.live || !this.tr || !this.timing.D) return null;
+        const r = o.cv.getBoundingClientRect(), x = e.clientX - r.left, X = p => p / this.track(side()).duration * r.width, near = e.pointerType === 'touch' ? 10 : 4;
+        const on = (s, w, n) => { const a = X(s), b = X(w); return x >= Math.min(a, (a + b) / 2 - n) && x <= Math.max(b, (a + b) / 2 + n); };
+        return on(this.pos(this, side(), 0), this.pos(this, side(), this.timing.D), 0) || o.others.find(w => on(w.s, w.e, near)) || null;
+      };
+      // Dragging the window itself moves it along this song, at the same length. It goes by whole bars, so
+      // the two songs keep lining up the way they did (Alt: freely).
+      const move = h => {
+        let d = null;
+        const end = e => {
+          if (!d) return;
+          const { moved } = d;
+          d = this.grow = null; o.grip.classList.remove('on');
+          if (!moved) { this.undo.pop(); this.placeMarks(); if (e.type === 'pointerup') pick(e); return; }
+          this.changed();
+        };
+        h.addEventListener('pointerdown', e => {
+          if (e.button !== 0 || this.live || !this.tr || this.grow || under(e) !== true && h !== o.grip) return;
+          h.setPointerCapture(e.pointerId); e.preventDefault();
+          this.pushUndo();
+          d = this.grow = { move: true, side: side(), x0: e.clientX, p0: side() === 'a' ? this.tr.aOut : this.tr.bIn, moved: false };
+          o.grip.classList.add('on'); this.placeMarks();
+        });
+        h.addEventListener('pointermove', e => {
+          if (!d) return;
+          const dx = e.clientX - d.x0;
+          d.moved ||= Math.abs(dx) > 2;
+          if (d.moved) this.moveWindow(d.side, d.p0, dx * this.track(d.side).duration / o.cv.clientWidth, e.altKey);
+        });
+        h.addEventListener('pointerup', end); h.addEventListener('pointercancel', end);
+      };
+      move(o.cv); move(o.grip);
+      let other = null;
+      o.cv.addEventListener('pointerdown', e => { if (this.grow) return; other = under(e); if (other) return; o.cv.setPointerCapture(e.pointerId); o.drag = true; pick(e); });
+      o.cv.addEventListener('pointerup', e => { const w = other; other = null; if (w && w !== true && under(e) === w) this.onWindow(w.i); });
+      o.cv.addEventListener('pointermove', e => {
+        if (o.drag) { pick(e); return; }
+        const w = this.grow ? true : under(e);
+        o.cv.style.cursor = w === true ? 'grab' : '';
+        o.cv.title = w === true ? 'Drag to move the window' : w ? `Window ${w.i + 1}. Click to open it.` : 'The whole song. Click or drag to choose where to play from.';
+      });
       o.cv.addEventListener('pointerup', () => { if (o.drag && this.live && o.to != null) this.onSeekMix(this.live.base + o.to); o.drag = false; o.to = null; });
       o.cv.addEventListener('pointercancel', () => { o.drag = false; o.to = null; });
       // The window's edges. A pixel here is most of a second, so they move by whole beats (Alt: freely).
@@ -158,7 +200,7 @@ export class Editor {
     });
   }
   placeMark(o, p, T) {
-    const on = p != null && p >= 0 && p <= T.duration, text = this.grow ? `${this.timing.D.toFixed(1)} s mix` : T ? `${on ? mmss(p) + ' / ' : ''}${mmss(T.duration)}` : '';
+    const on = p != null && p >= 0 && p <= T.duration, text = this.grow?.move ? `${this.grow.side === 'a' ? 'out' : 'in'} ${mmss(Math.max(0, this.grow.side === 'a' ? this.tr.aOut : this.tr.bIn))}` : this.grow ? `${this.timing.D.toFixed(1)} s mix` : T ? `${on ? mmss(p) + ' / ' : ''}${mmss(T.duration)}` : '';
     if (o.mk.hidden === on) o.mk.hidden = !on;
     if (on) o.mk.style.left = `${(100 * p / T.duration).toFixed(3)}%`;
     if (o.time.textContent !== text) o.time.textContent = text;
@@ -260,8 +302,18 @@ export class Editor {
   // partway through the window.
   bounds(side) {
     const { D, r, R } = this.timing;
-    if (side === 'a') return [Math.min(4, this.A.duration * 0.05), Math.max(0, this.A.duration - D * (this.ra || 1) - 0.05)];
+    if (side === 'a') return [Math.max(this.from, Math.min(4, this.A.duration * 0.05)), Math.max(0, this.A.duration - D * (this.ra || 1) - 0.05)];
     return [-D * r, Math.max(0, this.B.duration - (D * r + R) - 1)];
+  }
+  // The window goes `by` seconds along the song on that side, from p0.
+  moveWindow(side, p0, by, free = false) {
+    const T = this.track(side), [lo, hi] = this.bounds(side), bar = 240 / T.bpm;
+    let p = p0 + by;
+    if (free || !gridOk(T)) p = Math.max(lo, Math.min(hi, p));
+    else p = p0 + bar * Math.max(Math.ceil((lo - p0) / bar - 1e-6), Math.min(Math.floor((hi - p0) / bar + 1e-6), Math.round(by / bar)));
+    if (side === 'a') this.tr.aOut = p; else this.tr.bIn = p;
+    this.tr.auto = false;
+    this.recalc(); this.refreshHeads(); this.draw();
   }
   setCue(side, p) {
     const [lo, hi] = this.bounds(side);
@@ -273,9 +325,9 @@ export class Editor {
   changed() { this.recalc(); this.refreshHeads(); this.draw(); this.onChange(this.tr); }
 
   // deck: which deck A is on (0 or 1). layers and songs: this mix's Deck 3 clips and every song by id.
-  set(A, B, tr, { keepView = false, deck = 0, layers = this.layers, songs = this.songs } = {}) {
+  set(A, B, tr, { keepView = false, deck = 0, layers = this.layers, songs = this.songs, from = 0 } = {}) {
     const same = this.tr === tr;
-    Object.assign(this, { A, B, tr, deckA: deck, layers, songs });
+    Object.assign(this, { A, B, tr, deckA: deck, layers, songs, from });
     if (!same) { this.undo = []; this.selPt = null; this.selLayer = null; }
     this.recalc();
     this.setMark(same ? this.mark : -4);
@@ -366,13 +418,13 @@ export class Editor {
   }
 
   refreshHeads() {
-    const m = this.live || this;
+    const m = this.live || this, W = this.tr || this.live ? this.windows() : null;
     this.panels.forEach((el, i) => {
       const side = i === m.deckA ? 'a' : 'b', T = this.tr || this.live ? (side === 'a' ? m.A : m.B) : null, q = s => el.querySelector(s);
       el.classList.toggle('idle', !T);
       q('.tname').textContent = T?.name || 'Empty'; q('.tname').title = T?.name || '';
       const o = this.overs[i], mini = o.cv;
-      o.el.classList.toggle('idle', !T); if (!T) for (const h of o.edges) h.hidden = true;
+      o.el.classList.toggle('idle', !T); if (!T) for (const h of [...o.edges, o.grip]) h.hidden = true;
       o.name.textContent = o.name.title = T?.name || '';
       q('.role').textContent = !T ? '' : this.live ? (side === 'a' ? 'Now' : 'Next') : side === 'a' ? 'Out' : 'In';
       for (const b of q('.dbeats').children) b.className = '';
@@ -394,8 +446,11 @@ export class Editor {
       const inp = q('.bpm');
       if (document.activeElement !== inp) inp.value = T.bpm.toFixed(2);
       const { D } = m.timing;
-      const v = side === 'a' ? m.vA : m.vB, s = D ? this.pos(m, side, 0) : null, off = [[0, posAt(v, v.Ts)], [posAt(v, v.end), T.duration]];
-      this.drawMini(mini, T, s, D ? this.pos(m, side, D) : null, off, T.stems);
+      const v = side === 'a' ? m.vA : m.vB, s = D ? this.pos(m, side, 0) : null, w = W?.(T), off = w?.off || [[0, posAt(v, v.Ts)], [posAt(v, v.end), T.duration]];
+      o.others = w ? w.list.filter(x => x.i !== w.open || x.side !== side) : [];
+      this.drawMini(mini, T, s, D ? this.pos(m, side, D) : null, off, T.stems, o.others);
+      o.grip.hidden = !!this.live || !D;
+      if (!o.grip.hidden) { const a = Math.max(0, Math.min(1, s / T.duration)), b = Math.max(0, Math.min(1, this.pos(m, side, D) / T.duration)); o.grip.style.left = `${(50 * (a + b)).toFixed(3)}%`; o.grip.style.width = `max(24px, ${(100 * (b - a)).toFixed(3)}%)`; }
       o.edges.forEach((h, k) => {
         h.hidden = !!this.live || !D;
         if (!h.hidden) h.style.left = `${(100 * Math.max(0, Math.min(1, this.pos(m, side, k * D) / T.duration))).toFixed(3)}%`;
@@ -774,7 +829,7 @@ export class Editor {
   }
 
   // The whole song. [s, e] is the mix, off the parts that this mix doesn't play.
-  drawMini(cv, T, s = null, e = null, off = [], on = null) {
+  drawMini(cv, T, s = null, e = null, off = [], on = null, others = []) {
     const w = cv.clientWidth, h = cv.clientHeight;
     if (!w || !h) return;
     const dpr = window.devicePixelRatio || 1;
@@ -785,6 +840,15 @@ export class Editor {
     g.fillStyle = 'rgba(11,12,15,0.72)';
     for (const [a, b] of off) if (b - a > 0.05) g.fillRect(a / T.duration * w, 0, (b - a) / T.duration * w, h);
     if (T.bars) for (const c of cuePoints(T)) { g.fillStyle = CUE_COLORS[c.label] || '#ccc'; g.fillRect(c.time / T.duration * w - 0.5, 0, 1, 3); }
+    // This song's other windows: pale, with their number.
+    for (const o of others) {
+      const a = o.s / T.duration * w, n = Math.max(3, (o.e - o.s) / T.duration * w);
+      g.fillStyle = 'rgba(255,211,110,0.16)'; g.fillRect(a, 0, n, h);
+      g.strokeStyle = 'rgba(255,211,110,0.75)'; g.lineWidth = 1; g.strokeRect(a + 0.5, 0.5, n - 1, h - 1);
+      if (h < 30) continue;
+      g.font = `700 10px ${FONT}`; g.textBaseline = 'bottom'; g.fillStyle = GOLD; const text = String(o.i + 1), tw = g.measureText(text).width, x = n > tw + 8 ? a + 4 : a + n + 3;
+      g.fillStyle = 'rgba(8,9,13,0.8)'; g.fillRect(x - 2, h - 14, tw + 4, 12); g.fillStyle = GOLD; g.fillText(text, x, h - 2);
+    }
     if (s == null) return;
     g.fillStyle = 'rgba(255,211,110,0.35)'; g.fillRect(s / T.duration * w, 0, Math.max(2, (e - s) / T.duration * w), h);
     g.fillStyle = GOLD; g.fillRect(s / T.duration * w, 0, 1.5, h);

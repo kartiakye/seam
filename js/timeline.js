@@ -320,7 +320,9 @@ export function layerMatch(host, T) {
   return Math.abs(gap) > MAX_TEMPO ? { ok: false, why: `tempos are ${Math.round(Math.abs(gap) * 100)}% apart` } : { ok: true, k: r, gap };
 }
 export function layerVoice(l, voices) {
-  const i = voices.findIndex(v => v.track.id === l.host), H = voices[i];
+  // A song that comes back plays the clip in the part it belongs to.
+  const has = v => l.at >= posAt(v, v.Ts) - 1e-6 && l.at < posAt(v, v.end), same = voices.map((v, i) => (v.track.id === l.host ? i : -1)).filter(i => i >= 0);
+  const i = same.find(i => has(voices[i])) ?? same[0], H = voices[i];
   if (!H || !l.track) return null;
   const m = layerMatch(H.track, l.track);
   if (!m.ok) return null;

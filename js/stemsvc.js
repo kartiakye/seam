@@ -62,6 +62,20 @@ export class StemService {
     return p;
   }
 
+  // A kept region that has all of [s0, s1) in it, if there is one.
+  covering(id, buf, s0, s1) {
+    s1 = Math.min(buf.length, s1);
+    const kind = this.ai?.has(id) ? 'ai' : 'sig';
+    for (const [k, p] of this.cache) {
+      const [q, i, sr, a, b] = k.split('|');
+      if (q === kind && i === String(id) && +sr === buf.sampleRate && +a <= s0 && +b >= s1) { this.cache.delete(k); this.cache.set(k, p); return p; }
+    }
+    return null;
+  }
+  // Don't keep this region.
+  release(id, buf, s0, s1) { const r = this.name(id, buf, s0, s1); this.cache.delete('ai|' + r); this.cache.delete('sig|' + r); }
+  name(id, buf, s0, s1) { return `${id}|${buf.sampleRate}|${Math.max(0, Math.floor(s0))}|${Math.min(buf.length, Math.ceil(s1))}`; }
+
   // The song without the stems in `off`, for samples [s0, s1): two channels as long as the song, silent
   // outside that range. Made a few seconds at a time, so four whole stems are never in memory at once.
   async without(id, buf, off, s0 = 0, s1 = buf.length, onProgress = null) {
@@ -98,7 +112,7 @@ export class StemService {
 
   // Already split? (synchronous peek, for the offline renderer and tests)
   has(id, buf, s0, s1) {
-    const r = `${id}|${buf.sampleRate}|${Math.max(0, Math.floor(s0))}|${Math.min(buf.length, Math.ceil(s1))}`;
+    const r = this.name(id, buf, s0, s1);
     return this.cache.has('ai|' + r) || this.cache.has('sig|' + r);
   }
 

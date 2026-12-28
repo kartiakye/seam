@@ -20,6 +20,9 @@ const LOOP_XF = 0.004;      // loop jump crossfade
 const CACHE_SIZE = 3;             // decoded songs, about 90 MB each
 const MUTED_SIZE = 2;   // songs with some stems off, as big again
 const PITCHED_SIZE = 2;  // songs at another pitch, the same
+const PITCHED_STEMS = (PHONE ? 96 : 200) * 1e6;   // bytes of stems at another pitch (always the last two stretches)
+const GRAINS_SIZE = 12;   // how songs are read at another pitch: well under 1 MB each, and the slow part to work out
+const STEM_ROOM = 6;      // seconds of AI stems read either side of a window, so that it can be moved a little at once
 const AUTO_RATE = 200;      // automation points per second
 const REV_LEVEL = 2.4;       // reverb fully up: about as loud as the song
 
@@ -37,42 +40,63 @@ export function paramAt(v, key, t) {
 }
 
 // ---------- buffers that depend on the transition ----------
-const stretchCache = new Map();
+// Copies of songs at another speed, and of their stems. They are only kept so that Play, a loop or a
+// moved window needn't make them again: what is playing holds on to its own. Each is as big as the part
+// of the song it covers, so each is marked with the last playback that used it, and older ones go.
+const stretchCache = new Map(), tempoCache = new Map(), glideCache = new Map(), COPIES = [stretchCache, tempoCache, glideCache];
+let turn = 0;               // counts playbacks being prepared
+const used = (cache, key) => { const e = cache.get(key); if (e) e.turn = turn; return e; };
+const keepCopy = (cache, key, e, max = Infinity) => {
+  e.turn = turn; cache.set(key, e);
+  while (cache.size > max) cache.delete(cache.keys().next().value);
+  return e;
+};
+// Forget the copies, and the stems in them, that `stale(entry)` picks.
+function dropCopies(stale) {
+  for (const cache of COPIES) for (const [key, e] of cache) {
+    if (stale(e)) { cache.delete(key); continue; }
+    for (const [k, x] of e.stems) if (stale({ id: e.id, turn: x.turn })) e.stems.delete(k);
+  }
+}
+// How much they hold: { n, bytes }.
+export function copiesHeld() {
+  const size = b => b.length * b.numberOfChannels * 4;
+  let n = 0, bytes = 0;
+  for (const cache of COPIES) for (const e of cache.values()) for (const b of [e.buf, ...[...e.stems.values()].map(x => x.buf)]) { n++; bytes += size(b); }
+  return { n, bytes };
+}
 function* stretchedSteps(ctx, buf, v) {
   const dur = v.D0 + v.R + 2 * XF;
   const key = `${buf.seamKey ?? v.track.id}|${v.p0.toFixed(4)}|${v.r0.toFixed(6)}|${(v.rho ?? 1).toFixed(6)}|${v.D0.toFixed(4)}|${v.R.toFixed(4)}|${buf.sampleRate}${v.follow ? [0.25, 0.5, 0.75, 1].map(u => '|' + posAt(v, v.Ts + u * v.D0).toFixed(3)).join('') : ''}`;
-  if (stretchCache.has(key)) return stretchCache.get(key);
+  const have = used(stretchCache, key);
+  if (have) return have;
   const chans = [];
   for (let c = 0; c < buf.numberOfChannels; c++) chans.push(buf.getChannelData(c));
   const plan = [];
   const out = yield* wsolaSteps(chans, buf.sampleRate, v.p0, t => rateAt(v, v.Ts + t), dur, plan);
   const b = ctx.createBuffer(out.length, out[0].length, buf.sampleRate);
   out.forEach((x, c) => b.copyToChannel(x, c));
-  const entry = { buf: b, plan, key, stems: new Map() };
-  stretchCache.set(key, entry);
-  while (stretchCache.size > 6) stretchCache.delete(stretchCache.keys().next().value);
-  return entry;
+  const entry = { id: v.track.id, buf: b, plan, key, stems: new Map() };
+  return keepCopy(stretchCache, key, entry, 8);
 }
 
 // A song whose tempo was changed plays, after its intro, at a steady speed rho with its key kept:
 // the part it plays from mix time a to its end is rendered once with WSOLA and cached.
-const tempoCache = new Map();
 export const steadyFrom = v => (v.follow ? v.end : Math.abs(v.r0 - (v.rho ?? 1)) > 1e-4 ? v.Ts + v.D0 + v.R : v.Ts);
 function* tempoedSteps(ctx, buf, v, a = steadyFrom(v)) {
   const rho = v.rho ?? 1, sr = buf.sampleRate;
   const p0 = Math.max(0, posAt(v, a) - 0.05), p1 = Math.min(buf.duration, posAt(v, steadyTo(v)) + 0.1);
   const key = `${buf.seamKey ?? v.track.id}|${rho.toFixed(6)}|${p0.toFixed(3)}|${p1.toFixed(3)}|${sr}`;
-  if (tempoCache.has(key)) return tempoCache.get(key);
+  const have = used(tempoCache, key);
+  if (have) return have;
   const chans = [];
   for (let c = 0; c < buf.numberOfChannels; c++) chans.push(buf.getChannelData(c));
   const plan = [];
   const out = yield* wsolaSteps(chans, sr, p0, () => rho, Math.max(0.05, (p1 - p0) / rho) + 2 * XF, plan);
   const b = ctx.createBuffer(out.length, out[0].length, sr);
   out.forEach((x, c) => b.copyToChannel(x, c));
-  const entry = { buf: b, plan, p0, rho, stems: new Map() };
-  tempoCache.set(key, entry);
-  while (tempoCache.size > 3) tempoCache.delete(tempoCache.keys().next().value);
-  return entry;
+  const entry = { id: v.track.id, buf: b, plan, p0, rho, stems: new Map() };
+  return keepCopy(tempoCache, key, entry, 6);
 }
 const finish = job => { for (;;) { const r = job.next(); if (r.done) return r.value; } };
 const tempoed = (...a) => finish(tempoedSteps(...a)), glided = (...a) => finish(glidedSteps(...a)), stretched = (...a) => finish(stretchedSteps(...a));
@@ -97,20 +121,18 @@ async function stretchAhead(ctx, buf, v, alive = () => true) {
 }
 
 // Beat sync: the end of a song, from where it starts easing to the next song's tempo, with its key kept.
-const glideCache = new Map();
 function* glidedSteps(ctx, buf, v) {
   const { t0, p0, R, r1 } = v.G, dur = v.end - t0 + 2 * XF;
   const key = `${buf.seamKey ?? v.track.id}|${p0.toFixed(4)}|${(v.rho ?? 1).toFixed(6)}|${r1.toFixed(6)}|${R.toFixed(4)}|${dur.toFixed(3)}|${buf.sampleRate}`;
-  if (glideCache.has(key)) return glideCache.get(key);
+  const have = used(glideCache, key);
+  if (have) return have;
   const chans = [], plan = [];
   for (let c = 0; c < buf.numberOfChannels; c++) chans.push(buf.getChannelData(c));
   const out = yield* wsolaSteps(chans, buf.sampleRate, p0, t => rateAt(v, t0 + Math.max(1e-9, t)), dur, plan);
   const b = ctx.createBuffer(out.length, out[0].length, buf.sampleRate);
   out.forEach((x, c) => b.copyToChannel(x, c));
-  const entry = { buf: b, plan, key, stems: new Map() };
-  glideCache.set(key, entry);
-  while (glideCache.size > 4) glideCache.delete(glideCache.keys().next().value);
-  return entry;
+  const entry = { id: v.track.id, buf: b, plan, key, stems: new Map() };
+  return keepCopy(glideCache, key, entry, 6);
 }
 const steadyTo = v => v.G?.t0 ?? v.end;
 
@@ -118,7 +140,8 @@ const steadyTo = v => v.G?.t0 ?? v.end;
 // Returns the stem buffer and g0, the output sample (of the tempo buffer) it starts at.
 function tempoStem(ctx, entry, st, k) {
   const key = `${st.s0}|${st.s1}|${k}`;
-  if (entry.stems.has(key)) return entry.stems.get(key);
+  const have = used(entry.stems, key);
+  if (have) return have;
   const sb = st.bufs[k], sr = sb.sampleRate, N = 2048 * Math.max(1, Math.round(sr / 44100));
   const sub = [];
   let g0 = null;
@@ -133,21 +156,19 @@ function tempoStem(ctx, entry, st, k) {
   const out = wsolaReplay([sb.getChannelData(0), sb.getChannelData(1)], sr, st.s0, sub, dur);
   const b = ctx.createBuffer(2, out[0].length, sr);
   out.forEach((x, c) => b.copyToChannel(x, c));
-  const res = { buf: b, g0 };
-  entry.stems.set(key, res);
-  return res;
+  return keepCopy(entry.stems, key, { buf: b, g0 });
 }
 
 // A stem of a stretched intro: the same grains the full mix used, replayed on the stem.
 function stretchedStem(ctx, entry, st, k, outDur) {
   const key = `${st.s0}|${st.s1}|${k}`;
-  if (entry.stems.has(key)) return entry.stems.get(key);
+  const have = used(entry.stems, key);
+  if (have) return have.buf;
   const sb = st.bufs[k];
   const out = wsolaReplay([sb.getChannelData(0), sb.getChannelData(1)], sb.sampleRate, st.s0, entry.plan, outDur);
   const b = ctx.createBuffer(2, out[0].length, sb.sampleRate);
   out.forEach((x, c) => b.copyToChannel(x, c));
-  entry.stems.set(key, b);
-  return b;
+  return keepCopy(entry.stems, key, { buf: b }).buf;
 }
 
 // The song regions a voice needs split into stems: one per window whose stem curves aren't flat.
@@ -520,15 +541,20 @@ export class Engine {
     this.ai = new AiStems();
     this.stems = new StemService(this.ai);
     this.pitched = new Map(); // songs at another pitch: 'what it was made from|semitones' -> buf (a promise)
+    this.pitchedStems = new Map(); // 'id|semitones|...' -> { id, semis, s0, s1, p }, p a promise of their buffers
+    this.grains = new Map();  // 'id|semitones' -> its grains (a promise)
     this.muted = new Map();   // songs with some stems off: 'id|stems' -> { a, b, buf (a promise) }
-    this.ai.on((what, id) => { if (what === 'done') { this.stems.drop(id); this.dropMuted(id); } });
+    this.ai.on((what, id) => { if (what === 'done') { this.stems.drop(id); this.dropPitchedStems(id); this.dropMuted(id); } });
   }
 
   // Split the windows of this voice that use stems. A failed split plays without stems.
   prepareStems(v, buf, onProgress = null) {
-    const regs = stemRegions(v, buf.sampleRate);
-    return Promise.all(regs.map(r => (buf.grains ? this.pitchStems(v, buf, r, onProgress) : this.getBuffer(v.track.id).then(song => this.stems.get(this.ctx, v.track.id, song, r.s0, r.s1, onProgress)))
-      .then(x => ({ ...r, bufs: x.bufs }))
+    const regs = stemRegions(v, buf.sampleRate), id = v.track.id, room = this.ai.has(id) ? Math.round(STEM_ROOM * buf.sampleRate) : 0;
+    const get = async r => {
+      if (buf.grains) return this.pitchStems(v, buf, r, room, onProgress);
+      return this.stems.covering(id, buf, r.s0, r.s1) || this.stems.get(this.ctx, id, await this.getBuffer(id), r.s0 - room, r.s1 + room, onProgress);
+    };
+    return Promise.all(regs.map(r => get(r).then(x => ({ ...r, s0: x.s0, s1: x.s1, bufs: x.bufs }))
       .catch(e => { console.warn('Stem split failed', e); return null; })))
       .then(list => list.filter(Boolean));
   }
@@ -588,9 +614,10 @@ export class Engine {
     if (!blob) throw new Error('its audio isn\'t saved here');
     return this.decodeBlob(blob);
   }
-  // Let go of every song but these. What is playing goes on.
+  // Let go of every song but these, and of every copy at another speed. What is playing goes on.
   free(keep = []) {
-    const ids = new Set([...this.cache.keys(), ...[...this.pitched.keys(), ...this.muted.keys()].map(k => k.split('|')[0]), ...[...this.stems.cache.keys()].map(k => k.split('|')[1])]);
+    dropCopies(() => true);
+    const ids = new Set([...this.cache.keys(), ...[...this.pitched.keys(), ...this.muted.keys()].map(k => k.split('|')[0]), ...[...this.pitchedStems.values()].map(x => x.id), ...[...this.stems.cache.keys()].map(k => k.split('|')[1])]);
     for (const id of ids) if (!keep.includes(id)) { this.forget(id); this.stems.drop(id); }
   }
 
@@ -598,7 +625,8 @@ export class Engine {
     while (this.cache.size > CACHE_SIZE) this.cache.delete(this.cache.keys().next().value);
   }
 
-  forget(id) { this.cache.delete(id); for (const k of [...this.pitched.keys()]) if (k.startsWith(id + '|')) this.pitched.delete(k); this.dropMuted(id); }
+  forget(id) { this.cache.delete(id); dropCopies(e => e.id === id); for (const k of [...this.pitched.keys()]) if (k.startsWith(id + '|')) this.pitched.delete(k); this.dropPitchedStems(id); this.dropMuted(id); }
+  dropPitchedStems(id) { for (const [k, x] of [...this.pitchedStems]) if (x.id === id) this.pitchedStems.delete(k); }
   // Also what was made from them at another pitch.
   dropMuted(id) {
     for (const k of [...this.muted.keys()]) if (k.startsWith(id + '|')) this.muted.delete(k);
@@ -611,11 +639,10 @@ export class Engine {
     const name = `${buf.seamKey ?? id}|p${semis}`, was = this.pitched.get(name);
     this.pitched.delete(name);
     const p = was || (async () => {
-      const sr = buf.sampleRate, n = buf.length, L = buf.getChannelData(0), mono = new Float32Array(n);
-      const R = buf.numberOfChannels > 1 ? buf.getChannelData(1) : L;
-      for (let i = 0; i < n; i++) mono[i] = L[i] + R[i];
-      const grains = await this.findGrains(mono, sr, semis), out = this.ctx.createBuffer(buf.numberOfChannels, n, sr);
-      for (let c = 0; c < buf.numberOfChannels; c++) await soft(pitchSteps(buf.getChannelData(c), 0, sr, grains, out.getChannelData(c)), () => true);
+      const sr = buf.sampleRate, n = buf.length, out = this.ctx.createBuffer(buf.numberOfChannels, n, sr);
+      const grains = await this.grainsOf(buf, id, semis);
+      const chans = Array.from({ length: buf.numberOfChannels }, (_, c) => this.playGrains(buf.getChannelData(c), 0, sr, grains, n));
+      (await Promise.all(chans)).forEach((y, c) => out.copyToChannel(y, c));
       return Object.assign(out, { grains, seamKey: name });
     })();
     if (!was) p.catch(() => { if (this.pitched.get(name) === p) this.pitched.delete(name); });
@@ -623,26 +650,67 @@ export class Engine {
     while (this.pitched.size > PITCHED_SIZE) this.pitched.delete(this.pitched.keys().next().value);
     return p;
   }
-  // In a worker, or here if there is none.
-  findGrains(mono, sr, semis) {
-    return new Promise((resolve, reject) => {
-      const here = () => { try { resolve(pitchGrains(mono, sr, semis)); } catch (e) { reject(e); } };
-      let w;
-      try { w = new Worker(new URL('./pitch-worker.js', import.meta.url), { type: 'module' }); } catch (e) { here(); return; }
-      w.onmessage = ({ data }) => { w.terminate(); if (data.error) here(); else resolve(data.grains); };
-      w.onerror = () => { w.terminate(); here(); };
-      w.postMessage({ mono, sr, semis });
-    });
+  // A song has one set of grains for each pitch, with or without some of its stems.
+  grainsOf(buf, id, semis) {
+    const key = `${id}|${semis}`, was = this.grains.get(key);
+    this.grains.delete(key);
+    const g = was || (async () => {
+      const song = buf.seamKey ? await this.getBuffer(id) : buf, sr = song.sampleRate, n = song.length, L = song.getChannelData(0), mono = new Float32Array(n);
+      const R = song.numberOfChannels > 1 ? song.getChannelData(1) : L;
+      for (let i = 0; i < n; i++) mono[i] = L[i] + R[i];
+      return (await this.pitchJob({ mono, sr, semis }))?.grains ?? pitchGrains(mono, sr, semis);
+    })();
+    if (!was) g.catch(() => { if (this.grains.get(key) === g) this.grains.delete(key); });
+    this.grains.set(key, g);
+    while (this.grains.size > GRAINS_SIZE) this.grains.delete(this.grains.keys().next().value);
+    return g;
   }
-  // The stems of region r at the pitch of buf. A little more of each is read, for the grains at the edges.
-  async pitchStems(v, buf, r, onProgress) {
-    const sr = buf.sampleRate, more = Math.round(0.1 * sr), n = Math.min(buf.length, r.s1) - r.s0, bufs = {};
-    const wide = await this.stems.get(this.ctx, v.track.id, await this.getBuffer(v.track.id), r.s0 - more, r.s1 + more, onProgress);
-    for (const k of STEMS) {
-      const b = bufs[k] = this.ctx.createBuffer(2, n, sr);
-      for (let c = 0; c < 2; c++) await soft(pitchSteps(wide.bufs[k].getChannelData(c), wide.s0, sr, buf.grains, b.getChannelData(c), r.s0), () => true);
-    }
-    return { bufs };
+  // Output samples [s0, s0 + n) of one channel read with those grains. x starts at song sample x0.
+  async playGrains(x, x0, sr, grains, n, s0 = 0) {
+    const done = await this.pitchJob({ x, x0, sr, grains, n, s0 });
+    if (done) return done.y;
+    const y = new Float32Array(n);
+    await soft(pitchSteps(x, x0, sr, grains, y, s0), () => true);
+    return y;
+  }
+  // In a worker, a few at a time. Null if there is none: then it's done here.
+  async pitchJob(msg) {
+    const L = this.lanes ||= { free: PHONE ? 1 : 4, wait: [] };
+    if (L.free) L.free--; else await new Promise(f => L.wait.push(f));
+    let w = null;
+    try {
+      return await new Promise(done => {
+        w = new Worker(new URL('./pitch-worker.js', import.meta.url), { type: 'module' });
+        w.onmessage = ({ data }) => done(data.error ? null : data);
+        w.onerror = () => done(null);
+        w.postMessage(msg);
+      });
+    } catch (e) { return null; }
+    finally { w?.terminate(); const next = L.wait.shift(); if (next) next(); else L.free++; }
+  }
+  // The stems of region r at the pitch of buf, with `room` samples to spare either side. A little more of
+  // each is read, for the grains at the edges.
+  pitchStems(v, buf, r, room, onProgress) {
+    const id = v.track.id, sr = buf.sampleRate, s1 = Math.min(buf.length, r.s1), P = this.pitchedStems;
+    for (const [k, x] of P) if (x.id === id && x.semis === v.semis && x.s0 <= r.s0 && x.s1 >= s1) { P.delete(k); P.set(k, x); return x.p; }
+    const a = Math.max(0, r.s0 - room), b = Math.min(buf.length, s1 + room), key = `${id}|${v.semis}|${a}|${b}`, more = Math.round(0.1 * sr);
+    const p = (async () => {
+      const song = await this.getBuffer(id), had = this.stems.has(id, song, a - more, b + more);
+      const wide = await this.stems.get(this.ctx, id, song, a - more, b + more, onProgress), bufs = {};
+      if (!had) this.stems.release(id, song, a - more, b + more);   // only these copies are played
+      await Promise.all(STEMS.map(async k => {
+        const y = bufs[k] = this.ctx.createBuffer(2, b - a, sr);
+        const chans = await Promise.all([0, 1].map(c => this.playGrains(wide.bufs[k].getChannelData(c), wide.s0, sr, buf.grains, b - a, a)));
+        chans.forEach((x, c) => y.copyToChannel(x, c));
+      }));
+      return { s0: a, s1: b, bufs };
+    })();
+    p.catch(() => P.delete(key));
+    P.set(key, { id, semis: v.semis, s0: a, s1: b, p });
+    const size = x => (x.s1 - x.s0) * 32;
+    let held = [...P.values()].reduce((n, x) => n + size(x), 0);
+    for (const [k, x] of [...P].slice(0, -2)) { if (held <= PITCHED_STEMS) break; P.delete(k); held -= size(x); }
+    return p;
   }
 
   // What voice v plays from: its song, at the pitch it is set to.
@@ -651,14 +719,15 @@ export class Engine {
     if (!v.semis) return buf;
     return this.shiftPitch(buf, v.track.id, v.semis).catch(e => { console.warn('could not change the pitch of', v.track.name, e); return buf; });
   }
-  // Its song, or with stems off on its deck, the song without them. Only the
-  // part this mix plays is made. If that fails, the whole song plays.
+  // Its song, or with stems off on its deck, the song without them. With the
+  // quick split, only the part this mix plays is made. If that fails, the whole song plays.
   async songBuffer(v) {
     const buf = await this.getBuffer(v.track.id), off = offStems(v);
     if (!off.length) return buf;
     const id = v.track.id, name = `${id}|${off.join()}`, was = this.muted.get(name), sr = buf.sampleRate;
     const last = Math.max(posAt(v, v.end), v.out ? posAt(v, v.out.start) + v.out.dur * rateAt(v, v.out.start) : 0);
     let a = Math.max(0, Math.floor((posAt(v, v.Ts) - 2) * sr)), b = Math.min(buf.length, Math.ceil((last + 2) * sr));
+    if (this.ai.has(id)) { a = 0; b = buf.length; }        // quick with AI stems, and then moving a window changes nothing
     if (was && was.a <= a && was.b >= b) { this.muted.delete(name); this.muted.set(name, was); }
     else {
       if (was) { a = Math.min(a, was.a); b = Math.max(b, was.b); }
@@ -688,30 +757,38 @@ export class Engine {
   get playing() { return !!this.session; }
 
   // voices from buildTimeline; play mix time [from, until).
-  async play(voices, { from = 0, until = null, onEnd = null, tag = null, onStatus = null } = {}) {
-    this.stop();
+  // hold: what is playing goes on until the new place is ready, instead of a silence.
+  async play(voices, { from = 0, until = null, onEnd = null, tag = null, onStatus = null, hold = false } = {}) {
+    if (!hold) this.stop();
     await this.resume();
     const token = {};
     this.pending = token;
-    const prep = await this.prepare(voices, from, onStatus, () => this.pending === token);
+    let prep;
+    this.holding = hold ? token : null;
+    try { prep = await this.prepare(voices, from, onStatus, () => this.pending === token); }
+    catch (e) { if (this.pending === token) this.stop(); throw e; }
     if (this.pending !== token) return false;
+    if (hold) this.stop();
+    this.holding = null;
     this.startSession(voices, prep, { from, until, onEnd, tag });
     return true;
   }
 
   // Pre-load (and pre-stretch, and split stems for) everything that starts in the next 20 s.
   async prepare(voices, from, onStatus = null, alive = () => true) {
+    const mine = ++turn, ai = v => this.ai.has(v.track.id);
     const first = voices.filter(v => v.end > from && v.Ts < from + 20);
     const muting = first.some(v => offStems(v).length);
-    if (muting) onStatus?.('stems'); else if (first.some(v => v.semis)) onStatus?.('pitch');
+    const what = vs => (vs.every(ai) ? 'load' : 'stems');        // AI stems are only read; the others are split now
+    if (muting) onStatus?.(what(first.filter(v => offStems(v).length))); else if (first.some(v => v.semis)) onStatus?.('pitch');
     const bufs = await Promise.all(first.map(v => this.voiceBuffer(v)));
     if (!muting) onStatus?.(null);
-    const needStems = muting || first.some((v, i) => stemRegions(v, bufs[i].sampleRate).length);
-    if (needStems) onStatus?.('stems');
+    const using = first.filter((v, i) => stemRegions(v, bufs[i].sampleRate).length), needStems = muting || using.length > 0;
+    if (using.length) onStatus?.(what(using));
     const stemSets = await Promise.all(first.map((v, i) => this.prepareStems(v, bufs[i])));
     if (needStems) onStatus?.(null);
     for (let i = 0; i < first.length && alive(); i++) await stretchAhead(this.ctx, bufs[i], first[i], alive);
-    return { first, stemSets, bufs };
+    return { first, stemSets, bufs, turn: mine };
   }
 
   // at: the context time mix time `from` plays at (default: right away).
@@ -720,7 +797,7 @@ export class Engine {
     const bus = ctx.createGain();
     bus.connect(this.master);
     const sess = {
-      voices, s: from, t0: at ?? ctx.currentTime + 0.12, until, onEnd, tag, bus,
+      voices, s: from, t0: at ?? ctx.currentTime + 0.12, until, onEnd, tag, bus, turn: prep.turn,
       started: new Set(), loading: new Set(), nodes: [],
       stemsFor: new Map(prep.first.map((v, i) => [v, prep.stemSets[i]])),
     };
@@ -962,6 +1039,12 @@ export class Engine {
     }, 150);
   }
 
+  // Everything due soon is made: let go of copies from before this playback, and of songs that are over.
+  tidy(sess) {
+    const now = this.now(), due = new Set(sess.voices.filter(v => v.end > now).map(v => v.track.id));
+    dropCopies(e => e.turn < sess.turn || !due.has(e.id));
+  }
+
   tick() {
     const sess = this.session;
     if (!sess || sess.loop || sess.ride) return;   // a live loop holds the mix where it is; a ride plays by itself
@@ -969,6 +1052,7 @@ export class Engine {
     const tail = v => Math.max(v.out?.fx ? 2 : 0, v.out?.curves.rev.a.some(p => p.v > 0) ? v.out.rev.tail : 0);
     const endAll = sess.until ?? Math.max(...sess.voices.map(v => v.end + tail(v))) + 1;
     if (now >= endAll) {
+      if (this.holding && this.holding === this.pending) return;   // over, but another place is about to play
       const cb = sess.onEnd;
       this.stop();
       if (cb) cb();
@@ -989,6 +1073,7 @@ export class Engine {
           const stopT = sess.until != null ? Math.min(v.end, sess.until) : v.end;
           const toCtx = t => sess.t0 + (t - sess.s);
           sess.nodes.push(...scheduleVoice(this.ctx, sess.bus, v, buf, { toCtx, startT, stopT, stems }));
+          if (!sess.loading.size) this.tidy(sess);
         }).catch(err => {
           console.error(err);
           sess.loading.delete(v); sess.started.add(v);

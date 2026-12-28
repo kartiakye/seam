@@ -1,4 +1,5 @@
 import * as db from './db.js';
+import { pairKey, endsOf, keysOf, changeList, thereAndBack, jump, removable, windowsIn, silentIn } from './windows.js';
 import { Engine } from './engine.js';
 import { analyze, detectKey, regrid, ANALYSIS_VERSION } from './analysis.js';
 import { Editor } from './editor.js';
@@ -73,7 +74,7 @@ const drumBeats = new DrumBeats(engine, (T, beat) => {
     T.gridConfidence = beat.conf;
     refreshAutos(T.id);
     pulseSongs();
-    if (S.draft && !S.draft.dirty && S.draft.k.split('>').includes(T.id) && S.mix.trans[S.draft.k]) S.draft.tr = cloneTr(S.mix.trans[S.draft.k]);
+    if (S.draft && !S.draft.dirty && endsOf(S.draft.k).includes(T.id) && S.mix.trans[S.draft.k]) S.draft.tr = cloneTr(S.mix.trans[S.draft.k]);
     if (S.draft) { renderEditor(); editor.fit(); }
   }
   saveTrack(T); renderLibrary(); renderStrip();
@@ -123,7 +124,7 @@ async function retime() {
   const v = now != null && play.voices.filter(x => !x.layer && x.Ts <= now && now < x.end).pop();
   if (!v) return;
   if (engine.looping && !engine.looping.planned) { S.tempoLate = true; toast('You\'ll hear that once you leave the loop.'); return; }
-  const vs = fullTimeline(), to = vs.find(x => !x.layer && x.track.id === v.track.id);
+  const vs = fullTimeline(), at = vs[play.voices.indexOf(v)], to = at?.track.id === v.track.id ? at : vs.find(x => !x.layer && x.track.id === v.track.id);
   if (!to) return;
   if (Math.abs(rhoOf(v.track) - (v.rho ?? 1)) > 1e-6) engine.ride(v.track.id, rhoOf(v.track));   // heard at once
   try {
@@ -252,7 +253,8 @@ async function pulseSongs() {
 }
 
 // ---------- transitions ----------
-const pairKey = (a, b) => `${a}>${b}`;
+// The key of transition i of the open mix.
+const keyOf = i => keysOf(S.mix.trackIds)[i];
 
 // The picker (picker.js) makes and scores the options for a pair; taste learns from what you save.
 const taste = new Taste(judge, FEATURES.length, (() => { try { return localStorage; } catch (e) { return null; } })());
@@ -267,10 +269,9 @@ const autoFor = (A, B, before = null) => choicesFor(A, B, before)[0]?.tr || auto
 // or Beat sync change.
 let offered = { key: '', list: [] };
 function offers() {
-  const { A, B } = editor, key = [S.draft.k, syncOn(), A.bpm, B.bpm, A.firstBeat, B.firstBeat, semisOf(A), semisOf(B), !!levels(A), !!levels(B)].join('|');
+  const { A, B } = editor, key = [S.draft.k, editor.from, syncOn(), A.bpm, B.bpm, A.firstBeat, B.firstBeat, semisOf(A), semisOf(B), !!levels(A), !!levels(B)].join('|');
   if (offered.key !== key) {
-    const ids = S.mix.trackIds, i = S.sel;
-    offered = { key, list: choicesFor(A, B, i ? S.mix.trans[pairKey(ids[i - 1], ids[i])] : null) };
+    offered = { key, list: A === B ? [] : choicesFor(A, B, S.sel ? S.mix.trans[keyOf(S.sel - 1)] : null).filter(o => o.tr.aOut >= editor.from) };
   }
   return offered.list;
 }
@@ -287,8 +288,8 @@ async function learnOldSaves() {
   try { if (localStorage.getItem('seam.picks.old')) return; localStorage.setItem('seam.picks.old', '1'); } catch (e) { return; }
   const n = taste.count;
   for (const m of S.mixes) for (const [k, tr] of Object.entries(m.trans)) {
-    const [A, B] = k.split('>').map(id => S.tracks.get(id));
-    if (tr.auto || tr.dj || !A || !B || taste.has(k)) continue;
+    const [A, B] = endsOf(k).map(id => S.tracks.get(id));
+    if (tr.auto || tr.dj || !A || !B || A === B || taste.has(k)) continue;
     for (const T of [A, B]) if (!levels(T) && engine.ai.has(T.id)) try { await engine.ai.peaks(T.id); } catch (e) { /* it guesses the voice instead */ }
     learnFrom(A, B, tr, k, choicesFor(A, B), true);
     await new Promise(r => setTimeout(r, 0));
@@ -306,8 +307,8 @@ function transitionAt(i) {
   const ids = S.mix.trackIds;
   const A = S.tracks.get(ids[i]), B = S.tracks.get(ids[i + 1]);
   if (!A || !B) return null;
-  const k = pairKey(ids[i], ids[i + 1]);
-  if (!S.mix.trans[k]) { S.mix.trans[k] = autoFor(A, B, i ? S.mix.trans[pairKey(ids[i - 1], ids[i])] : null); saveMix(); }
+  const k = keyOf(i);
+  if (!S.mix.trans[k]) { S.mix.trans[k] = A === B ? jump(A, A.duration / 3, 2 * A.duration / 3) : autoFor(A, B, i ? S.mix.trans[keyOf(i - 1)] : null); saveMix(); }
   return { A, B, tr: S.mix.trans[k], k };
 }
 
@@ -338,7 +339,7 @@ function refreshAutos(trackId) {
   for (const m of S.mixes) {
     let changed = false;
     for (const [k, tr] of Object.entries(m.trans)) {
-      const [a, b] = k.split('>');
+      const [a, b] = endsOf(k);
       if (!tr.auto || (a !== trackId && b !== trackId)) continue;
       const A = S.tracks.get(a), B = S.tracks.get(b);
       if (A && B) { m.trans[k] = autoFor(A, B); changed = true; }
@@ -720,11 +721,11 @@ $('#importMix').addEventListener('change', async e => {
     if (data.pitch) m.pitch = Object.fromEntries(Object.entries(data.pitch).filter(([id]) => idMap[id]).map(([id, n]) => [idMap[id], n]));
     let bad = 0;
     for (const [k, tr0] of Object.entries(data.trans || {})) {
-      const [a, b] = k.split('>');
+      const [a, b] = endsOf(k);
       if (!idMap[a] || !idMap[b]) continue;
       const tr = migrateTransition(tr0);
       if (validateTransition(tr).length) { bad++; continue; } // invalid ones fall back to Auto
-      m.trans[pairKey(idMap[a], idMap[b])] = tr;
+      m.trans[pairKey(idMap[a], idMap[b]) + (/#\d+$/.exec(k)?.[0] || '')] = tr;
     }
     await db.put('mixes', m);
     S.draft = null;
@@ -749,7 +750,9 @@ function renderStrip() {
   document.body.classList.toggle('nosongs', !ids.length);
   const on = S.mix.mixOn !== false;
   $('#mixState').textContent = !ids.length ? '' : on ? `${ids.length} songs` : `${ids.length} songs · Mix is off, songs play back to back`;
-  $('#reorderBtn').disabled = ids.length < 3;
+  const twice = new Set(ids).size < ids.length;
+  $('#reorderBtn').disabled = ids.length < 3 || twice;
+  if (twice) $('#reorderBtn').title = 'A song comes back in this playlist, so its order is yours to change.'; else $('#reorderBtn').title = REORDER;
   $('#undoReorder').hidden = !S.reorderUndo;
   $('#buildOn').checked = S.mix.build !== false;
   $('#ideasBtn').hidden = !S.cat;
@@ -765,7 +768,7 @@ function renderStrip() {
     if (!T) return;
     const cls = S.sel != null && (i === S.sel || i === S.sel + 1) ? `sel k${i % 2}` : '';
     html += `<div class="card ${cls}" data-i="${i}">
-      <span class="n" title="${esc(T.name)}">${i + 1}. ${esc(T.name)}</span>
+      <span class="n" title="${esc(T.name)}">${i + 1}. ${ids.indexOf(id) < i ? '<i title="This song comes back here">↩</i> ' : ''}${esc(T.name)}</span>
       <span class="m">${tempoBtn(T)}${gridWarn(T)} · ${keyBadge(T, true)} · <button class="energy ${T.energySet ? 'chg' : ''}" data-act="energy" title="${T.energySet ? 'Energy, as you set it' : "Energy, 1 calm to 10 full on: Seam's estimate from the drums, tempo and loudness"}. Click to change it.">⚡${energy10(T)}</button> ${layersOf().some(l => l.host === id) ? ' · <span class="on3" title="Something plays on top of this song">3</span>' : ''}</span>
       <span class="acts"><button data-act="left" ${i === 0 ? 'disabled' : ''} title="Move earlier">◀</button><button data-act="right" ${i === ids.length - 1 ? 'disabled' : ''} title="Move later">▶</button><button data-act="rm" title="Remove from playlist">✕</button></span>
     </div>`;
@@ -774,7 +777,7 @@ function renderStrip() {
       let label = '';
       if (t) {
         const tm = transitionTiming(t.A, t.B, t.tr, undefined, syncOn());
-        label = `${tm.sync ? '⇄ ' : ''}${t.tr.auto ? 'Auto' : 'Custom'} · ${!tm.secs ? `${tm.D.toFixed(1)} s` : hasGap(t.tr) ? gapName(t.tr) : `${tm.D.toFixed(1)} s fade`}`;
+        label = t.A === t.B ? `Jump · ${tm.D < 1.5 ? 'cut' : `${tm.D.toFixed(1)} s`}` : `${tm.sync ? '⇄ ' : ''}${t.tr.auto ? 'Auto' : 'Custom'} · ${!tm.secs ? `${tm.D.toFixed(1)} s` : hasGap(t.tr) ? gapName(t.tr) : `${tm.D.toFixed(1)} s fade`}`;
       }
       html += `<button class="chip ${i === S.sel ? 'on' : ''} ${on ? '' : 'off'} " data-sel="${i}" title="Edit this transition">${esc(label)}</button>`;
     }
@@ -798,7 +801,7 @@ function setTempo(T, r) {
   if (now === was) return;
   const drafts = S.draft ? [S.draft.tr, ...editor.undo.map(u => u.tr)].map(tr => [S.draft.k, tr]) : [];
   for (const [k, tr] of [...Object.entries(S.mix.trans), ...drafts]) {
-    const [a, b] = k.split('>');
+    const [a, b] = endsOf(k);
     if (a === T.id) keepPlace(tr, 'a', was, now, rhoOf(S.tracks.get(b)));
     if (b === T.id) keepPlace(tr, 'b', was, now);
   }
@@ -888,11 +891,14 @@ $('#strip').addEventListener('click', async e => {
     return;
   }
   if (!(await confirmDiscard())) return;
-  const i = +card.dataset.i, ids = S.mix.trackIds;
+  const i = +card.dataset.i, gone = S.mix.trackIds[i];
   stopAll();
-  if (act === 'left') [ids[i - 1], ids[i]] = [ids[i], ids[i - 1]];
-  if (act === 'right') [ids[i + 1], ids[i]] = [ids[i], ids[i + 1]];
-  if (act === 'rm') { const [gone] = ids.splice(i, 1); if (!ids.includes(gone)) S.mix.deck3 = layersOf().filter(l => l.host !== gone); }
+  changeList(S.mix, l => {
+    if (act === 'left') [l[i - 1], l[i]] = [l[i], l[i - 1]];
+    if (act === 'right') [l[i + 1], l[i]] = [l[i], l[i + 1]];
+    if (act === 'rm') l.splice(i, 1);
+  });
+  if (act === 'rm') { if (!S.mix.trackIds.includes(gone)) S.mix.deck3 = layersOf().filter(l => l.host !== gone); }
   S.reorderUndo = null;
   closeEditor(true);
   saveMix(); renderStrip(); renderEditor();
@@ -979,7 +985,7 @@ $('#ideas').addEventListener('click', async e => {
   const own = e.target.closest('[data-own]')?.dataset.own;
   if (!own || !(await confirmDiscard())) return;
   stopAll();
-  S.mix.trackIds.splice(S.ideas.at + 1, 0, own);
+  changeList(S.mix, l => l.splice(S.ideas.at + 1, 0, { id: own }));
   S.reorderUndo = null;
   S.ideas.at++;
   closeEditor(true);
@@ -996,6 +1002,13 @@ const editor = new Editor($('#editor'), {
   onTempoDone: () => tempoChanged(),
   onStem: (T, k) => toggleStem(T, k),
   onPitch: (T, n) => setPitch(T, n),
+  // This mix's windows in a song, for the whole-song waveforms.
+  windows: () => {
+    if (S.mix.mixOn === false || S.mix.trackIds.length < 3) return null;
+    const vs = S.play?.kind === 'mix' && editor.live ? S.play.voices : fullTimeline(), open = editor.live ? vs.indexOf(editor.live.vA) : S.sel;
+    return T => ({ open, list: windowsIn(vs, T.id), off: S.mix.trackIds.filter(id => id === T.id).length > 1 ? silentIn(vs, T) : null });
+  },
+  onWindow: i => openEditor(i),
   onTempoBox: (T, at) => openTempo(S.mix.trackIds.indexOf(T.id), at),
   getStemPeaks: id => engine.ai.peaks(id),
   library: () => [...S.tracks.values()].sort((a, b) => a.name.localeCompare(b.name)),
@@ -1034,6 +1047,48 @@ async function openEditor(i) {
   if (chip) strip.scrollLeft += chip.getBoundingClientRect().left + chip.offsetWidth / 2 - strip.getBoundingClientRect().left - strip.clientWidth / 2;
 }
 
+// ---------- more windows, and jumps ----------
+const REORDER = $('#reorderBtn').title;
+function renderWindowMenu() {
+  const { A, B } = editor, el = $('#winMenu .menu-pop'), one = A === B, x = n => esc(n.length > 24 ? n.slice(0, 22).trim() + '…' : n);
+  el.innerHTML = `${one ? '' : `<button data-win="back"><b>Another window</b><span>Back to ${x(A.name)}, then into ${x(B.name)} again</span></button>`}
+    <button data-win="jumpA"><b>Jump inside ${x(A.name)}</b><span>Cut from one part of it to another, on the beat</span></button>
+    ${one ? '' : `<button data-win="jumpB"><b>Jump inside ${x(B.name)}</b><span>Cut from one part of it to another, on the beat</span></button>`}
+    ${removable(S.mix.trackIds, S.sel) ? `<hr><button data-win="rm" class="danger-t"><b>Remove this ${one ? 'jump' : 'window'}</b></button>` : ''}`;
+}
+$('#winMenu').addEventListener('click', async e => {
+  const act = e.target.closest('[data-win]')?.dataset.win, i = S.sel;
+  if (!act || !S.draft) return;
+  $('#winMenu').open = false;
+  const { A, B } = editor, tr = S.draft.tr, ids = S.mix.trackIds, tm = editor.timing;
+  if (act === 'rm' && !(await ask({ title: `Remove this ${A === B ? 'jump' : 'window'}?`, body: 'Its settings go with it. The songs and your other windows stay.', ok: 'Remove' }))) return;
+  const [at, n] = (act === 'rm' && removable(ids, i)) || [];
+  let add = null;
+  if (act === 'back') { add = thereAndBack(A, B, tr, syncOn()); if (add.why) { toast(`${add.why}.`); return; } }
+  if (S.draft.dirty && act !== 'rm' && !saveDraft()) return;
+  S.draft.dirty = false;
+  stopAll();
+  let open = i;
+  changeList(S.mix, l => {
+    if (act === 'rm') { l.splice(at, n); open = Math.max(0, Math.min(at, l.length - 2)); }
+    else if (act === 'back') { l.splice(i + 1, 0, { id: B.id, next: A.id, tr: add.back }, { id: A.id, next: B.id, tr: add.again }); open = i + 1; }
+    else if (act === 'jumpA') {                     // from the marker, if it is on this song before it leaves
+      const bar = 240 / A.bpm, end = tr.aOut - 4 * bar, mark = editor.mark < 0 ? posAt(editor.vA, editor.base + editor.mark) : 0;
+      const from = mark > editor.from + 2 * bar && mark < end ? mark : Math.max(editor.from + 4 * bar, end - 16 * bar);
+      l.splice(i, 0, { ...l[i], tr: jump(A, from, Math.max(from, end)), next: A.id });
+    } else {                                        // 8 bars after it came in, on by 8 bars
+      const bar = 240 / B.bpm, p = tr.bIn + tm.D * tm.r + 8 * bar;
+      l.splice(i + 1, 0, { id: B.id, next: B.id, tr: jump(B, p, p + 8 * bar) }); open = i + 1;
+    }
+  });
+  S.reorderUndo = null;
+  closeEditor(true);
+  saveMix(); renderStrip();
+  if (S.mix.trackIds.length > 1) await openEditor(open);
+  renderEditor(); editor.fit();
+  if (act !== 'rm') toast(act === 'back' ? 'Two windows added. Drag them on the waveforms on top.' : 'Jump added. Drag its yellow marks on top to set where the song leaves and where it lands.');
+});
+
 let lastSel = 0; // the transition to show again after the playlist changed
 function closeEditor(force = false) {
   if (!force && S.draft?.dirty) return;
@@ -1047,7 +1102,7 @@ function saveDraft() {
   const errs = validateTransition(S.draft.tr);
   if (errs.length) { toast('Not saved: ' + errs.join(', ')); return false; }
   if (S.draft.tr.dj && S.draft.dirty) delete S.draft.tr.dj; // edited by hand: yours now
-  if (S.draft.dirty && editor.tr) learnFrom(editor.A, editor.B, S.draft.tr, S.draft.k, offers());
+  if (S.draft.dirty && editor.tr && editor.A !== editor.B && !/#/.test(S.draft.k)) learnFrom(editor.A, editor.B, S.draft.tr, S.draft.k, offers());
   S.mix.trans[S.draft.k] = cloneTr(S.draft.tr);
   S.draft.dirty = false;
   saveMix();
@@ -1077,10 +1132,14 @@ function renderEditor() {
     return;
   }
   const { A, B } = transitionAt(S.sel);
-  $('#edSub').textContent = `Song ${S.sel + 1} → ${S.sel + 2}`;
+  $('#edSub').textContent = A === B ? `Jump inside song ${S.sel + 1}` : `Song ${S.sel + 1} → ${S.sel + 2}`;
   $('#edDirty').hidden = !S.draft.dirty;
   $('#edSave').disabled = !S.draft.dirty;
-  editor.set(A, B, S.draft.tr, { keepView: true, deck: S.sel % 2, layers: layersOf(), songs: S.tracks });
+  // A song that came in just before can only leave once its own window is over.
+  const was = S.sel ? transitionAt(S.sel - 1) : null, wt = was && transitionTiming(was.A, was.B, was.tr, undefined, syncOn());
+  const from = was && new Set(ids).size < ids.length ? was.tr.bIn + wt.D * wt.r + 0.5 : 0;
+  editor.set(A, B, S.draft.tr, { keepView: true, deck: S.sel % 2, layers: layersOf(), songs: S.tracks, from });
+  renderWindowMenu();
   renderControls();
 }
 
@@ -1093,6 +1152,7 @@ function renderControls() {
   const plain = beatMatchable(A, B), m = syncOn() && !plain.ok && tr.tempoMatch !== false ? syncMatch(A, B) : plain;
 
   // No preset buttons: Auto, or build it yourself from the ingredients below.
+  $('#presets').hidden = !!removable(S.mix.trackIds, S.sel);   // Auto doesn't know about your other windows
   $('#presets').innerHTML = `<button data-p="auto" class="${tr.auto ? 'on' : ''}" title="Pick position, length and style from both songs' analysis">Auto</button>` +
     `<span class="custom ${!tr.auto ? 'on' : ''}" title="Your own mix: set each ingredient below, drag the window, draw curves">Custom</span>`;
 
@@ -1364,19 +1424,21 @@ async function seekMix(t) {
   else editor.setMark(timeAtPos(editor.vB, posAt(vs[i + 1], t)) - editor.base);
 }
 async function startMix(from = 0, voices = null, shuffled = !voices && $('#shuffleChk').checked) {
+  const hold = S.play?.kind === 'mix' && engine.playing, was = S.play;   // a seek: the music goes on until the new place is ready
   leaveLibPreview();
   voices = voices || (shuffled ? shuffledTimeline() : fullTimeline());
   if (!voices.length) return toast('Add songs to the playlist first.');
   const gone = voices.map(v => v.track).filter(T => S.lost.has(T.id));
   if (gone.length) { stopAll(); return cantPlay({ missing: gone[0].id }, gone); }
-  S.play = { kind: 'mix', voices, shuffled };
+  const play = { kind: 'mix', voices, shuffled };
+  S.play = hold ? Object.assign(was, { next: play }) : play;
   $('#playBtn').textContent = '■ Stop';
-  const play = S.play;
   try {
-    await engine.play(voices, { from, onEnd: () => stopAll(), onStatus: splitStatus });
+    if (!(await engine.play(voices, { from, hold, onEnd: () => stopAll(), onStatus: splitStatus }))) return;
+    S.play = play;
   } catch (e) {
     console.warn(e);
-    if (S.play !== play) return;
+    if (S.play !== play && S.play?.next !== play) return;
     stopAll();
     cantPlay(e, voices.map(v => v.track).filter(T => T.id === e.missing));
   }
@@ -1390,7 +1452,14 @@ function cantPlay(e, songs) {
   document.querySelector(`.song[data-id="${e.missing}"]`)?.scrollIntoView({ block: 'center' });
   toast(`${names.length > 1 ? `${names.length} songs aren't` : `${names[0]} isn't`} fully saved here. Tap Add audio and pick the file again. Your mix stays as it is.`);
 }
-function splitStatus(st) { $('#nowPlaying').textContent = st === 'stems' ? 'Splitting stems…' : st === 'pitch' ? 'Changing the pitch…' : ''; }
+// Says what it is waiting for, if that takes long enough to notice.
+let waitT = null, waiting = '';
+function splitStatus(st) {
+  clearTimeout(waitT);
+  const show = text => { waiting = text; $('#nowPlaying').textContent = text; };
+  if (st) waitT = setTimeout(() => show({ stems: 'Splitting stems…', load: 'Loading stems…', pitch: 'Changing the pitch…' }[st]), 300);
+  else if (waiting) show('');
+}
 let freeT = null;
 function stopAll() {
   engine.stop();
@@ -1400,7 +1469,7 @@ function stopAll() {
   S.play = null;
   if (wasLib) { if (S.lib) S.lib.status = ''; renderLibrary(); }
   $('#playBtn').textContent = '▶ Play';
-  $('#nowPlaying').textContent = '';
+  splitStatus(null); $('#nowPlaying').textContent = '';
   S.loopIn = null; S.layersLate = S.tempoLate = false;
   editor.follow([], null);
   renderLoopBar();
@@ -1439,7 +1508,7 @@ function frame() {
   if ((S.tempoLate || S.layersLate) && (!engine.looping || engine.looping.planned)) { const t = S.tempoLate; S.layersLate = S.tempoLate = false; if (t) retime(); else playLayers(); }
   editor.follow(S.play.voices, now);
   renderLoopBar();
-  $('#nowPlaying').textContent = S.play.voices.filter(v => now >= v.Ts && now < v.end).map(v => v.track.name).join('  ⇄  ');
+  if (!waiting) $('#nowPlaying').textContent = S.play.voices.filter(v => now >= v.Ts && now < v.end).map(v => v.track.name).join('  ⇄  ');
 }
 requestAnimationFrame(frame);
 
@@ -1772,7 +1841,7 @@ async function boot() {
       const t2 = m.trans[k];
       if (t2.dj && t2.dj !== true) { t2.dj = true; changed = true; } // planned by the old AI DJ, not by you: the mark stays, its notes go
       if (t2.auto && t2.pv !== PLACEMENT_V) {
-        const [a, b] = k.split('>'), A = S.tracks.get(a), B = S.tracks.get(b);
+        const [a, b] = endsOf(k), A = S.tracks.get(a), B = S.tracks.get(b);
         if (A && B) { m.trans[k] = autoFor(A, B); changed = true; }
       }
     }

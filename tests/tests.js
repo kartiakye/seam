@@ -1057,6 +1057,28 @@ await test('Memory: the AI models shut down after the last song, a song deleted 
   return { ok: during && after && dropped && regions >= 2 && regions <= 3 && kept === 'b/0', detail: `models off after: ${after}; deleted song dropped: ${dropped}; ${regions} of 8 long regions kept; left after freeing: ${kept}` };
 });
 
+await test('Memory: copies at another tempo go when the window moves, when a song is over and on clean-up, and sound the same made again', async () => {
+  const { Engine, copiesHeld } = await import('../js/engine.js');
+  const sr = 44100, dur = 40, e = new Engine(), song = f => { const b = new AudioBuffer({ length: sr * dur, numberOfChannels: 2, sampleRate: sr }); for (let c = 0; c < 2; c++) { const x = b.getChannelData(c); for (let i = 0; i < x.length; i++) x[i] = 0.2 * Math.sin(2 * Math.PI * f * i / sr); } return b; };
+  const bufs = { ma: song(220), mb: song(330) }, T = id => ({ id, name: id, bpm: 120, firstBeat: 0, gridConfidence: 1, duration: dur, playBpm: 126, tempo: 126, key: { camelot: '8A' } });
+  e.ensure(); e.setMaster(0); e.master.gain.value = 0;
+  for (const id of ['ma', 'mb']) { e.cacheBuffer(id, bufs[id]); e.ai.done.add(id); }
+  e.ai.region = async (id, s0, s1) => Object.fromEntries(['drums', 'bass', 'vocals'].map(k => [k, { L: new Float32Array(s1 - s0), R: new Float32Array(s1 - s0) }]));
+  const flat = v => ({ t: 0, v }), swap = { a: [flat(1), { t: 1, v: 0 }], b: [flat(0), { t: 1, v: 1 }] };
+  const plan = aOut => { const vs = buildTimeline([T('ma'), T('mb')], [{ v: 2, pv: 2, auto: false, aOut, bIn: 2, bars: 4, tempoMatch: true, styles: { volume: 'overlap', eq: 'none', filter: 'none', effect: 'none', loop: 'none', stems: 'none' }, curves: { sDrums: swap } }]); for (const v of vs) v.rho = 1.05; return vs; };
+  const settle = async () => { for (let i = 0; i < 100 && (!e.session?.started.size || e.session.loading.size); i++) await new Promise(r => setTimeout(r, 30)); await new Promise(r => setTimeout(r, 50)); };
+  e.free(['ma', 'mb']);
+  const held = [];
+  for (const aOut of [10, 11, 12, 13, 14]) { await e.play(plan(aOut), { from: 5 }); await settle(); held.push(copiesHeld().bytes / 1e6); }
+  const steady = Math.max(...held) < held[0] * 1.3 && held[0] > 1;
+  const id0 = e.session.voices[0].track.id; e.session.voices.forEach(v => { if (v.track.id === id0) v.end = 0; }); const both = copiesHeld().n; e.tidy(e.session); const one = copiesHeld().n;
+  e.stop(); e.free(['ma', 'mb']); const left = copiesHeld().n;
+  const vs = plan(12), hear = async () => (await renderOffline(vs, new Map([['ma', bufs.ma], ['mb', bufs.mb]]), { from: 8, dur: 10, sampleRate: sr })).getChannelData(0), x = await hear(); e.free(); const y = await hear();
+  let diff = 0; for (let i = 0; i < x.length; i++) diff = Math.max(diff, Math.abs(x[i] - y[i]));
+  e.free(); e.ctx.close();
+  return { ok: steady && one > 0 && one < both && left === 0 && diff < 1e-6, detail: `after each of five windows: ${held.map(h => h.toFixed(0)).join(', ')} MB; ${both} copies, ${one} once the first song is over, ${left} after clean-up; made again, off by ${diff.toExponential(0)}` };
+});
+
 // A stand-in for the ideas server. (Its matching is tested in the recommender: ideas-server/test.py.)
 async function withServer(answer, fn) {
   const real = window.fetch, asked = [];
@@ -1257,6 +1279,90 @@ await test('Low to high: the set never steps down in energy, and near-equal song
   const o = lowToHigh(list, energyOf), lv = o.map(t => energyLevel(energyOf(t)));
   const mine = energyLevel(energyOf({ ...list[0], energySet: 3 }, 1.2));
   return { ok: mine === 3 && o.map(t => t.id).join() === 'ballad,groove,mid1,mid2,party' && lv.every((x, i) => !i || x >= lv[i - 1]) && list[0].id === 'party', detail: o.map((t, i) => `${t.id} ${lv[i]}`).join(' → ') };
+});
+
+// ---------- several windows, jumps and seeking ----------
+await test('Windows: back to a song and jumps inside one keep every other transition, in order, and can be taken out again', async () => {
+  const W = await import('../js/windows.js'), T = (id, dur = 240) => ({ id, name: id, bpm: 120, firstBeat: 0.1, gridConfidence: 1, duration: dur }), A = T('A'), B = T('B'), C = T('C');
+  const t = (aOut, bIn) => ({ v: 2, pv: 2, auto: false, aOut, bIn, bars: 4, tempoMatch: true, styles: { ...PRESETS[0].styles }, curves: {} });
+  const m = { trackIds: ['A', 'B', 'C'], trans: { 'A>B': t(64.1, 16.1), 'B>C': t(200.1, 0.1) } }, first = m.trans['A>B'], last = m.trans['B>C'];
+  const add = W.thereAndBack(A, B, first), errs = [add.back, add.again].flatMap(validateTransition);
+  W.changeList(m, l => l.splice(1, 0, { id: 'B', next: 'A', tr: add.back }, { id: 'A', next: 'B', tr: add.again }));
+  const keys = W.keysOf(m.trackIds), kept = m.trackIds.join('') === 'ABABC' && keys.join() === 'A>B,B>A,A>B#2,B>C' && m.trans['A>B'] === first && m.trans['A>B#2'] === add.again && m.trans['B>C'] === last;
+  const by = { A, B, C }, line = () => buildTimeline(m.trackIds.map(id => by[id]), W.keysOf(m.trackIds).map(k => m.trans[k])), vs = line();
+  // each time a song comes back, it carries on from where it was left, and leaves after its own window is over
+  const on = Math.abs(vs[2].p0 - posAt(vs[0], vs[0].end)) < 0.02 && Math.abs(vs[3].p0 - posAt(vs[1], vs[1].end)) < 0.02 && vs.slice(1).every((v, i) => !v.out || v.out.start > v.in.start + v.in.dur - 1e-6);
+  const seen = W.windowsIn(vs, 'A').map(w => w.i + w.side).join() === '0a,1b,2a' && W.windowsIn(vs, 'B').map(w => w.i + w.side).join() === '0b,1a,2b,3a';
+  const J = W.jump(A, 20, 50); errs.push(...validateTransition(J));
+  W.changeList(m, l => l.splice(0, 0, { ...l[0], next: 'A', tr: J }));
+  const off = W.silentIn(line(), A), quiet = off.some(([a, b]) => Math.abs(a - 20.1) < 0.6 && Math.abs(b - 49.6) < 0.6) && m.trackIds.join('') === 'AABABC' && m.trans['A>B'] === first && m.trans['A>B#2'] === add.again;
+  const out = i => { const [at, n] = W.removable(m.trackIds, i); W.changeList(m, l => l.splice(at, n)); };
+  out(0); const a = m.trackIds.join(''); out(1);
+  const back = a === 'ABABC' && m.trackIds.join('') === 'ABC' && m.trans['A>B'] === first && m.trans['B>C'] === last && !Object.keys(m.trans).some(k => k.includes('#')) && W.removable(m.trackIds, 0) === null;
+  const short = !!W.thereAndBack(T('A', 20), B, t(8, 0)).why;
+  return { ok: !errs.length && kept && on && seen && quiet && back && short, detail: JSON.stringify({ errs, kept, on, seen, quiet, back, short }) };
+});
+
+await test('Jump: it lands on the beat, plays the new part from its first moment, and leaves no gap', async () => {
+  const W = await import('../js/windows.js'), sr = SR, dur = 60, bar = 2;   // every bar is a tone of its own
+  const f = b => 200 + 20 * b, b = makeBuf(dur, t => 0.3 * Math.sin(2 * Math.PI * f(Math.floor(t / bar)) * (t % bar)));
+  const T = { id: 'j', name: 'j', bpm: 120, firstBeat: 0, gridConfidence: 1, duration: dur, lufs: TARGET_LUFS }, vs = buildTimeline([T, T], [W.jump(T, 20.3, 40.2)]);
+  const at = vs[0].end, y = (await renderOffline(vs, new Map([['j', b]]), { from: at - 4, dur: 8 })).getChannelData(0);
+  const tone = t => { let best = 0, bp = 0; for (let k = 0; k < 30; k++) { let re = 0, im = 0; for (let i = 0; i < 4410; i++) { const q = 2 * Math.PI * f(k) * i / sr, x = y[Math.round(t * sr) + i]; re += x * Math.cos(q); im += x * Math.sin(q); } const p = Math.hypot(re, im); if (p > bp) { bp = p; best = k; } } return best; };
+  const got = [tone(3.85), tone(4.01), tone(5.8), tone(6.05)];
+  let low = 1; for (let t = 3.9; t < 4.1; t += 0.005) { let m = 0; for (let i = 0; i < 441; i++) m = Math.max(m, Math.abs(y[Math.round(t * sr) + i])); low = Math.min(low, m); }
+  return { ok: Math.abs(posAt(vs[1], at) - 40) < 1e-6 && got.join() === '9,20,20,21' && low > 0.15, detail: `bars heard: ${got.join(', ')} (9, then 20, 20, 21); never quieter than ${low.toFixed(2)} of 0.30` };
+});
+
+await test('Whole-song waveforms: dragging the window moves it by whole bars at the same length, on that song only', async () => {
+  const host = document.getElementById('hidden');
+  host.innerHTML = '<div id="ed"><div class="overs"></div><div id="deck1"></div><div id="deck2"></div><div id="deck3"></div><div class="canvasWrap" style="width:800px"><canvas id="edCanvas"></canvas><canvas id="edOverlay"></canvas></div></div>';
+  let opened = null;
+  for (const s of ['.over', '.oname', '.otime']) host.insertAdjacentHTML('beforeend', `<style>#ed ${s} { ${s === '.over' ? 'display: grid; grid-template-columns: 10px 100px 600px 100px' : 'overflow: hidden'} }</style>`);
+  const T = id => ({ id, name: id, bpm: 120, firstBeat: 0, gridConfidence: 1, duration: 200 }), t = { v: 2, pv: 2, auto: false, aOut: 100, bIn: 20, bars: 8, tempoMatch: true, styles: { ...PRESETS[0].styles }, curves: {} };
+  const ed = new Editor(host.querySelector('#ed'), { onChange() {}, onTrackChange() {}, onWindow: i => { opened = i; }, windows: () => x => ({ open: 0, off: null, list: x.id === 'wa' ? [{ i: 0, side: 'a', s: 100, e: 116 }, { i: 2, side: 'a', s: 150, e: 151 }] : [] }) });
+  ed.set(T('wa'), T('wb'), t);
+  const [a, b] = ed.overs;
+  a.cv.setPointerCapture = b.cv.setPointerCapture = a.grip.setPointerCapture = b.grip.setPointerCapture = () => {};
+  const ev = (el, type, s, extra = {}, r = (el === b.grip ? b : a).cv.getBoundingClientRect()) => el.dispatchEvent(new PointerEvent(type, { clientX: r.left + s / 200 * r.width, clientY: r.top + 5, button: 0, pointerId: 1, bubbles: true, ...extra }));
+  const drag = (el, s, e, extra) => { ev(el, 'pointerdown', s); ev(el, 'pointermove', e, extra); ev(el, 'pointerup', e); };
+  const log = [], now = () => `${+t.aOut.toFixed(2)}/${+t.bIn.toFixed(2)}/${t.bars}`;
+  drag(a.cv, 105, 85.6); log.push(now());            // 19.4 s left: 10 bars
+  drag(b.grip, 28, 37); log.push(now());             // 9 s right: 4 or 5 bars
+  drag(a.cv, 85, 85.7, { altKey: true }); drag(a.cv, 85, 88.3, { altKey: true }); log.push(now());   // freely
+  drag(a.cv, 90, -300); const lo = t.aOut; log.push(now());                                       // stops at the start of the song
+  const undo = ed.undo.length; ev(a.cv, 'pointerdown', lo + 8); ev(a.cv, 'pointerup', lo + 8);        // a click only places the marker
+  const click = ed.undo.length === undo && Math.abs(ed.mark - 8) < 0.6;
+  ev(a.cv, 'pointerdown', 150.5); ev(a.cv, 'pointerup', 150.5);
+  const [x, y, z] = log.map(l => l.split('/').map(Number));
+  const ok = x.join() === '80,20,8' && y[0] === 80 && [28, 30].includes(y[1]) && z[0] > 82 && z[0] < 84.5 && lo >= 4 && lo < 6.1 && click && opened === 2;
+  host.innerHTML = '';
+  return { ok, detail: `${log.join(' → ')}; a click there placed the marker at ${ed.mark.toFixed(1)} s; clicking the other window opened ${opened}` };
+});
+
+await test('Seeking: a pitched song\'s stems are made once, nothing is made again for a small move, and the music plays on meanwhile', async () => {
+  const sr = SR, dur = 60, e = new Engine(), noise = noiseBuf(dur, 0.2, 5);
+  e.ensure(); e.setMaster(0); e.master.gain.value = 0;
+  e.cacheBuffer('sk', noise); e.ai.done.add('sk');
+  let reads = 0, grains = 0, slow = 0;
+  e.ai.region = async (id, s0, s1) => { reads++; if (slow) await new Promise(r => setTimeout(r, slow)); return Object.fromEntries(['drums', 'bass', 'vocals'].map((k, i) => [k, Object.fromEntries(['L', 'R'].map((c, j) => [c, noise.getChannelData(j).slice(s0, s1).map(x => x * [0.5, 0.25, 0.125][i])]))])); };
+  const job = e.pitchJob.bind(e); e.pitchJob = m => { if (m.mono) grains++; return job(m); };
+  const flat = v => ({ t: 0, v }), swap = { a: [flat(1), { t: 1, v: 0 }], b: [flat(0), { t: 1, v: 1 }] };
+  const plan = (aOut, off) => buildTimeline([{ id: 'sk', name: 'sk', bpm: 120, firstBeat: 0, gridConfidence: 1, duration: dur, semis: 2, stems: off }], []).map(v => Object.assign(v, { end: aOut + 8, out: { ...buildTimeline([v.track, v.track], [{ v: 2, pv: 2, auto: false, aOut, bIn: 2, bars: 4, tempoMatch: true, styles: { ...PRESETS[0].styles, stems: 'none' }, curves: { sDrums: swap } }])[0].out } }));
+  const vs = plan(20);
+  await e.play(vs, { from: 15 });
+  const once = [reads, grains], st = e.session.stemsFor.get(vs[0])[0], full = (await e.voiceBuffer(vs[0])).getChannelData(0);
+  let worst = 0; for (let i = 0; i < sr; i++) worst = Math.max(worst, Math.abs(STEMS.reduce((s, k) => s + st.bufs[k].getChannelData(0)[i + 8 * sr], 0) - full[st.s0 + 8 * sr + i]));
+  await e.play(vs, { from: 21, hold: true }); await e.play(plan(23), { from: 21, hold: true });
+  const same = reads === once[0] && grains === once[1];
+  slow = 300;
+  const before = e.session, seek = e.play(plan(45), { from: 40, hold: true });
+  await new Promise(r => setTimeout(r, 150));
+  const during = e.session === before && e.now() > 21; await seek;
+  const after = e.session !== before && e.now() >= 39.8;
+  slow = 0; await e.voiceBuffer(plan(45, { vocals: 0 })[0]); const kept = grains === 1;
+  e.stop(); e.free(); const left = e.pitchedStems.size + e.pitched.size; e.ctx.close();
+  return { ok: worst < 1e-5 && same && during && after && kept && left === 0, detail: `stems add up to the song within ${worst.toExponential(0)}; ${JSON.stringify({ same, during, after, kept, left })}` };
 });
 
 const pass = results.filter(r => r.ok).length;
