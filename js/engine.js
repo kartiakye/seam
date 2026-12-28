@@ -335,12 +335,15 @@ export function scheduleVoice(ctx, out, v, buf, { toCtx, startT, stopT, stems = 
       soft.connect(rv.input); rv.output.connect(gain(3 * fx.amount)).connect(wet);
     } else {
       for (let k = 1; k <= 3; k++) {
-        const d = ctx.createDelay(4);
+        const d = ctx.createDelay(4); d.channelCount = 2; d.channelCountMode = 'explicit';   // Safari empties a delay when its input goes from stereo to mono, as when the song stops
         d.delayTime.value = Math.min(3.9, k * fx.beats * v.out.beat);
         soft.connect(d).connect(gain(0.9 * fx.amount * Math.pow(0.42, k - 1))).connect(wet);
       }
     }
     wet.connect(out);
+    // Safari throws away effects still ringing once the song before them is over: a silent source holds on to them.
+    const hold = ctx.createConstantSource(); hold.offset.value = 0;
+    hold.connect(soft); hold.start(toCtx(startT)); hold.stop(toCtx(stopT + 4)); nodes.push(hold);
   }
 
   // Reverb, on either song, after its fader: it follows the song's level and rings on when the song stops.

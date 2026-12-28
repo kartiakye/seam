@@ -5,7 +5,7 @@ import { Engine, renderOffline, loopBuffer, limiter, loudGain, TARGET_LUFS, stem
 import { splitRegion, regionSlice, STEMS } from '../js/stems.js';
 import { AiStems, stemPeaks } from '../js/aistems.js';
 import { buildTimeline, transitionTiming, posAt, rateAt, timeAtPos, syncMatch, keyShift, keyAt, keyName, syncRatios, keepPlace, mixLoop, heardPos, unlooped, loopNow } from '../js/timeline.js';
-import {
+import { PARAMS,
   evalCurve, applyPreset, setLoop, loopOf, loopPlan, setStyle, transitionLabel, validateTransition, migrateTransition, resolveCurves, PRESETS, setCurve, STEM_KEYS, setChop, chopOf, reverbOf, matchPreset,
 } from '../js/curves.js';
 import { PRESETS as LEGACY } from '../js/legacy-presets.js';
@@ -1363,6 +1363,20 @@ await test('Seeking: a pitched song\'s stems are made once, nothing is made agai
   slow = 0; await e.voiceBuffer(plan(45, { vocals: 0 })[0]); const kept = grains === 1;
   e.stop(); e.free(); const left = e.pitchedStems.size + e.pitched.size; e.ctx.close();
   return { ok: worst < 1e-5 && same && during && after && kept && left === 0, detail: `stems add up to the song within ${worst.toExponential(0)}; ${JSON.stringify({ same, during, after, kept, left })}` };
+});
+
+await test('Waveforms: the bass handover works without its three yellow lines; curves you can edit are still drawn', async () => {
+  const host = document.getElementById('hidden');
+  host.innerHTML = '<div id="ed"><div class="overs"></div><div id="deck1"></div><div id="deck2"></div><div id="deck3"></div><div class="canvasWrap" style="width:800px"><canvas id="edCanvas"></canvas><canvas id="edOverlay"></canvas></div></div>';
+  const ed = new Editor(host.querySelector('#ed'), { onChange() {}, onTrackChange() {} }), b = noiseBuf(60, 0.1, 3), t = tr({ aOut: 20, bIn: 10 });
+  t.styles = { ...t.styles, volume: 'overlap', eq: 'none' };
+  t.curves = Object.fromEntries(['low', 'mid', 'high'].map(k => [k, { a: [{ t: 0, v: 1 }, { t: 1, v: 0 }], b: [{ t: 0, v: 0 }, { t: 1, v: 1 }] }]));   // as the picker writes them
+  ed.set(gridded(b), gridded(b), t);
+  const curves = resolveCurves(t), swaps = ['low', 'mid', 'high'].every(k => curves[k].a.at(-1).v < curves[k].a[0].v), drawn = [], g = ed.g;
+  ed.cssW = 800; ed.lanes ||= [[20, 100], [126, 100], [232, 34]];
+  ed.g = { save() {}, restore() {}, beginPath() {}, moveTo() {}, lineTo() {}, setLineDash() {}, stroke() { drawn.push(this.strokeStyle); } };
+  ed.drawCurves({ timing: ed.timing, curves }); ed.g = g; host.innerHTML = '';
+  return { ok: swaps && drawn.length === 2 && drawn.every(c => c === PARAMS.vol.color), detail: `bass handed over: ${swaps}; lines drawn: ${drawn.join(', ')}` };
 });
 
 const pass = results.filter(r => r.ok).length;

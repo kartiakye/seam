@@ -176,3 +176,15 @@ against the real audio graph with an offline render, plus unit tests.
 - **The time-stretch is a simple one (WSOLA).** Under about 6% it is clean; near the 10% limit you may
   hear some smearing on sustained notes.
 - Everything is stored in this browser (IndexedDB). Export / Import moves a mix as `.json`.
+
+## The Mac app
+
+`mac/build.sh /Applications` makes `Seam.app` from this folder: the same Seam in a window of its own, with no
+browser and, after the first song you add, no internet. It needs macOS 14 on Apple silicon or Intel and Apple's
+command line tools, nothing else. Songs and mixes are kept in the app's own storage, apart from any browser's.
+
+- `mac/main.swift`: the window, the menus, and Seam's files served to it.
+- `mac/split.swift`, `mac/model.swift`: AI stems without the browser. The same two models as on the website, run
+  on the graphics chip with Apple's MPSGraph.
+- `Seam.app/Contents/MacOS/Seam --check <folder> <page> <script>` opens a page of a working copy inside the app and
+  prints what the script returns, for example to run `tests/index.html` there.
