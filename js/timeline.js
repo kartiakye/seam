@@ -155,16 +155,43 @@ export function keyShift(A, B) {
   const s = ((7 * (b - a)) % 12 + 12) % 12;                // up a semitone is 7 steps round the wheel
   return s > 6 ? s - 12 : s;
 }
-// A loop that glides to B's key: { semis, reach }. It gets there by `reach` (a fraction of the
-// window), a little before A has faded to half, so the change is heard finished.
-export function loopKeyOf(A, B, tr, curves) {
-  const semis = tr.loopKey ? keyShift(A, B) : 0;
+// How far the loop's pitch moves, in semitones: tr.loopKey is a number, or true for B's key.
+export function loopShift(A, B, tr) {
+  const n = tr?.loopKey === true ? keyShift(A, B) : Math.round(+tr?.loopKey || 0);
+  return Math.max(-MAX_PITCH, Math.min(MAX_PITCH, n || 0));
+}
+// A loop that moves to another pitch: { semis, from, reach, at }, times as fractions of the window. It sets
+// off where the loop begins and gets there by `reach`, a little before A has faded to half (or as the loop ends),
+// so the change is heard finished. tr.loopMove: 'now' (there from the start), 'step' (a step each time the
+// loop comes round, at the times in `at`), or it slides. total: the window in A's beats.
+export function loopKeyOf(A, B, tr, curves, loop = null, total = 0) {
+  const semis = loopShift(A, B, tr);
   if (!semis) return null;
+  const plan = loop && total > 0 ? loopPlan(loop, total).filter(p => p[2] !== Infinity) : [];
+  const from = plan.length ? plan[0][0] / total : 0, end = plan.length ? plan.at(-1)[1] / total : 1;
   let u = 1;
   while (u > 0 && evalCurve(curves.vol.a, u) < 0.5) u -= 0.02;
-  return { semis, reach: Math.max(0.3, Math.min(0.9, u * 0.85)) };
+  const reach = tr.loopMove === 'now' ? from : Math.min(end, Math.max(from + 0.3 * (1 - from), Math.min(0.9, u * 0.85)));
+  if (tr.loopMove !== 'step') return { semis, from, reach };
+  const at = [], rounds = L => { for (const [a, b, len] of plan) for (let x = a, s = L || len; x < b - 1e-6; x += s) if (x / total > from + 1e-6 && x / total <= reach + 1e-6) at.push(x / total); };
+  rounds();
+  if (!at.length) rounds(1);                               // it hardly comes round: a step on the beat
+  return { semis, from, reach, at: at.length ? at : [from] };
 }
-export const loopSemis = (k, u) => k.semis * smooth(Math.max(0, Math.min(1, u / k.reach)));
+// Semitones at u of the window. k.prev: what it did before `from`, when the pitch was changed as it played.
+export function loopSemis(k, u) {
+  if (u < k.from - 1e-9) return k.prev ? loopSemis(k.prev, u) : 0;
+  if (k.at) return Math.round(k.semis * k.at.filter(x => x <= u + 1e-9).length / k.at.length);
+  return k.reach - k.from < 1e-6 ? k.semis : k.semis * smooth(Math.max(0, Math.min(1, (u - k.from) / (k.reach - k.from))));
+}
+// v with the loop it is in moved to `semis` from its next beat after mix time `now`, or null.
+export function pitchLoop(v, now, semis) {
+  const on = loopNow(v, now);
+  if (!on || on.exiting) return null;
+  const x = beatsIn(v, now) + 0.1, total = beatsIn(v, v.out.start + v.out.dur), from = Math.min(1, (on.x0 + Math.max(0, Math.ceil(x - on.x0))) / total);
+  const was = v.out.loopKey || null;
+  return { ...v, out: { ...v.out, loopKey: { semis, from, reach: from, ...(was ? { prev: was } : {}) }, before: v.out.before || v.out } };
+}
 
 // A voice starts at mix time Ts from song position p0, plays at rate r0 for D0 s, then eases
 // (S-curve) to its own speed rho (1 unless its tempo was changed) over R s, then plays at rho.
@@ -295,7 +322,7 @@ export function buildTimeline(tracks, trans, { mixOn = true, sync = false, layer
       tm = transitionTiming(A.track, T, tr, rateA);
     }
     const seg = { start, dur: tm.D, tr, curves: resolveCurves(tr), fx: effectOf(tr), chop: chopOf(tr), rev: reverbOf(tr), loop: A.track.bpm > 0 ? loopOf(tr) : null, beat: tm.beat, rateA, matched: tm.matched, sync: !!tm.sync };
-    if (seg.loop) seg.loopKey = loopKeyOf(A.track, T, tr, seg.curves);
+    if (seg.loop) seg.loopKey = loopKeyOf(A.track, T, tr, seg.curves, seg.loop, tm.D * rateA * A.track.bpm / 60);
     A.out = seg;
     A.end = start + tm.D;
     // A window that opens before B's file does: B starts later.

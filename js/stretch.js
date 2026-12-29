@@ -199,10 +199,15 @@ export function pitchReplay(channels, sr, plan) {
   const N = 2048 * Math.max(1, Math.round(sr / 44100));
   const win = new Float32Array(N);
   for (let i = 0; i < N; i++) win[i] = Math.sin(Math.PI * i / N) ** 2;
-  return channels.map(x => {
-    const n = x.length, y = new Float32Array(n), X = i => (i < 0 || i >= n ? 0 : x[i]);
+  // Read faster, the top of the sound would fold back down as noise: those grains read a copy without it.
+  let top = 1;
+  for (let q = 2; q < plan.length; q += 3) top = Math.max(top, plan[q]);
+  return channels.map(raw => {
+    const n = raw.length, y = new Float32Array(n);
+    let dull = null;
+    if (top > 1.03) for (const it = lowpass(raw, 1 / top); !dull;) { const s = it.next(); if (s.done) dull = s.value; }
     for (let q = 0; q < plan.length; q += 3) {
-      const g = plan[q], src = plan[q + 1], f = plan[q + 2];
+      const g = plan[q], src = plan[q + 1], f = plan[q + 2], x = dull && f > (1 + top) / 2 ? dull : raw, X = i => (i < 0 || i >= n ? 0 : x[i]);
       for (let i = Math.max(0, -g), e = Math.min(N, n - g); i < e; i++) {
         const p = src + i * f, k = Math.floor(p), u = p - k;
         let v;

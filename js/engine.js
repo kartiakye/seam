@@ -5,7 +5,7 @@
 // All automation is scheduled on the audio clock. The same graph code renders offline for tests.
 import * as db from './db.js';
 import { PHONE } from './device.js';
-import { posAt, rateAt, timeAtPos, loopSemis, mixLoop, loopNow } from './timeline.js';
+import { posAt, rateAt, timeAtPos, loopSemis, mixLoop, pitchLoop, loopNow } from './timeline.js';
 import { evalCurve, MAP, PARAMS, STEM_PARAM, usesStems, loopPlan, chopGate } from './curves.js';
 import { wsola, wsolaSteps, wsolaReplay, pitchGlide, pitchReplay, pitchGrains, pitchSteps, StretchStream } from './stretch.js';
 import { STEMS } from './stems.js';
@@ -216,11 +216,11 @@ export function loopBuffer(ctx, buf, p, beatSec, dur, loop) {
   return b;
 }
 
-// A loop whose pitch glides to the next song's key, kept with the audio it was made from. `mix` is
+// A loop whose pitch moves (see loopKeyOf in timeline.js), kept with the audio it was made from. `mix` is
 // the whole song's loop when buf is one of its stems, which then gets the same grains.
 const keyCache = new WeakMap();
 function keyedLoop(ctx, buf, p, beatSec, dur, loop, k, mix = null) {
-  const key = [p.toFixed(5), beatSec.toFixed(6), dur.toFixed(4), JSON.stringify(loop), k.semis, k.reach.toFixed(3)].join('|');
+  const key = [p.toFixed(5), beatSec.toFixed(6), dur.toFixed(4), JSON.stringify(loop), JSON.stringify(k)].join('|');
   let m = keyCache.get(buf);
   if (!m) keyCache.set(buf, m = new Map());
   if (m.has(key)) return m.get(key);
@@ -335,12 +335,15 @@ export function scheduleVoice(ctx, out, v, buf, { toCtx, startT, stopT, stems = 
       soft.connect(rv.input); rv.output.connect(gain(3 * fx.amount)).connect(wet);
     } else {
       for (let k = 1; k <= 3; k++) {
-        const d = ctx.createDelay(4);
+        const d = ctx.createDelay(4); d.channelCount = 2; d.channelCountMode = 'explicit';   // Safari empties a delay when its input goes from stereo to mono, as when the song stops
         d.delayTime.value = Math.min(3.9, k * fx.beats * v.out.beat);
         soft.connect(d).connect(gain(0.9 * fx.amount * Math.pow(0.42, k - 1))).connect(wet);
       }
     }
     wet.connect(out);
+    // Safari throws away effects still ringing once the song before them is over: a silent source holds on to them.
+    const hold = ctx.createConstantSource(); hold.offset.value = 0;
+    hold.connect(soft); hold.start(toCtx(startT)); hold.stop(toCtx(stopT + 4)); nodes.push(hold);
   }
 
   // Reverb, on either song, after its fader: it follows the song's level and rings on when the song stops.
@@ -464,7 +467,7 @@ export function scheduleVoice(ctx, out, v, buf, { toCtx, startT, stopT, stems = 
     for (const c of clips) c.b = Math.min(c.b, ls);
     const pl = posAt(v, ls), rl = rateAt(v, ls), beat = 60 / v.track.bpm;
     const lock = ease || (main.tempo && ls >= tJ ? main : null);
-    // Glide to the next song's key, if asked. Split drums stay as they are: only the notes move.
+    // Move its pitch, if asked. Split drums stay as they are: only the notes move.
     const K = v.out.loopKey;
     const lap = (b, p, bs, ld) => { const e = K && keyedLoop(ctx, b, p, bs, ld, loop, K); return e || { buf: loopBuffer(ctx, b, p, bs, ld, loop) }; };
     const lapStem = (k, mix, b, p, bs, ld) => (K && k !== 'drums' ? keyedLoop(ctx, b, p, bs, ld, loop, K, mix).buf : loopBuffer(ctx, b, p, bs, ld, loop));
@@ -868,7 +871,8 @@ export class Engine {
   // beat, in time. The mix clock holds still meanwhile (now() goes round the loop); exitLoop() carries
   // on from the loop's end at the end of a pass. During a transition the clock runs on instead, and v loops
   // under the song coming in (mixLoop); then `voices` is what plays from now on.
-  async liveLoop(v, { beats = null, pb = null, shift = 0 } = {}) {
+  // semis: its pitch, up or down. Leaving the loop goes back to the song's own.
+  async liveLoop(v, { beats = null, pb = null, shift = 0, semis = null } = {}) {
     const sess = this.session;
     if (!sess || sess.preview || !v?.track?.bpm) return { ok: false, why: 'Play the mix first.' };
     if (sess.ride) return { ok: false, why: 'Still changing the tempo. Try the loop again in a second.' };
@@ -880,7 +884,7 @@ export class Engine {
     if (sess.loop && !cur) return { ok: false, why: 'Exit the loop on the other song first.' };
     if (cur?.exiting) return { ok: false };
     if (!cur && (nowMix < v.Ts || nowMix >= v.end)) return { ok: false, why: 'That song isn\'t playing.' };
-    beats = beats ?? cur?.beats ?? 4;
+    beats = beats ?? cur?.beats ?? 4; semis = semis ?? cur?.semis ?? 0;
     if (pb == null) pb = cur ? cur.pb + shift * beat : v.track.firstBeat + Math.ceil((posAt(v, nowMix) - v.track.firstBeat) / beat + 0.08) * beat;
     const Lsrc = beats * beat, tb = timeAtPos(v, pb);
     if (v.out && tb >= v.out.start - 1e-3) return cur ? { ok: false, why: 'The next mix starts there. Exit the loop to go into it.' } : this.loopInMix(v, { beats, pb, shift });
@@ -897,18 +901,18 @@ export class Engine {
     const sw = cb >= soon ? cb : cb + Math.ceil((soon - cb) / step) * step;
     let phase = (sw - cb) % Lout;
     if (Lout - phase < 1e-4) phase = 0;
-    const { src, gain } = this.loopVoice(this.loopAudio(buf, pb, Lsrc, rho), v, sess);
+    const { src, gain } = this.loopVoice(this.loopAudio(buf, pb, Lsrc, rho, semis), v, sess);
     src.start(sw, phase);
     gain.gain.setValueAtTime(0, sw); gain.gain.linearRampToValueAtTime(1, sw + 0.004);
     if (cur) {
       cur.gain.gain.setValueAtTime(1, sw); cur.gain.gain.linearRampToValueAtTime(0, sw + 0.004);
       cur.src.stop(sw + 0.02);
-      Object.assign(cur, { src, gain, pb, tb, beats, Lsrc, Lout, again, cb: sw - phase });
+      Object.assign(cur, { src, gain, pb, tb, beats, semis, Lsrc, Lout, again, cb: sw - phase });
     } else {
       // The scheduled mix fades out as the loop takes over.
       sess.bus.gain.setValueAtTime(1, sw); sess.bus.gain.linearRampToValueAtTime(0, sw + 0.004);
       for (const n of sess.nodes) if (n !== src) { try { n.stop(sw + 0.02); } catch (e) { /* not started */ } }
-      sess.loop = { v, pb, tb, cb, sw, beats, Lsrc, Lout, rho, again, src, gain, buf };
+      sess.loop = { v, pb, tb, cb, sw, beats, semis, Lsrc, Lout, rho, again, src, gain, buf };
     }
     return { ok: true, beats };
   }
@@ -919,6 +923,15 @@ export class Engine {
     const voices = sess.voices.map(x => (x === v ? r.v : x));
     return (await this.swap(voices)) ? { ok: true, beats: r.v.out.live.beats, voices } : { ok: false };
   }
+  // Moves the loop you hear to `semis` semitones from its own pitch, on its next beat. Gives the same as liveLoop.
+  async loopPitch(semis) {
+    const sess = this.session, L = sess?.loop, M = this.mixLooping;
+    if (L) return this.liveLoop(L.v, { semis });
+    const v = M && pitchLoop(M, this.now(), semis);
+    if (!v) return { ok: false };
+    const voices = sess.voices.map(x => (x === M ? v : x));
+    return (await this.swap(voices)) ? { ok: true, voices } : { ok: false };
+  }
   // The song looping in a transition right now, if any.
   get mixLooping() {
     const t = this.session && !this.session.loop ? this.now() : null;
@@ -926,8 +939,8 @@ export class Engine {
   }
 
   // The loop's audio: [pb, pb + Lsrc) of the song at tempo rho (key kept), with its end
-  // crossfaded into its start so it repeats without a click.
-  loopAudio(buf, pb, Lsrc, rho) {
+  // crossfaded into its start so it repeats without a click, `semis` semitones up or down.
+  loopAudio(buf, pb, Lsrc, rho, semis = 0) {
     const sr = buf.sampleRate, chans = [];
     for (let c = 0; c < buf.numberOfChannels; c++) chans.push(buf.getChannelData(c));
     const Lout = Lsrc / rho, n = Math.round(Lout * sr), xf = Math.min(Math.round(0.006 * sr), n >> 2);
@@ -942,8 +955,13 @@ export class Engine {
     out.forEach((y, c) => {
       const z = y.slice(0, n);
       for (let i = 0; i < xf; i++) { const w = i / xf; z[i] = z[i] * w + (y[n + i] || 0) * (1 - w); } // tail flows into head
-      b.copyToChannel(z, c);
+      out[c] = z;
     });
+    if (semis) {   // shifted with some of the loop on either side, so its ends still meet
+      const pad = Math.round(0.15 * sr), long = out.map(z => Float32Array.from({ length: n + 2 * pad + xf }, (_, i) => z[(((i - pad) % n) + n) % n]));
+      out = pitchGlide(long, sr, () => semis).map(y => { const z = y.slice(pad, pad + n); for (let i = 0; i < xf; i++) { const w = i / xf; z[i] = z[i] * w + y[pad + n + i] * (1 - w); } return z; });
+    }
+    out.forEach((z, c) => b.copyToChannel(z, c));
     return b;
   }
 
@@ -1018,9 +1036,9 @@ export class Engine {
   get riding() { return !!this.session?.ride; }
   get looping() {
     const L = this.session?.loop, M = this.mixLooping, N = M && loopNow(M, this.now());
-    return L ? { v: L.v, beats: L.beats, exiting: !!L.exiting } : N ? { v: M, beats: N.beats, exiting: !!N.exiting, inMix: true, planned: !!N.planned } : null;
+    return L ? { v: L.v, beats: L.beats, semis: L.semis || 0, exiting: !!L.exiting } : N ? { v: M, beats: N.beats, semis: M.out.loopKey?.semis || 0, exiting: !!N.exiting, inMix: true, planned: !!N.planned } : null;
   }
-  get loopRange() { const L = this.session?.loop; return L ? { v: L.v, pb: L.pb, Lsrc: L.Lsrc, beats: L.beats } : null; }
+  get loopRange() { const L = this.session?.loop; return L ? { v: L.v, pb: L.pb, Lsrc: L.Lsrc, beats: L.beats, semis: L.semis || 0 } : null; }
 
   stop() {
     this.pending = null;

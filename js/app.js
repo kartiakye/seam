@@ -4,10 +4,10 @@ import { Engine } from './engine.js';
 import { analyze, detectKey, regrid, ANALYSIS_VERSION } from './analysis.js';
 import { Editor } from './editor.js';
 import {
-  PRESETS, INGREDIENTS, ING_KEYS, PARAMS, matchPreset, transitionLabel, hasCustomCurves, hasGap, gapName,
+  PRESETS, INGREDIENTS, ING_KEYS, PARAMS, evalCurve, matchPreset, transitionLabel, hasCustomCurves, hasGap, gapName,
   applyPreset, setStyle, cloneTr, validateTransition, migrateTransition, loopOf, setLoop, effectOf, effectKey, CHOPS, chopOf, setChop, reverbOf, LOOP_LENGTHS, beatsLabel,
 } from './curves.js';
-import { buildTimeline, transitionTiming, beatMatchable, gridOk, RAMP_BEATS, MAX_TEMPO, rhoOf, syncMatch, keyShift, semisOf, keyName, MAX_PITCH, pickRate, posAt, timeAtPos, syncRatios, EASES, layerVoice, keepPlace, heardPos, unlooped } from './timeline.js';
+import { buildTimeline, transitionTiming, beatMatchable, gridOk, RAMP_BEATS, MAX_TEMPO, rhoOf, syncMatch, keyShift, keyAt, loopShift, semisOf, keyName, MAX_PITCH, pickRate, posAt, timeAtPos, syncRatios, EASES, layerVoice, keepPlace, heardPos, unlooped } from './timeline.js';
 import { pickTransitions, measure, judge, profile, kind, title, FEATURES } from './picker.js';
 import { Taste } from './taste.js';
 import { autoTransition, smartReorder, lowToHigh, energyOf, energyLevel, camelotOf, PLACEMENT_V } from './auto.js';
@@ -294,13 +294,13 @@ async function learnOldSaves() {
     learnFrom(A, B, tr, k, choicesFor(A, B), true);
     await new Promise(r => setTimeout(r, 0));
   }
-  if (taste.count > n) { taste.save(); taste.learn(); if (S.draft && editor.tr) renderPicks(); }
+  if (taste.count > n) { taste.save(); taste.learn(); if (S.draft && editor.tr) renderAuto(); }
 }
 // AI stem levels are kept on disk; the picker needs those of the playlist's songs in memory.
 async function loadLevels() {
   let more = false;
   for (const T of mixTracks()) if (!levels(T) && engine.ai.has(T.id)) try { more = !!(await engine.ai.peaks(T.id)) || more; } catch (e) { /* it guesses the voice instead */ }
-  if (more && S.draft && editor.tr) renderPicks();
+  if (more && S.draft && editor.tr) renderAuto();
 }
 
 function transitionAt(i) {
@@ -769,7 +769,7 @@ function renderStrip() {
     const cls = S.sel != null && (i === S.sel || i === S.sel + 1) ? `sel k${i % 2}` : '';
     html += `<div class="card ${cls}" data-i="${i}">
       <span class="n" title="${esc(T.name)}">${i + 1}. ${ids.indexOf(id) < i ? '<i title="This song comes back here">↩</i> ' : ''}${esc(T.name)}</span>
-      <span class="m">${tempoBtn(T)}${gridWarn(T)} · ${keyBadge(T, true)} · <button class="energy ${T.energySet ? 'chg' : ''}" data-act="energy" title="${T.energySet ? 'Energy, as you set it' : "Energy, 1 calm to 10 full on: Seam's estimate from the drums, tempo and loudness"}. Click to change it.">⚡${energy10(T)}</button> ${layersOf().some(l => l.host === id) ? ' · <span class="on3" title="Something plays on top of this song">3</span>' : ''}</span>
+      <span class="m">${tempoBtn(T)}${gridWarn(T)} · ${keyBadge(T, true)} · <button class="energy ${T.energySet ? 'chg' : ''}" data-act="energy" title="${T.energySet ? 'Energy, as you set it' : "Energy, 1 calm to 10 full on: Seam's estimate from the drums, tempo and loudness"}. Click to change it."><svg viewBox="0 0 10 12" width="8" height="10" fill="currentColor" aria-hidden="true"><path d="M6 0 .8 7H4.500L4 12l5.200-7H5.500z"/></svg> ${energy10(T)}</button> ${layersOf().some(l => l.host === id) ? ' · <span class="on3" title="Something plays on top of this song">3</span>' : ''}</span>
       <span class="acts"><button data-act="left" ${i === 0 ? 'disabled' : ''} title="Move earlier">◀</button><button data-act="right" ${i === ids.length - 1 ? 'disabled' : ''} title="Move later">▶</button><button data-act="rm" title="Remove from playlist">✕</button></span>
     </div>`;
     if (i < ids.length - 1) {
@@ -1017,7 +1017,7 @@ const editor = new Editor($('#editor'), {
 });
 editor.liveLoop = () => engine.loopRange;
 $('#editor').addEventListener('lengthchange', () => { markDirty(); renderControls(); });
-$('#editor').addEventListener('selpoint', () => renderCurveBar());
+$('#editor').addEventListener('selpoint', () => { if (S.draft) renderSheet(); });
 
 function markDirty() {
   if (!S.draft) return;
@@ -1040,8 +1040,6 @@ async function openEditor(i) {
   if (!t) return;
   S.sel = i;
   S.draft = { k: t.k, tr: cloneTr(t.tr), dirty: false };
-  editor.setCustomize(null);
-  closeSheet();
   renderStrip(); renderEditor();
   const strip = $('#strip'), chip = strip.querySelector('.chip.on');
   if (chip) strip.scrollLeft += chip.getBoundingClientRect().left + chip.offsetWidth / 2 - strip.getBoundingClientRect().left - strip.clientWidth / 2;
@@ -1086,7 +1084,7 @@ $('#winMenu').addEventListener('click', async e => {
   saveMix(); renderStrip();
   if (S.mix.trackIds.length > 1) await openEditor(open);
   renderEditor(); editor.fit();
-  if (act !== 'rm') toast(act === 'back' ? 'Two windows added. Drag them on the waveforms on top.' : 'Jump added. Drag its yellow marks on top to set where the song leaves and where it lands.');
+  if (act !== 'rm') toast(act === 'back' ? 'Two windows added. Drag them on the waveforms on top.' : 'Jump added. Drag its green marks on top to set where the song leaves and where it lands.');
 });
 
 let lastSel = 0; // the transition to show again after the playlist changed
@@ -1108,7 +1106,7 @@ function saveDraft() {
   saveMix();
   $('#edDirty').hidden = true;
   $('#edSave').disabled = true;
-  renderPicks();
+  renderAuto();
   renderStrip();
   return true;
 }
@@ -1149,66 +1147,50 @@ function renderControls() {
   const { A, B } = editor;
   const tr = S.draft.tr;
   const tm = transitionTiming(A, B, tr, undefined, syncOn());
-  const plain = beatMatchable(A, B), m = syncOn() && !plain.ok && tr.tempoMatch !== false ? syncMatch(A, B) : plain;
 
-  // No preset buttons: Auto, or build it yourself from the ingredients below.
-  $('#presets').hidden = !!removable(S.mix.trackIds, S.sel);   // Auto doesn't know about your other windows
-  $('#presets').innerHTML = `<button data-p="auto" class="${tr.auto ? 'on' : ''}" title="Pick position, length and style from both songs' analysis">Auto</button>` +
-    `<span class="custom ${!tr.auto ? 'on' : ''}" title="Your own mix: set each ingredient below, drag the window, draw curves">Custom</span>`;
-
-  renderPicks();
-  $('#noGrid').textContent = m.ok ? '' : 'No beat-match';
-  $('#noGrid').title = m.ok ? '' : m.why;
+  renderAuto();
   const lock = lockState(A, B, tr, tm);
-  $('#ings').innerHTML = `<button class="ing ${sheetIng === 'beat' ? 'open' : ''}" data-ing="beat" style="--c:#ffd36e"><span class="il">Beat</span><span class="is"><span class="lock ${lock.state}">${esc(lock.short)}</span></span></button>` + ING_KEYS.filter(k => !INGREDIENTS[k].hidden).map(ing => {
-    const I = INGREDIENTS[ing], key = tr.styles[ing] ?? 'none', st = I.styles[key];
-    const edited = I.params.some(k => tr.curves?.[k]);
-    const loop = ing === 'loop' && loopOf(tr);
-    const label = loop ? `${loop.halving ? 'Halving from ' : ''}${beatsLabel(loop.beats)} beat${loop.beats === 1 ? '' : 's'}${loop.times ? ` ×${loop.times}` : ''}${tr.loopKey && keyShift(A, B) ? ` → ${camelotOf(B)}` : ''}` : ing === 'cut' && chopOf(tr) ? chopSides(chopOf(tr)) : st?.label || '';
-    return `<button class="ing ${sheetIng === ing ? 'open' : ''} ${key !== 'none' ? 'set' : ''}" data-ing="${ing}" style="--c:${I.color}">
-      <span class="il">${I.label}${edited ? ' · drawn' : ''}</span><span class="is">${esc(label)}</span></button>`;
-  }).join('');
-  $('.canvasWrap').classList.toggle('curves', !!editor.ing);
-  if (sheetIng) renderSheet();
+  $('#tools').innerHTML = TOOLS.map(k => toolButton(k, tr, lock)).join('');
+  document.body.dataset.tool = shownTool();
+  editor.setTool(shownTool());
+  renderSheet();
   renderLoopBar();
-  renderCurveBar();
 }
 
-// The three ways the picker would join these two songs, best first.
-function renderPicks() {
-  const list = offers(), tr = S.draft.tr, n = taste.count;
-  $('#picks').hidden = !list.length;
-  if (!list.length) return;
-  $('#picks').innerHTML = `<div class="pickh"><span>For these two songs</span><span class="small">${n ? `${taste.weight ? 'Learned from' : 'Learning from'} ${n} save${n > 1 ? 's' : ''} <button data-forget title="Forget what your saves taught the picker">Forget</button>` : 'Save the ones you like and it learns your taste'}</span></div>` +
-    list.map((o, i) => {
-      const tm = transitionTiming(editor.A, editor.B, o.tr, undefined, syncOn());
-      return `<button class="pick ${samePlan(o.tr, tr) ? 'on' : ''}" data-pick="${i}"><b>${esc(title(o.tr))}</b><span class="when">${fmtDur(o.tr.aOut)} → ${fmtDur(Math.max(0, o.tr.bIn))} · ${tm.D.toFixed(tm.D < 10 ? 1 : 0)} s</span><span class="why">${esc(o.why)}</span></button>`;
-    }).join('');
+// Auto: the best way the picker knows to join these two songs. Again: the next best.
+const autoAt = () => offers().findIndex(o => samePlan(o.tr, S.draft.tr));
+function renderAuto() {
+  if (!S.draft || !editor.tr) return;
+  const list = offers(), i = autoAt(), only = !!removable(S.mix.trackIds, S.sel), plain = beatMatchable(editor.A, editor.B);   // Auto doesn't know about your other windows
+  $('#autoBtn').hidden = only; $('#autoBtn').classList.toggle('on', i >= 0);
+  $('#autoBtn').textContent = i >= 0 && list.length > 1 ? 'Another' : 'Auto';
+  $('#autoBtn').title = "Sets everything from both songs' analysis. Tap again for another take.";
+  const says = $('#autoSays');
+  says.textContent = !only && i >= 0 ? `Auto: ${title(list[i].tr)}` : plain.ok || syncOn() ? '' : 'No beat-match';
+  says.title = !only && i >= 0 ? list[i].why : plain.why || '';
 }
-$('#picks').addEventListener('click', e => {
+$('#autoBtn').addEventListener('click', () => {
   if (!S.draft) return;
-  const f = e.target.closest('[data-forget]');
-  if (f) {
-    if (!f.dataset.sure) { f.dataset.sure = '1'; f.textContent = 'Forget all?'; return; }
-    taste.forget(); offered.key = ''; renderPicks(); toast('Forgotten. The picker starts from its own judgement again.');
-    return;
-  }
-  const o = offers()[e.target.closest('[data-pick]')?.dataset.pick];
-  if (o) usePlan({ ...cloneTr(o.tr), auto: false });
+  const list = offers(), i = (autoAt() + 1) % Math.max(1, list.length);
+  usePlan(i ? { ...cloneTr(list[i].tr), auto: false } : cloneTr(list[0]?.tr || autoTransition(editor.A, editor.B)));
+});
+$('#forgetTaste').addEventListener('click', async () => {
+  if (!(await ask({ title: 'Forget what Auto learned?', body: 'Auto goes back to its own judgement. Your mixes stay as they are.', ok: 'Forget' }))) return;
+  taste.forget(); offered.key = ''; renderAuto();
 });
 function usePlan(tr) {
   editor.pushUndo();
   for (const key of Object.keys(S.draft.tr)) delete S.draft.tr[key];
   Object.assign(S.draft.tr, tr);
-  editor.fit();
   editor.changed();
+  editor.fit();
 }
 
 // How the two songs' beats meet in this transition, in a few words and in full.
 function lockState(A, B, tr, tm) {
   const s = tm.sync, a = playBpm(A), b = playBpm(B), pct = x => `${x >= 0 ? '+' : ''}${(x * 100).toFixed(1)}%`;
   if (!tm.matched) {
-    if (hasGap(tr)) return { state: 'no', short: 'Clean break', full: 'One song stops, then the other starts, so there are no beats to line up. Pick another Volume style to overlap them.' };
+    if (hasGap(tr)) return { state: 'no', short: 'Clean break', full: 'One song stops, then the other starts, so there are no beats to line up. Bend the Volume curves to overlap them.' };
     return { state: 'no', short: 'Not locked', full: `Not beat-matched: ${tm.why || 'this is a plain fade'}.` };
   }
   if (tr.tempoMatch === false) return { state: 'no', short: 'Off', full: 'Tempo match is off, so each song keeps its own tempo.' };
@@ -1222,30 +1204,48 @@ function lockState(A, B, tr, tm) {
   };
 }
 
-$('#presets').addEventListener('click', e => {
-  const k = e.target.dataset.p;
-  if (!k || !S.draft) return;
-  // Auto is the picker's first choice, position and length included.
-  if (k === 'auto') usePlan(cloneTr(offers()[0]?.tr || autoTransition(editor.A, editor.B)));
-});
-
-// Ingredient sheets: pick a style, or Customize to draw its curves.
-let sheetIng = null;
-function closeSheet() { sheetIng = null; $('#sheet').hidden = true; }
-const NOTE = { cut: 'Cuts each song in and out on the beat, inside the mix. Dark stripes on the waveform are the gaps.', reverb: 'Pick a shape, or Customize to draw how much on each waveform.', effect: 'On the outgoing song. Only its last beat rings on, with no bass in it.', loop: 'Repeats part of the outgoing song. Drag the green window on the waveform too.', stems: "Mix the two songs' drums, bass, vocals and other parts separately." };
-function renderSheet() {
-  const ing = sheetIng, el = $('#sheet'), tr = S.draft.tr;
-  el.hidden = false;
-  if (ing === 'beat') {
-    el.style.setProperty('--c', '#ffd36e');
-    el.innerHTML = `<div class="sheethead"><b>Beat</b><span class="spacer"></span><button data-closesheet aria-label="Close">✕</button></div>${beatSheet()}`;
-    return;
+// The tools. Tap one and its curve is on both waveforms, ready to drag, with its few settings above them.
+// While the mix plays the loop bar comes up by itself, as that is what you play with.
+const TOOLS = ['volume', 'filter', 'reverb', 'effect', 'cut', 'stems', 'loop', 'beat'];
+const TOOL_NAMES = { cut: 'Chop', effect: 'Effects', beat: 'Beat' }, SHORT = { lp: 'Low-pass', hp: 'High-pass', noise: 'Noise', fx: 'Send', dry: 'Dry song', sDrums: 'Drums', sBass: 'Bass', sVox: 'Vocals', sOther: 'Other' };
+let tool = 'volume', liveTool = 'loop', toolShown = '';
+const shownTool = () => (S.play?.kind === 'mix' ? liveTool : tool);
+const drawn = (k, side, p = PARAMS[k]) => p.decks.includes(side) && editor.curves[k][side].some(q => Math.abs(q.v - p.neutral) > 1e-6);
+function toolButton(k, tr, lock) {
+  const I = INGREDIENTS[k], l = loopOf(tr), n = l && loopShift(editor.A, editor.B, tr), ps = I?.params || [];
+  let set, body;
+  if (k === 'loop') { set = !!l; body = `<span class="ts">${l ? `${beatsLabel(l.beats)} beat${l.beats === 1 ? '' : 's'}${n ? ` ${signed(n)}` : ''}` : 'Off'}</span>`; }
+  else if (k === 'beat') { set = lock.state !== 'no'; body = `<span class="ts"><span class="lock ${lock.state}">${esc(lock.short)}</span></span>`; }
+  else if (k === 'cut') { const c = chopOf(tr); set = !!c; body = `<span class="ts">${c ? chopSides(c) : 'Off'}</span>`; }
+  else {
+    set = ps.some(p => drawn(p, 'a') || drawn(p, 'b'));
+    const line = (p, s) => `<polyline class="k${(s === 'a') === !editor.deckA ? 0 : 1}" points="${Array.from({ length: 33 }, (_, i) => `${(i / 32 * 100).toFixed(1)},${(17 - 16 * evalCurve(editor.curves[p][s], i / 32)).toFixed(1)}`).join(' ')}"/>`;
+    const show = ps.flatMap(p => ['a', 'b'].filter(s => drawn(p, s)).map(s => [p, s])), lines = show.length ? show : [[ps[0], 'a']];
+    body = `<svg viewBox="0 0 100 18" preserveAspectRatio="none" aria-hidden="true">${lines.map(x => line(...x)).join('')}</svg>`;
   }
-  const I = INGREDIENTS[ing], cur = ing === 'effect' ? effectKey(tr.styles.effect) : tr.styles[ing] ?? 'none';
-  el.style.setProperty('--c', I.color);
-  el.innerHTML = `<div class="sheethead"><b>${I.label}</b><span class="muted small">${NOTE[ing] || ''}</span><span class="spacer"></span>
-    ${I.params.length && (!['effect', 'cut'].includes(ing) || cur !== 'none') ? `<button data-cust="${ing}" class="${editor.ing === ing ? 'on' : ''}">${editor.ing === ing ? 'Done' : 'Customize'}</button>` : ''}<button data-closesheet aria-label="Close">✕</button></div>
-    ${ing === 'loop' ? loopSheet() : ing === 'cut' ? chopSheet() : `<div class="styles">${Object.entries(I.styles).filter(([, st]) => !st.was).map(([k, st]) => `<button data-style="${k}" class="${k === cur ? 'on' : ''}">${esc(st.label)}</button>`).join('')}</div>`}${ing === 'effect' ? effectRow() : ing === 'reverb' && Math.max(...['a', 'b'].flatMap(s => editor.curves.rev[s].map(p => p.v))) > 0 ? reverbRow() : ing === 'volume' ? bassRow() : ''}`;
+  return `<button class="tool ${shownTool() === k ? 'on' : ''} ${set ? 'set' : ''}" role="tab" aria-selected="${shownTool() === k}" data-tool="${k}"><span class="tn">${TOOL_NAMES[k] || I.label}</span>${body}</button>`;
+}
+$('#tools').addEventListener('click', e => {
+  const k = e.target.closest('[data-tool]')?.dataset.tool;
+  if (!k || !S.draft) return;
+  tool = k; if (S.play?.kind === 'mix') liveTool = k;
+  renderControls();
+  $(`#tools [data-tool=${k}]`)?.focus({ preventScroll: true });
+});
+// Back to nothing: the plain crossfade, or the tool off.
+function resetTool(tr, k) {
+  if (k === 'cut') { setChop(tr, 'a', 0); setChop(tr, 'b', 0); } else setStyle(tr, k, k === 'volume' ? 'smooth' : 'none');
+}
+const isPlain = (tr, k) => (k === 'cut' ? !chopOf(tr) : (tr.styles[k] ?? 'none') === (k === 'volume' ? 'smooth' : 'none')) && !INGREDIENTS[k].params.some(p => tr.curves?.[p]);
+function renderSheet() {
+  const k = shownTool(), el = $('#sheet'), tr = S.draft.tr, live = S.play?.kind === 'mix';
+  if (k === 'loop') { el.innerHTML = !live && loopOf(tr) ? loopMore() : ''; return; }
+  if (k === 'beat') { el.innerHTML = beatSheet(); return; }
+  const ps = INGREDIENTS[k].params, seg = editor.selSeg(), i = editor.selPt?.i, pts = editor.selPt && editor.curves[editor.selPt.key]?.[editor.selPt.side];
+  el.innerHTML = `${ps.length > 1 ? `<span class="seg">${ps.map(p => `<button data-param="${p}" class="${editor.param === p ? 'on' : ''}">${SHORT[p]}</button>`).join('')}</span>` : ''}
+    ${k === 'volume' ? bassRow() : k === 'reverb' ? reverbRow() : k === 'effect' ? effectRow() : k === 'cut' ? chopSheet() : ''}
+    <span class="sgroup end">${live ? '<span class="muted small shint">Stop to draw</span>' : pts ? `${seg ? `<button data-seg title="How the line leaves this point">${seg === 'eased' ? 'Make straight' : 'Make smooth'}</button>` : ''}${i > 0 && i < pts.length - 1 ? '<button data-delpt>Remove point</button>' : ''}` : '<span class="muted small shint">Drag the line to bend it</span>'}
+    <button data-reset ${isPlain(tr, k) ? 'disabled' : ''} title="${k === 'volume' ? 'Back to a plain crossfade' : 'Back to nothing'}">Reset</button></span>`;
 }
 const btn = (attr, v, label, on, title = '') => `<button data-${attr}="${v}" class="${on ? 'on' : ''}" ${title ? `title="${title}"` : ''}>${label}</button>`;
 function beatSheet() {
@@ -1258,12 +1258,13 @@ function beatSheet() {
     <div class="srow"><span class="lab">Ease over</span>${btn('ease', '', 'Best fit', !tr.ease)}${EASES.map(b => btn('ease', b, `${b / 4} bars`, tr.ease === b)).join('')}</div>` : ''}
     ${tm.matched || tr.tempoMatch === false ? `<div class="srow"><span class="lab">By ear</span><button data-fine="-0.005">Out 5 ms earlier</button><button data-fine="0.005">Out 5 ms later</button><label class="chk"><input type="checkbox" id="tempoChk" ${tr.tempoMatch !== false ? 'checked' : ''}> Match tempo</label></div>` : ''}`;
 }
-function loopSheet() {
-  const tr = S.draft.tr, l = loopOf(tr), W = editor.timing.D / editor.timing.beat;
-  return `<div class="srow"><span class="lab">Length</span>${btn('len', 0, 'Off', !l)}${LOOP_LENGTHS.map(b => btn('len', b, beatsLabel(b), l?.beats === b, `${beatsLabel(b)} beat${b === 1 ? '' : 's'}`)).join('')}${l ? `<button data-len="${l.beats / 2}" ${l.beats <= 0.125 ? 'disabled' : ''} title="Half as long">÷2</button><button data-len="${l.beats * 2}" ${l.beats >= 64 ? 'disabled' : ''} title="Twice as long">×2</button>${LOOP_LENGTHS.includes(l.beats) ? '' : `<span class="val">${beatsLabel(l.beats)} beats</span>`}` : ''}</div>
-    ${l ? `<div class="srow"><span class="lab">Starts</span><button data-start="-1" ${l.start > 0 ? '' : 'disabled'} title="One beat earlier">‹</button><span class="val">${l.start ? `beat ${beatsLabel(l.start + 1)}` : 'with the mix'}</span><button data-start="1" ${(l.start || 0) + l.beats < W ? '' : 'disabled'} title="One beat later">›</button></div>
-    <div class="srow"><span class="lab">Repeats</span><select id="loopTimes" aria-label="Repeats"><option value="">Until the mix ends</option>${[2, 3, 4, 6, 8, 16].map(n => `<option value="${n}" ${l.times === n ? 'selected' : ''}>${n} times, then plays on</option>`).join('')}</select>
-      <label class="chk"><input type="checkbox" id="loopHalve" ${l.halving ? 'checked' : ''}> Get shorter as it goes</label></div>${loopKeyRow()}` : ''}`;
+// The loop bar has the length, place and pitch; this is the rest.
+function loopMore() {
+  const { A, B } = editor, tr = S.draft.tr, l = loopOf(tr), n = loopShift(A, B, tr), to = keyShift(A, B);
+  return `<div class="srow loopmore"><select id="loopTimes" aria-label="Repeats"><option value="">Until the mix ends</option>${[2, 3, 4, 6, 8, 16].map(x => `<option value="${x}" ${l.times === x ? 'selected' : ''}>${x} times, then plays on</option>`).join('')}</select>
+      <label class="chk"><input type="checkbox" id="loopHalve" ${l.halving ? 'checked' : ''}> Get shorter as it goes</label></div>
+    <div class="srow">${to ? btn('lp', 'match', `Match next song's key (${signed(to)})`, tr.loopKey === true || n === to) : ''}${n ? `<span class="seg">${LOOP_MOVES.map(([k, name, why]) => btn('lm', k, name, (tr.loopMove || '') === k, why)).join('')}</span>` : ''}</div>
+    <span class="muted small">${esc(loopFit(A, B, n))}</span>`;
 }
 // The two songs in deck order, with the number and name each deck shows.
 const deckSides = () => (editor.deckA ? ['b', 'a'] : ['a', 'b']).map((s, i) => ({ s, n: i + 1, T: s === 'a' ? editor.A : editor.B }));
@@ -1281,26 +1282,29 @@ function reverbRow() {
 }
 const swapsBass = tr => tr.styles.eq !== 'none' || ['low', 'mid', 'high'].some(k => tr.curves?.[k]);
 function bassRow() {
-  return `<div class="srow"><label class="chk"><input type="checkbox" id="bassChk" ${swapsBass(S.draft.tr) ? 'checked' : ''}> Hand the bass over</label><span class="muted">One song's bass at a time, so they don't turn to mud.</span></div>`;
+  return `<div class="srow"><label class="chk" title="Swaps the bass from one song to the other halfway, so they don't turn to mud."><input type="checkbox" id="bassChk" ${swapsBass(S.draft.tr) ? 'checked' : ''}> One bass at a time</label></div>`;
 }
 function effectRow() {
-  const fx = effectOf(S.draft.tr);
-  if (!fx) return '';
-  return `<div class="srow"><span class="lab">Amount</span><input type="range" id="fxAmount" min="0" max="1" step="0.05" value="${fx.amount}" aria-label="Amount"><span class="val">${Math.round(fx.amount * 100)}%</span></div>
-    ${fx.kind === 'room' ? '' : `<div class="srow"><span class="lab">Every</span>${[0.25, 0.5, 0.75, 1].map(b => btn('fxbeats', b, `${beatsLabel(b)} beat`, fx.beats === b)).join('')}</div>`}`;
+  const tr = S.draft.tr, fx = effectOf(tr), on = effectKey(tr.styles.effect);
+  return `<span class="seg">${[['none', 'Off'], ['echo', 'Echo'], ['room', 'Room']].map(([k, n]) => btn('style', k, n, on === k)).join('')}</span>${!fx ? '' : `<div class="srow"><span class="lab">Amount</span><input type="range" id="fxAmount" min="0" max="1" step="0.05" value="${fx.amount}" aria-label="Amount"><span class="val">${Math.round(fx.amount * 100)}%</span></div>
+    ${fx.kind === 'room' ? '' : `<div class="srow"><span class="lab">Every</span><span class="seg">${[0.25, 0.5, 0.75, 1].map(b => btn('fxbeats', b, beatsLabel(b), fx.beats === b, `${beatsLabel(b)} beat`)).join('')}</span></div>`}`}`;
 }
-// Loop: glide to the incoming song's key.
-function loopKeyRow() {
-  const { A, B } = editor, n = keyShift(A, B), a = camelotOf(A), b = camelotOf(B);
-  const info = n == null ? "Seam doesn't know the key of both songs." : !n ? `A (${a}) and B (${b}) already share a key, so there's nothing to change.`
-    : `${a} → ${b}: the loop slides ${n > 0 ? 'up' : 'down'} ${Math.abs(n)} semitone${Math.abs(n) > 1 ? 's' : ''}, then holds. Same tempo.${Math.abs(n) > 3 ? " That's a big change, so voices may sound unnatural." : ''} If Stems is on, the drums keep their pitch.`;
-  return `<div class="srow"><span class="lab">Key</span><label class="chk"><input type="checkbox" id="loopKeyChk" ${S.draft.tr.loopKey ? 'checked' : ''} ${n ? '' : 'disabled'}> Slide into the next song's key</label><span class="muted">${esc(info)}</span></div>`;
+// Loop: its pitch, moved by hand or into the incoming song's key, and how it gets there.
+const LOOP_MOVES = [['', 'Slide', 'Moves smoothly, and gets there before the song fades'], ['step', 'Step', 'Goes up or down a little each time the loop starts again'], ['now', 'Right away', 'The loop starts at the new pitch']];
+function setLoopPitch(tr, n) {
+  if (n === true) tr.loopKey = true;
+  else if (n) tr.loopKey = Math.max(-MAX_PITCH, Math.min(MAX_PITCH, n));
+  else { delete tr.loopKey; delete tr.loopMove; }
+}
+function loopFit(A, B, n) {
+  const at = keyAt(camelotOf(A), n), to = camelotOf(B), d = keyShift({ key: { camelot: at } }, { key: { camelot: to } });
+  if (!at || !to || d == null) return "Seam doesn't know the key of both songs, so go by ear.";
+  return `${n ? `The loop ends in ${keyName(at)} (${at})` : `The loop is in ${keyName(at)} (${at})`}, the next song is in ${keyName(to)} (${to})${d ? `, ${Math.abs(d)} semitone${Math.abs(d) > 1 ? 's' : ''} ${d > 0 ? 'higher' : 'lower'}` : ': they match'}.`;
 }
 $('#sheet').addEventListener('change', e => {
   const tr = S.draft?.tr, { id, checked, value } = e.target, chop = e.target.dataset.chop;
-  if (!tr || !chop && !['bassChk', 'revSize', 'loopKeyChk', 'tempoChk', 'loopTimes', 'loopHalve', 'fxAmount'].includes(id)) return;
+  if (!tr || !chop && !['bassChk', 'revSize', 'tempoChk', 'loopTimes', 'loopHalve', 'fxAmount'].includes(id)) return;
   editor.pushUndo();
-  if (id === 'loopKeyChk') { if (checked) tr.loopKey = true; else delete tr.loopKey; }
   if (id === 'tempoChk') tr.tempoMatch = checked;
   if (id === 'loopTimes') setLoop(tr, { ...loopOf(tr), times: +value || null });
   if (id === 'loopHalve') setLoop(tr, { ...loopOf(tr), halving: checked });
@@ -1317,18 +1321,12 @@ $('#sheet').addEventListener('input', e => {
   if (dataset.chop) val.textContent = chopName(CHOPS[+value]);
   if (id === 'revSize') val.textContent = tailText(+value);
 });
-$('#ings').addEventListener('click', e => {
-  const b = e.target.closest('[data-ing]');
-  if (!b || b.disabled) return;
-  sheetIng = sheetIng === b.dataset.ing ? null : b.dataset.ing;
-  if (!sheetIng) $('#sheet').hidden = true;
-  renderControls();
-});
 $('#sheet').addEventListener('click', e => {
-  if (e.target.closest('[data-closesheet]')) { closeSheet(); renderControls(); return; }
-  const cust = e.target.dataset.cust;
-  if (cust) { editor.setCustomize(editor.ing === cust ? null : cust); renderControls(); return; }
   const tr = S.draft?.tr, b = e.target.closest('button'), d = b?.dataset || {};
+  if (!tr) return;
+  if (d.param) { editor.setParam(d.param); renderSheet(); return; }
+  if ('seg' in d) { editor.toggleSeg(); return; }
+  if ('delpt' in d) { editor.deleteSelected(); return; }
   const edit = f => { editor.pushUndo(); f(); tr.auto = false; editor.changed(); };
   if (tr && 'lockbeats' in d) edit(() => { tr.bars = editor.timing.D / (4 * editor.timing.beat); delete tr.seconds; });
   if (tr && 'ones' in d) edit(() => { tr.aOut = Math.max(0, tr.aOut - d.ones * 60 / editor.A.bpm); });
@@ -1336,40 +1334,12 @@ $('#sheet').addEventListener('click', e => {
   if (tr && 'ease' in d) edit(() => { if (d.ease) tr.ease = +d.ease; else delete tr.ease; });
   if (tr && 'fine' in d) edit(() => { tr.aOut = Math.max(0, tr.aOut - d.fine * editor.ra); });
   if (tr && 'len' in d) edit(() => setLoop(tr, +d.len ? { ...loopOf(tr), beats: +d.len } : null));
+  if (tr && 'lp' in d) edit(() => setLoopPitch(tr, d.lp === 'match' ? true : +d.lp));
+  if (tr && 'lm' in d) edit(() => { if (d.lm) tr.loopMove = d.lm; else delete tr.loopMove; });
   if (tr && 'start' in d) edit(() => setLoop(tr, { ...loopOf(tr), start: Math.max(0, (loopOf(tr).start || 0) + +d.start) }));
   if (tr && 'fxbeats' in d) edit(() => { tr.fx = { ...tr.fx, beats: +d.fxbeats }; });
-  const st = d.style;
-  if (st && S.draft) {
-    editor.pushUndo();
-    setStyle(S.draft.tr, sheetIng, st); // a new style drops that ingredient's hand-drawn curves
-    if (editor.ing === sheetIng) editor.setCustomize(sheetIng);
-    editor.changed();
-  }
-});
-
-function renderCurveBar() {
-  const bar = $('#curvebar');
-  if (!editor.ing) { bar.hidden = true; return; }
-  const I = INGREDIENTS[editor.ing];
-  const seg = editor.selSeg();
-  bar.hidden = false;
-  bar.style.setProperty('--c', I.color);
-  bar.innerHTML = `<span class="muted">Customize ${I.label}:</span>` +
-    I.params.map(k => `<button data-param="${k}" class="${editor.param === k ? 'on' : ''}">${PARAMS[k].label}${PARAMS[k].decks === 'a' ? ' (A)' : ''}</button>`).join('') +
-    `<span class="spacer"></span>` +
-    (editor.selPt ? `<button data-seg ${seg ? '' : 'disabled'}>Segment: ${seg === 'eased' ? 'eased → make straight' : 'straight → make eased'}</button><button data-delpt>Delete point</button>` : '<span class="muted">Click a point to select it</span>') +
-    `<button data-resetcurve title="Back to the style's own curves">Reset curves</button><button data-done>Done</button>`;
-}
-$('#curvebar').addEventListener('click', e => {
-  const t = e.target;
-  if (t.dataset.param) { editor.setParam(t.dataset.param); renderCurveBar(); }
-  else if ('seg' in t.dataset) { editor.toggleSeg(); }
-  else if ('delpt' in t.dataset) { editor.deleteSelected(); }
-  else if ('resetcurve' in t.dataset) {
-    editor.pushUndo();
-    for (const k of INGREDIENTS[editor.ing].params) delete S.draft.tr.curves?.[k];
-    editor.changed();
-  } else if ('done' in t.dataset) { editor.setCustomize(null); renderControls(); }
+  if ('reset' in d) { editor.selPt = null; edit(() => resetTool(tr, shownTool())); }
+  if (d.style) edit(() => setStyle(tr, shownTool(), d.style));
 });
 
 $('#fitBtn').addEventListener('click', () => editor.fit());
@@ -1518,22 +1488,29 @@ requestAnimationFrame(frame);
 // next one keeps coming in.
 let loopBarKey = '';
 function renderLoopBar() {
+  if (S.draft && editor.tr && toolShown !== shownTool()) { toolShown = shownTool(); renderControls(); return; }   // playing began or ended
   const el = $('#loopbar'), playing = S.play?.kind === 'mix', live = playing && editor.live, edit = !playing && S.draft && editor.tr;
   if (playing && !live) return;                          // about to start
   el.hidden = !live && !edit;
   if (el.hidden) { loopBarKey = ''; return; }
   const P = edit && loopOf(S.draft.tr), L = edit ? P : engine.looping, v = live?.vA;
   const under = live && S.play.voices.some(o => o.layer && live.now >= o.Ts - 0.5 && live.now < o.end), ok = !!edit || !!L || !under || !!v.out && live.now >= v.out.start;
-  const key = [!!edit, L?.beats, L?.exiting, ok, S.loopIn?.p].join();
+  const semis = edit ? loopShift(editor.A, editor.B, S.draft.tr) : L?.semis || 0;
+  const key = [!!edit, L?.beats, L?.exiting, ok, S.loopIn?.p, semis].join();
   if (key === loopBarKey) return;
   loopBarKey = key;
   const off = ok && !L?.exiting ? '' : 'disabled', b = (l, t, title, cls = '') => `<button data-l="${l}" class="${cls}" title="${title}" ${off}>${t}</button>`;
   el.innerHTML = `<b>Loop</b>${LOOP_LENGTHS.map(n => b(n, beatsLabel(n), `Loop ${beatsLabel(n)} beat${n === 1 ? '' : 's'}${edit && !L ? ' from the marker, or from where the mix starts' : ''}`, L?.beats === n ? 'on' : '')).join('')}${edit ? '' : `<span class="gap"></span>${b('in', 'In', 'Start a loop of your own here', S.loopIn ? 'armed' : '')}${b('out', 'Out', 'End it here and loop it')}`}
-    ${L ? `<span class="gap"></span>${b('half', '÷2', 'Half as long')}${b('dbl', '×2', 'Twice as long')}${b('back', '‹', 'Move the loop a beat earlier')}${b('fwd', '›', 'Move the loop a beat later')}${edit ? b('exit', 'Remove', 'No loop in this transition') : `<button data-l="exit" class="primary" ${L.exiting ? 'disabled' : ''}>${L.exiting ? 'Leaving…' : 'Exit'}</button>`}${LOOP_LENGTHS.includes(L.beats) ? '' : `<span class="muted">${beatsLabel(L.beats)} beats</span>`}` : ok ? '' : '<span class="muted small">Ready when one song plays on its own</span>'}`;
+    ${L ? `<span class="gap"></span>${b('half', '÷2', 'Half as long')}${b('dbl', '×2', 'Twice as long')}${b('back', '‹', 'Move the loop a beat earlier')}${b('fwd', '›', 'Move the loop a beat later')}<span class="gap"></span><span class="muted">Pitch</span>${b('down', '−', 'Loop a semitone lower')}<span class="lpv">${semis ? signed(semis) : '0'}</span>${b('up', '+', 'Loop a semitone higher')}<span class="gap"></span>${edit ? b('exit', 'Remove', 'No loop in this transition') : `<button data-l="exit" class="primary" ${L.exiting ? 'disabled' : ''}>${L.exiting ? 'Leaving…' : 'Exit'}</button>`}${LOOP_LENGTHS.includes(L.beats) ? '' : `<span class="muted">${beatsLabel(L.beats)} beats</span>`}` : ok ? '' : '<span class="muted small">Ready when one song plays on its own</span>'}`;
 }
 function loopEdit(what) {
   const tr = S.draft?.tr, l = tr && loopOf(tr);
   if (!tr || !editor.tr || (!l && !(+what))) return;
+  if (what === 'up' || what === 'down') {
+    const n = loopShift(editor.A, editor.B, tr) + (what === 'up' ? 1 : -1);
+    if (Math.abs(n) > MAX_PITCH) return;
+    editor.pushUndo(); setLoopPitch(tr, n); tr.auto = false; editor.changed(); return;
+  }
   const W = editor.timing.D / editor.timing.beat, at = editor.mark / editor.timing.beat, start = l?.start || 0;
   const next = what === 'exit' ? null : what === 'half' ? { ...l, beats: Math.max(0.125, l.beats / 2) } : what === 'dbl' ? { ...l, beats: Math.min(64, l.beats * 2) }
     : what === 'back' ? { ...l, start: Math.max(0, start - 1) } : what === 'fwd' ? { ...l, start: Math.max(start, Math.min(W - Math.min(l.beats, W), start + 1)) }
@@ -1552,6 +1529,7 @@ async function loopDo(what) {
   let r;
   if (typeof what === 'object') r = await engine.liveLoop(v, what);   // dragged on the waveform
   else if (what === 'exit') { const vs = await engine.exitLoop(); if (Array.isArray(vs) && S.play === play) play.voices = vs; return; }
+  else if (what === 'up' || what === 'down') { const n = (L?.semis || 0) + (what === 'up' ? 1 : -1); if (!L || Math.abs(n) > MAX_PITCH) return; r = await engine.loopPitch(n); }
   else if (what === 'in') { S.loopIn = S.loopIn ? null : { v, p: here }; return; }
   else if (what === 'out') {
     if (S.loopIn?.v.track !== v.track) { toast('Tap In where the loop should start, then Out where it should end.'); return; }

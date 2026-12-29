@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="theme-color" content="#0e1016">
+<meta name="theme-color" content="#0f1a16">
 <title>Seam</title>
 <meta name="claude:search" content="Song transition editor and DJ mixing app. Add audio files, order them in a playlist, and edit or auto-plan beat-matched transitions on waveforms with chops, filters, reverb, effects, loops and stems. An Ideas panel suggests songs to mix next by sound, tempo, key, energy and mood. Dark interface with three decks on frequency or stem-coloured waveforms.">
 <link rel="stylesheet" href="css/style.css">
@@ -24,19 +24,20 @@
           <label class="chk" title="On: songs blend with their transitions. Off: they play back to back."><input type="checkbox" id="mixOn" checked> Mix the songs</label>
           <label class="chk" title="Play in a new order each time, with Auto transitions"><input type="checkbox" id="shuffleChk"> Shuffle play</label>
           <hr>
+          <button id="forgetTaste" title="Auto learns from the transitions you save. This starts it from scratch.">Forget what Auto learned</button>
           <button id="deleteMix" class="danger-t">Delete mix</button>
         </div>
       </details>
     </div>
     <div class="transport">
-      <button id="startBtn" class="icon" title="Back to the start of the set" aria-label="Back to the start of the set">⏮</button>
+      <button id="startBtn" class="icon" title="Back to the start of the set" aria-label="Back to the start of the set"><svg viewBox="0 0 20 20" width="16" height="16" fill="currentColor" aria-hidden="true"><rect x="3" y="4" width="2.4" height="12" rx="1"/><path d="M16.5 4.9v10.2a.8.8 0 0 1-1.2.7L7 10.7a.8.8 0 0 1 0-1.4l8.300-5.100a.8.8 0 0 1 1.200.7z"/></svg></button>
       <button id="playBtn" class="primary" title="Play from the marker (Space)">▶ Play</button>
-      <button id="skipBtn" class="icon" title="Next song" aria-label="Next song">⏭</button>
+      <button id="skipBtn" class="icon" title="Next song" aria-label="Next song"><svg viewBox="0 0 20 20" width="16" height="16" fill="currentColor" aria-hidden="true"><rect x="14.600" y="4" width="2.4" height="12" rx="1"/><path d="M3.500 4.900v10.200a.8.8 0 0 0 1.200.7l8.300-5.100a.8.8 0 0 0 0-1.400L4.700 4.200a.8.8 0 0 0-1.200.7z"/></svg></button>
       <span id="clock" class="clock">0:00.0</span>
       <span id="nowPlaying" class="muted np"></span>
     </div>
     <label class="switch" title="Just before each mix, the song that's playing eases to the next song's tempo so their beats line up. Tempos far apart lock at half or double time, or a triplet feel. The key never changes."><input type="checkbox" id="syncOn"><span></span>Beat sync</label>
-    <label class="vol" title="Master volume"><span aria-hidden="true">🔊</span><input aria-label="Master volume" type="range" id="master" min="0" max="1" step="0.01" value="0.9"></label>
+    <label class="vol" title="Master volume"><svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true"><path d="M3 8v4h3l4 3.500v-11L6 8z" fill="currentColor"/><path d="M13 7.200a4 4 0 0 1 0 5.600M15.200 5a7 7 0 0 1 0 10" fill="none" stroke="currentColor" stroke-width="1.600" stroke-linecap="round"/></svg><input aria-label="Master volume" type="range" id="master" min="0" max="1" step="0.01" value="0.9"></label>
   </header>
 
   <main>
@@ -101,20 +102,18 @@
           <div class="ptabs" id="ptabs" role="tablist"><button data-tab="decks" role="tab">Decks</button><button data-tab="mix" role="tab">Mix</button><button data-tab="list" role="tab">Playlist</button></div>
           <div class="ed-title"><span id="edSub"></span></div>
           <details class="menu" id="winMenu"><summary title="Another window between these songs, or a jump inside one of them">+ Window</summary><div class="menu-pop"></div></details>
-          <div class="presets" id="presets"></div>
-          <span id="noGrid" class="muted small"></span>
+          <button id="autoBtn">Auto</button>
+          <span id="autoSays" class="muted small"></span>
           <span class="spacer"></span>
+          <span class="wavebar"><span class="zoom"><button id="zoomOut" title="Zoom out (−)" aria-label="Zoom out">−</button><input id="zoomR" type="range" min="0" max="1" step="0.005" aria-label="Zoom" title="Zoom"><button id="zoomIn" title="Zoom in (+)" aria-label="Zoom in">+</button><button id="fitBtn" title="Show the whole transition">Fit</button></span><span class="seg" id="waveSeg" role="group" aria-label="Waveform colours"><button data-wave="freq" title="Colour by frequency: bass red, mids green, highs blue">Frequency</button><button data-wave="stems" title="Colour by stem, once a song has AI stems: drums yellow, bass red, vocals green, the rest blue">Stems</button></span></span>
           <span id="edDirty" class="dirty" hidden>Unsaved</span>
-          <button id="edUndo" class="icon" title="Undo (⌘Z / Ctrl+Z)" aria-label="Undo">↶</button>
+          <button id="edUndo" class="icon" title="Undo (⌘Z / Ctrl+Z)" aria-label="Undo"><svg viewBox="0 0 20 20" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 4 3.500 7.500 7 11"/><path d="M4 7.500h7.500a4.500 4.500 0 0 1 0 9H8"/></svg></button>
           <button id="edSave" class="primary" disabled>Save</button>
         </div>
         <div class="overs"></div>
-        <div class="wavebar">
-          <span class="seg" id="waveSeg" role="group" aria-label="Waveform colours"><button data-wave="freq" title="Colour by frequency: bass red, mids green, highs blue">Frequency</button><button data-wave="stems" title="Colour by stem, once a song has AI stems: drums yellow, bass red, vocals green, the rest blue">Stems</button></span>
-          <span class="spacer"></span>
-          <span class="zoom"><button id="zoomOut" title="Zoom out (−)" aria-label="Zoom out">−</button><input id="zoomR" type="range" min="0" max="1" step="0.005" aria-label="Zoom" title="Zoom"><button id="zoomIn" title="Zoom in (+)" aria-label="Zoom in">+</button><button id="fitBtn" title="Show the whole transition">Fit</button></span>
-        </div>
+        <div class="tools" id="tools" role="tablist" aria-label="What to change in this mix"></div>
         <div class="loopbar" id="loopbar" hidden></div>
+        <div class="sheet" id="sheet"></div>
         <div class="stage">
           <div class="panels">
             <div class="dk d1" id="deck1"></div>
@@ -123,11 +122,7 @@
           </div>
           <div class="canvasWrap"><canvas id="edCanvas"></canvas><canvas id="edOverlay"></canvas></div>
         </div>
-        <div class="picks" id="picks" hidden></div>
-        <div class="ings" id="ings"></div>
-        <div class="sheet" id="sheet" hidden></div>
-        <div class="curvebar" id="curvebar" hidden></div>
-        <details class="help"><summary>How to edit on the decks</summary><p class="hint">The slider on each deck sets that song's tempo (the key stays the same). Tap its key, such as <b>Am 8A</b>, to move the song up to 12 semitones up or down (the speed stays the same). Click a waveform, or the ruler above it, to place the marker: <b>Play</b> starts there. The two whole songs on top work the same way, also while playing. Drag inside the yellow window to choose where a song mixes out or in. Drag a waveform outside it to slide the song. Both snap to beats; hold Alt for free. Drag either yellow edge to make the mix any length; both songs stay where they are. The yellow edges on the two whole songs on top do the same, a beat at a time; drag the window itself there to move it, a bar at a time. <b>+ Window</b> goes back to the first song and into the second again, or jumps from one part of a song to another. Each window has a number on the songs on top: click one to open it. Click a coloured flag to mix at that part. Tap a <b>Loop</b> length to loop the outgoing song from the marker. Drag either side of the green window for the loop's length, or the window itself to choose what repeats; both work while it plays too. On Deck 3, drag a clip to move it, its ends to trim it, and click its small overview to pick which part plays. <b>Chop</b> has a slider for each song. In Customize, for filters, reverb, chops and more, drag points on the waveforms; double-click adds one, double- or right-click removes one. Zoom with the slider, <b>+</b> and <b>−</b>, a pinch or ⌘-scroll; scroll sideways to pan.</p></details>
+        <details class="help"><summary>How it works</summary><p class="hint"><b>Curves.</b> Tap a button above the waveforms and its curve is ready on both songs. Drag the line anywhere to bend it. Double-click a point to remove it. Points snap to beats; hold Alt for free. <b>The mix.</b> Drag inside the green window to choose where a song leaves or comes in, and its edges for the length. Drag a waveform outside it to slide the song. The two whole songs on top work the same way. <b>Playing.</b> Click a waveform to place the marker, and Play starts there. L loops 4 beats, Space plays and stops.</p></details>
       </div>
       <div class="empty" id="emptyEd"></div>
     </section>

@@ -4,7 +4,7 @@
 //
 // A curve is a list of points {t, v, seg?}: t is 0..1 across the overlap window, v is 0..1,
 // and seg says how the segment that STARTS at the point is drawn ('linear' by default,
-// 'eased' = S-curve, 'sinIn' / 'sinOut' = equal-power quarter-sine shapes).
+// 'smooth' = bends through its points, 'eased' = S-curve, 'sinIn' / 'sinOut' = equal-power quarter-sine shapes).
 
 import { PRESETS as LEGACY } from './legacy-presets.js';
 
@@ -17,8 +17,16 @@ export const SEGS = {
   eased: u => u * u * (3 - 2 * u),
   sinIn: u => Math.sin(u * Math.PI / 2),        // fast start, slow finish
   sinOut: u => 1 - Math.cos(u * Math.PI / 2),   // slow start, fast finish
+  smooth: u => u,                               // one line bent through its points: see bend()
 };
 
+// Between points i-1 and i of a line that bends smoothly through all its points and never overshoots one.
+function bend(pts, i, u) {
+  const slope = j => { const a = pts[j - 1], b = pts[j]; return a && b && b.t > a.t ? (b.v - a.v) / (b.t - a.t) : null; };
+  const at = j => { const l = slope(j), r = slope(j + 1); return l == null || r == null ? l ?? r ?? 0 : l * r <= 0 ? 0 : 2 * l * r / (l + r); };
+  const a = pts[i - 1], b = pts[i], d = b.t - a.t, m0 = at(i - 1) * d, m1 = at(i) * d, u2 = u * u, u3 = u2 * u;
+  return (2 * u3 - 3 * u2 + 1) * a.v + (u3 - 2 * u2 + u) * m0 + (3 * u2 - 2 * u3) * b.v + (u3 - u2) * m1;
+}
 export function evalCurve(pts, t) {
   if (t <= pts[0].t) return pts[0].v;
   for (let i = 1; i < pts.length; i++) {
@@ -26,6 +34,7 @@ export function evalCurve(pts, t) {
       const a = pts[i - 1], b = pts[i];
       const d = b.t - a.t;
       if (d <= 0) return b.v;
+      if (a.seg === 'smooth') return bend(pts, i, (t - a.t) / d);
       const f = SEGS[a.seg] || SEGS.linear;
       return a.v + (b.v - a.v) * f((t - a.t) / d);
     }

@@ -81,48 +81,50 @@ else in Seam works as before.
 
 Seven ingredients, each set to one style:
 
-| Ingredient | Styles |
-|---|---|
-| Volume | Stop then restart, Swap at the end, Swap halfway, Smooth crossfade, Overlap, Fade in fade out, Cut in fade out, Fade in cut out, Center cut, Crossfade, Fade in fast out |
-| Chop (both songs) | Cuts a song in and out on the beat. A slider per song: Off, or a cut every 1, ½, ¼ or ⅛ beat. Customize draws how deep the cuts go |
-| Filter (resonant low/high-pass) | Low/high pass in, out and combinations, High pass half out, Noise out end (white-noise riser), None |
-| Reverb (both songs) | Reverb in, out and both, Wash at the end, None. Customize draws how much; a slider sets the room, ringing for 1 to 4 seconds |
-| Effects (outgoing song only) | Echo the last beat, Short room, Off. Quiet, without bass, and gone within a second; set the amount, and the step for the echo |
-| Loop (outgoing song) | Any length from ⅛ to 64 beats, starting on any beat of the mix, a set number of times or until the mix ends, and optionally halving as it goes |
+Tap a button above the waveforms and its curves are on both songs, ready to drag. Each button draws its own curves.
 
-- **Loop → Slide into the next song's key** slides the loop's pitch, over the mix, until it shares every note with the
-  incoming song (the same Camelot number), by at most 6 semitones, and holds it there. The tempo doesn't change.
-  If **Stems** is on, the drums keep their pitch and only the rest moves.
-- **Volume → Hand the bass over** keeps to one song's bass at a time. It is what is left of the EQ card: the picker
-  still chooses how the bass changes hands, and mixes saved with other EQ styles still play them.
-- There are no preset buttons: pick **Auto**, or set each ingredient yourself.
-  Choosing one keeps the position and length. **Auto** resets everything (position, length and styles)
-  from both songs' analysis.
-- **Customize** in an ingredient's sheet lets you drag its curves. Points snap to beats and the midpoint
-  (hold Alt for free), double-click adds a point, double- or right-click removes one, and each segment
-  can be eased or straight. Choosing a new style drops that ingredient's hand-drawn curves.
+| Button | What it does |
+|---|---|
+| Volume | How the two songs cross over. **One bass at a time** swaps the bass halfway |
+| Filter | Low-pass, high-pass and a white-noise riser |
+| Reverb | How much room each song is in; a slider sets its size, ringing for 1 to 4 seconds |
+| Effects (outgoing song) | Echo or Room, on its last beat unless you draw the send yourself. Quiet, and without bass |
+| Chop | Cuts a song in and out every 1, ½, ¼ or ⅛ beat, as deep as you draw |
+| Stems | Drums, bass, vocals and the rest, each with its own volume |
+| Loop (outgoing song) | ⅛ to 64 beats from any beat of the mix, a number of times or until it ends, optionally halving |
+| Beat | How the beats lock, and fine nudges by ear |
+
+- **Loop → Pitch** moves the loop up to 12 semitones up or down at the same speed. **Match the next song** picks the
+  shift that makes it share every note with the incoming song (the same Camelot number, at most 6 semitones). It can
+  slide there, step a little each time the loop comes round, or start there. The loop bar has the same − and +, also
+  while the mix plays: then the loop changes on its next beat, for that play only, and a loop outside a mix goes back to
+  the song's own pitch when you leave it. If **Stems** is on, the drums keep their pitch and only the rest moves.
+- There are no presets. **Auto** sets everything from both songs' analysis; tap it again for another take. It learns from
+  the transitions you save (**⋯ → Forget what Auto learned** starts it over). **Reset** clears one button.
+- **Curves**: drag the line anywhere to bend it there. Points snap to beats and the midpoint (hold Alt for free).
+  Double-click or right-click a point to remove it; a line can leave a point smoothly or straight.
 - **The decks** show one waveform per song, coloured by **Frequency** (bass red, mids green, highs blue)
   or by **Stems** (drums yellow, bass red, vocals green, the rest blue). Songs take Deck 1 and Deck 2 in
   turn. While the mix plays, the same decks scroll along.
 - **Drums, Bass, Vocals, Other** on Deck 1 and Deck 2 switch that part of the song off or on, for the whole song in
-  this mix, also while it plays. The waveform shows what is left. A **Stems** style in the transition works on top of it.
-- **The marker**: click a waveform, the ruler, or either whole song on top to place it. **▶ Play** starts
+  this mix, also while it plays. The waveform shows what is left. The **Stems** curves work on top of it.
+- **The marker**: click a waveform, the ruler, or either whole song on top to place it. **Play** starts
   there and carries on through the set. While it plays, a click in the same places jumps there.
 - **Zoom** with the slider, `+` and `-`, a pinch or ⌘-scroll, also while playing. **Fit** shows the whole transition.
 - **Deck 3** plays part of any song on top, locked to the beat of the song under it, also through Beat
   sync. Add one with **Deck 3** in the library (while playing, it comes in on the next bar), then drag
   it, trim its ends, and switch its drums, bass, vocals and other parts on or off.
 - **Loop windows**: with the mix stopped, tap a **Loop** length to loop the outgoing song from the marker
-  (or from where the mix starts). It is saved with the transition. Drag either side of the green window for
+  (or from where the mix starts). It is saved with the transition. Drag either side of the blue window for
   its length, or the window itself to choose what repeats. It snaps to beats, and to quarters when zoomed in.
-- **Live loops**: while the mix plays, tap a length, or In and Out. ÷2, ×2, ‹ and › change
+- **Live loops**: the loop bar comes up when the mix plays. Tap a length, or In and Out. ÷2, ×2, ‹ and › change
   it in time. `L` starts and leaves a 4-beat loop. During a transition the outgoing song
   loops while the next one keeps coming in; the loop is for that play only and isn't saved. The
-  green window can be dragged as it goes round; the change is heard when you let go.
+  blue window can be dragged as it goes round; the change is heard when you let go.
 - **Beat** shows whether the drums are locked and whether both songs' 1s land together, with one tap to
   line them up. Pick the ratio, and how long the song before takes to ease over.
 - The library folds away with the button at the top left or `[`.
-- **Length**: drag either yellow edge to any length, on the decks or on the two whole songs on top (there it
+- **Length**: drag either green edge to any length, on the decks or on the two whole songs on top (there it
   moves a beat at a time; hold Alt for free). The songs stay where they are. Drag
   either waveform to move it (snaps to beats), or nudge it 10 ms at a time.
 - **Tempo**: the slider on each deck speeds that song up or slows it down, up to 20% either way, also while
@@ -176,3 +178,15 @@ against the real audio graph with an offline render, plus unit tests.
 - **The time-stretch is a simple one (WSOLA).** Under about 6% it is clean; near the 10% limit you may
   hear some smearing on sustained notes.
 - Everything is stored in this browser (IndexedDB). Export / Import moves a mix as `.json`.
+
+## The Mac app
+
+`mac/build.sh /Applications` makes `Seam.app` from this folder: the same Seam in a window of its own, with no
+browser and, after the first song you add, no internet. It needs macOS 14 on Apple silicon or Intel and Apple's
+command line tools, nothing else. Songs and mixes are kept in the app's own storage, apart from any browser's.
+
+- `mac/main.swift`: the window, the menus, and Seam's files served to it.
+- `mac/split.swift`, `mac/model.swift`: AI stems without the browser. The same two models as on the website, run
+  on the graphics chip with Apple's MPSGraph.
+- `Seam.app/Contents/MacOS/Seam --check <folder> <page> <script>` opens a page of a working copy inside the app and
+  prints what the script returns, for example to run `tests/index.html` there.

@@ -15,9 +15,13 @@ const VOICE = 'https://huggingface.co/musetric/mel-band-roformer-duality-student
 export const VOICE_MODEL = { graph: { url: VOICE, size: 5539495 }, data: { url: VOICE + '.data', name: 'duality_student_core_t1100.onnx.data', size: 213244940 } };
 const MODEL_SIZE = 180534758;
 export const ORT_URL = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/ort.webgpu.bundle.min.mjs';
+// The Mac app fetches the same models, keeps them on disk and runs them itself (mac/main.swift).
+const APP = globalThis.location?.protocol === 'seam:';
+const via = url => (APP ? `seam://app/_kept/${url.slice(8)}` : url);
 const SPLIT_V = 2;            // how songs are split: 1 = HTDemucs alone, 2 = the voice model first
 // The voice model needs a graphics chip that can do 16-bit sums, and more memory than phones give a page.
 async function canVoice() {
+  if (APP) return true;
   if (PHONE || !navigator.gpu) return false;
   try { return !!(await navigator.gpu.requestAdapter())?.features.has('shader-f16'); } catch (e) { return false; }
 }
@@ -123,7 +127,7 @@ export class AiStems {
     this.loadP = new Promise((resolve, reject) => { this.loadWait = { resolve, reject }; });
     this.loadP.catch(() => { this.loadP = null; });
     this.model.state = 'downloading'; this.model.error = null; this.emit('model');
-    this.ensureWorker().postMessage({ type: 'load', modelUrl: MODEL_URL, modelSize: MODEL_SIZE, ortUrl: ORT_URL, voiceModel: this.voice ? VOICE_MODEL : null });
+    this.ensureWorker().postMessage({ type: 'load', modelUrl: via(MODEL_URL), modelSize: MODEL_SIZE, ortUrl: ORT_URL, voiceModel: this.voice ? { graph: { ...VOICE_MODEL.graph, url: via(VOICE_MODEL.graph.url) }, data: { ...VOICE_MODEL.data, url: via(VOICE_MODEL.data.url) } } : null });
     return this.loadP;
   }
 

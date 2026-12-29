@@ -38,6 +38,49 @@ async function missing(files) {
   return n;
 }
 
+// In the Mac app: the same models and steps, but the app itself does it all (mac/split.swift), which is faster
+// and leaves this page's memory alone.
+const IN_APP = location.protocol === 'seam:';
+async function loadInApp({ modelUrl, modelSize, voiceModel }) {
+  const files = [[modelUrl, modelSize], [voiceModel.graph.url, voiceModel.graph.size], [voiceModel.data.url, voiceModel.data.size]], todo = [];
+  for (const [url, size] of files) if (!(await fetch(url, { method: 'HEAD' })).ok) todo.push([url, size]);
+  const total = todo.reduce((n, [, size]) => n + size, 0);
+  let got = 0;
+  for (const [url] of todo) {
+    const res = await fetch(url);
+    if (!res.ok) throw new Error(`Model download failed (${res.status})`);
+    for (const rd = res.body.getReader();;) { const { done, value } = await rd.read(); if (done) break; got += value.length; postMessage({ type: 'download', got, total, cached: false }); }
+  }
+  backend = 'mac';
+  postMessage({ type: 'ready', backend, voice: true });
+}
+async function splitInApp({ id, L, R }) {
+  const n = L.length, song = new Float32Array(2 * n);
+  song.set(L); song.set(R, n);
+  const res = await fetch('/_split', { method: 'POST', body: song.buffer });
+  if (!res.ok) throw new Error(`the app answered ${res.status}`);
+  // Numbers: progress, then 2 and the stems, or -1 and what went wrong (see mac/main.swift).
+  const all = new Uint8Array(6 * n * 4), rest = [], rd = res.body.getReader();
+  let state = 0, at = 0, few = new Uint8Array(0);
+  for (;;) {
+    let { done, value: v } = await rd.read();
+    if (done) break;
+    if (!state) {
+      if (few.length) { const j = new Uint8Array(few.length + v.length); j.set(few); j.set(v, few.length); v = j; few = new Uint8Array(0); }
+      let i = 0;
+      while (!state && i + 4 <= v.length) { const x = new DataView(v.buffer, v.byteOffset + i, 4).getFloat32(0, true); i += 4; if (x > 1 || x < 0) state = x; else postMessage({ type: 'progress', id, progress: x }); }
+      v = v.slice(i);
+      if (!state) { few = v; continue; }
+    }
+    if (state < 0) rest.push(v); else { all.set(v, at); at += v.length; }
+  }
+  if (state < 0) throw new Error(await new Blob(rest).text());
+  if (at !== all.length) throw new Error('the split was cut short');
+  const part = i => new Float32Array(all.buffer.slice(i * n * 4, (i + 1) * n * 4));
+  const out = Object.fromEntries(['drums', 'bass', 'vocals'].map((k, i) => [k, { L: part(2 * i), R: part(2 * i + 1) }]));
+  postMessage({ type: 'done', id, stems: out, v: 2 }, Object.values(out).flatMap(s => [s.L.buffer, s.R.buffer]));
+}
+
 async function load({ modelUrl, modelSize, ortUrl, voiceModel }) {
   const ort = await import(ortUrl);
   ort.env.wasm.wasmPaths = ortUrl.replace(/[^/]+$/, '');
@@ -70,9 +113,10 @@ self.onmessage = async e => {
   const m = e.data;
   try {
     if (m.type === 'load') {
-      loading = loading || load(m);
+      loading = loading || (IN_APP ? loadInApp : load)(m);
       await loading;
     } else if (m.type === 'separate') {
+      if (IN_APP) { await loading; return await splitInApp(m); }
       if (!proc) await loading;
       const tell = (from, to) => p => postMessage({ type: 'progress', id: m.id, progress: from + (to - from) * p });
       let v = null;

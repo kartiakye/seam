@@ -4,8 +4,8 @@ import { analyze, keyFromSamples, camelot, loudness, fft, GRID_OK } from '../js/
 import { Engine, renderOffline, loopBuffer, limiter, loudGain, TARGET_LUFS, stemRegions } from '../js/engine.js';
 import { splitRegion, regionSlice, STEMS } from '../js/stems.js';
 import { AiStems, stemPeaks } from '../js/aistems.js';
-import { buildTimeline, transitionTiming, posAt, rateAt, timeAtPos, syncMatch, keyShift, keyAt, keyName, syncRatios, keepPlace, mixLoop, heardPos, unlooped, loopNow } from '../js/timeline.js';
-import {
+import { buildTimeline, transitionTiming, posAt, rateAt, timeAtPos, syncMatch, keyShift, keyAt, keyName, syncRatios, keepPlace, mixLoop, heardPos, unlooped, loopNow, pitchLoop, loopSemis } from '../js/timeline.js';
+import { PARAMS,
   evalCurve, applyPreset, setLoop, loopOf, loopPlan, setStyle, transitionLabel, validateTransition, migrateTransition, resolveCurves, PRESETS, setCurve, STEM_KEYS, setChop, chopOf, reverbOf, matchPreset,
 } from '../js/curves.js';
 import { PRESETS as LEGACY } from '../js/legacy-presets.js';
@@ -251,7 +251,7 @@ await test('Mix window: either edge drags to any length, and both songs stay whe
     const ed = new Editor(host.querySelector('#ed'), { onChange() {}, onTrackChange() {}, sync: () => sync });
     ed.cv.setPointerCapture = () => {};
     ed.set(gridded(b), gridded(b, bpmB), t); ed.size(800, ed.cssH); ed.fit();
-    const ev = x => { const r = ed.cv.getBoundingClientRect(); return { button: 0, type: 'pointerup', pointerId: 1, pointerType: 'mouse', clientX: r.left + x, clientY: r.top + 180 }; };
+    const ev = x => { const r = ed.cv.getBoundingClientRect(); return { button: 0, type: 'pointerup', pointerId: 1, pointerType: 'mouse', clientX: r.left + x, clientY: r.top + ed.lanes[1][0] - 3 }; };
     const gap = () => ed.pos(ed, 'b', 0.01) - ed.pos(ed, 'a', 0.01) * ed.timing.r / ed.ra;   // where B sits against A
     const drag = (from, dx) => { const x = ed.x(from); ed.down(ev(x)); ed.move(ev(x + dx)); ed.up(ev(x + dx)); };
     const D0 = ed.timing.D, g0 = gap(), pps = ed.view.pps;
@@ -448,7 +448,7 @@ await test('Loop window: its sides set the length and the middle moves it, on th
     const ed = new Editor(host.querySelector('#ed'), { onChange() {}, onTrackChange() {} }), A = gridded(b), B = gridded(b, bpmB);
     ed.cv.setPointerCapture = () => {};
     setLoop(t, { beats: 8, start: 4 });
-    ed.set(A, B, t); ed.size(800, ed.cssH); ed.fit(); ed.draw();
+    ed.setTool('loop'); ed.set(A, B, t); ed.size(800, ed.cssH); ed.fit(); ed.draw();
     const y = ed.laneOf('a')[0] + 20, aOut = t.aOut, D = ed.timing.D, px = ed.timing.beat * ed.view.pps;
     const ev = x => { const r = ed.cv.getBoundingClientRect(); return { button: 0, type: 'pointerup', pointerId: 1, pointerType: 'mouse', clientX: r.left + x, clientY: r.top + y }; };
     const drag = (beat, by) => { const x = ed.x(beat * ed.timing.beat); ed.down(ev(x)); ed.move(ev(x + by * px)); ed.up(ev(x + by * px)); return { ...loopOf(t) }; };
@@ -704,6 +704,56 @@ for (const sync of [false, true]) {
     };
   });
 }
+
+await test('Curves: press the line to add a point, and it bends smoothly without passing its points', () => {
+  const pts = [{ t: 0, v: 1, seg: 'smooth' }, { t: 0.3, v: 0.9, seg: 'smooth' }, { t: 0.6, v: 0.2, seg: 'smooth' }, { t: 1, v: 0 }], at = i => evalCurve(pts, i / 1000);
+  let kink = 0, up = 0;
+  for (let i = 1; i < 1000; i++) { kink = Math.max(kink, Math.abs(at(i + 1) - 2 * at(i) + at(i - 1))); up = Math.max(up, at(i) - at(i - 1)); }
+  const host = document.createElement('div');
+  host.innerHTML = `<div class="ed-title"><span></span></div><div class="stage"><div class="panels"><div class="dk d1" id="deck1"></div><div class="dk d2" id="deck2"></div><div class="dk d3" id="deck3"></div></div><div class="canvasWrap" style="width:800px"><canvas id="edCanvas"></canvas><canvas id="edOverlay"></canvas></div></div>`;
+  document.body.appendChild(host);
+  const ed = new Editor(host, { onChange() {}, onTrackChange() {} }), A = track(clickBuf(60, 120), 'A'), B = track(clickBuf(60, 120), 'B'), t = tr({ aOut: 30, bIn: 0, bars: 4, styles: { volume: 'smooth', effect: 'none', filter: 'none' } });
+  ed.set(A, B, t); ed.cssW = 800; ed.fit();
+  const r = ed.cv.getBoundingClientRect(), ev = (x, y) => ({ button: 0, pointerId: 1, pointerType: 'mouse', clientX: r.left + x, clientY: r.top + y, type: 'pointerup' });
+  ed.cv.setPointerCapture = () => {};
+  const drag = (side, u, v) => { const x = ed.x(u * ed.timing.D), y = ed.vY(side, evalCurve(ed.curves[ed.param][side], u)); ed.down(ev(x, y)); ed.move(ev(x, ed.vY(side, v))); ed.up(ev(x, ed.vY(side, v))); };
+  drag('a', 0.5, 0.25); const vol = evalCurve(ed.curves.vol.a, 0.5), n = t.curves.vol.a.length;
+  ed.setTool('filter'); drag('b', 0.5, 0.4); const lp = evalCurve(ed.curves.lp.b, 0.5);
+  ed.setTool('effect'); drag('a', 0.5, 0.8); const fx = t.styles.effect;
+  ed.popUndo(); const back = t.styles.effect; host.remove();
+  return { ok: kink < 2e-4 && up <= 1e-9 && near(vol, 0.25, 0.01) && n === 3 && near(lp, 0.4, 0.01) && fx === 'echo' && back === 'none', detail: `sharpest turn ${kink.toExponential(1)}; volume pulled to ${vol.toFixed(2)}, low-pass to ${lp.toFixed(2)}, drawing the send turned on: ${fx}` };
+});
+
+await test('Loop pitch: any shift, sliding, stepping each time round or right away, from where the loop begins', async () => {
+  const bA = clickBuf(70, 120, [440]), quiet = makeBuf(60, () => 0), mk = b => ({ ...track(b), bpm: 120, firstBeat: 0, gridConfidence: 1 });
+  const A = mk(bA), B = mk(quiet), tone = (x, a) => { let bf = 0, bv = -1; for (let f = 200; f <= 900; f += 1) { const p = goertzel(x, f, a, a + 0.3); if (p > bv) { bv = p; bf = f; } } return 12 * Math.log2(bf / 440); };
+  const go = async o => {
+    const t = tr({ aOut: 32, bIn: 0, bars: 8, ...o, styles: { volume: 'cutInFadeOut' } }); setLoop(t, { beats: 4, start: 4 });
+    const vs = buildTimeline([A, B], [t]), r = await renderOffline(vs, new Map([[A.id, bA], [B.id, quiet]]), { from: vs[1].Ts, dur: 12, sampleRate: SR });
+    return { x: r.getChannelData(0), k: vs[0].out.loopKey, v: vs[0] };
+  };
+  const now = await go({ loopKey: -5, loopMove: 'now' }), step = await go({ loopKey: 4, loopMove: 'step' }), up = await go({ loopKey: 12, loopMove: 'now' }), slide = await go({ loopKey: 2 });
+  const n = [1.6, 2.1, 8.1].map(a => tone(now.x, a)), s = [1.1, 2.1, ...step.k.at.map(u => u * 16 + 0.1)].map(a => tone(step.x, a)), u = tone(up.x, 4.1), sl = [1.6, slide.k.reach * 16 + 0.1].map(a => tone(slide.x, a));
+  const whole = s.every(q => near(q, Math.round(q), 0.15)) && s.every((q, i) => !i || q >= s[i - 1] - 0.1) && step.k.at.every(q => near((q * 32) % 4, 0, 1e-6));
+  // changed as it plays: on the next beat, and back again
+  const v1 = pitchLoop(now.v, now.v.out.start + 5.2, 3), v2 = pitchLoop(v1, v1.out.start + 8.2, 0), at = q => loopSemis(v2.out.loopKey, q / 16);
+  return { ok: near(n[0], 0, 0.1) && near(n[1], -5, 0.15) && near(n[2], -5, 0.15) && whole && near(s.at(-1), 4, 0.15) && near(u, 12, 0.15) && near(sl[0], 0, 0.1) && near(sl[1], 2, 0.15) && [at(1), at(5), at(6), at(9)].join() === '0,-5,3,0' && !pitchLoop(now.v, now.v.out.start + 0.5, 3) && unlooped(v2).out === now.v.out,
+    detail: `right away ${n.map(q => q.toFixed(1)).join(' → ')}; steps ${s.map(q => q.toFixed(1)).join(' → ')}; slide ${sl.map(q => q.toFixed(1)).join(' → ')}; an octave up ${u.toFixed(2)}` };
+});
+
+await test('Loop pitch while it plays on its own: the right note, no click where it comes round, quick to make', async () => {
+  const b = makeBuf(40, t => 0.3 * Math.sin(2 * Math.PI * 440 * t)), ctx = new OfflineAudioContext(2, 1, SR), got = [];
+  for (const [beats, semis] of [[4, 3], [0.5, -4], [32, 7]]) {
+    const t0 = performance.now(), lb = Engine.prototype.loopAudio.call({ ctx }, b, 4, beats * 0.5, 1, semis), ms = performance.now() - t0, z = lb.getChannelData(0), n = z.length;
+    const twice = Float32Array.from({ length: 2 * n }, (_, i) => z[i % n]), f0 = 440 * 2 ** (semis / 12), jump = i => Math.abs(twice[i + 1] - 2 * twice[i] + twice[i - 1]);
+    let seam = 0, rest = 0, sq = 0;
+    for (let i = n - 300; i < n + 300; i++) seam = Math.max(seam, jump(i));
+    for (let i = 2; i < n - 300; i++) rest = Math.max(rest, jump(i));
+    for (const q of z) sq += q * q;
+    got.push({ beats, ms, n: n === Math.round(beats * 0.5 * SR), p: goertzel(z, f0, 0, n / SR) > 5 * goertzel(z, 440, 0, n / SR), seam: seam / Math.max(rest, 1e-9), rms: Math.sqrt(sq / n) / (0.3 / Math.SQRT2) });
+  }
+  return { ok: got.every(g => g.n && g.p && g.seam < 1.6 && g.rms > 0.85 && g.ms < 3000), detail: got.map(g => `${g.beats} beats: seam ${g.seam.toFixed(2)} of the rest, level ${g.rms.toFixed(2)}, ${g.ms.toFixed(0)} ms`).join('; ') };
+});
 
 await test('Loop key: split drums keep their pitch, the other stems move, and nothing is lost', async () => {
   const bA = clickBuf(70, 120, [440]), A = { ...track(bA), bpm: 120, firstBeat: 0, gridConfidence: 1, key: { camelot: '8B' } }, B = { ...track(makeBuf(60, () => 0)), bpm: 120, firstBeat: 0, gridConfidence: 1, key: { camelot: '5B' } };
@@ -1363,6 +1413,20 @@ await test('Seeking: a pitched song\'s stems are made once, nothing is made agai
   slow = 0; await e.voiceBuffer(plan(45, { vocals: 0 })[0]); const kept = grains === 1;
   e.stop(); e.free(); const left = e.pitchedStems.size + e.pitched.size; e.ctx.close();
   return { ok: worst < 1e-5 && same && during && after && kept && left === 0, detail: `stems add up to the song within ${worst.toExponential(0)}; ${JSON.stringify({ same, during, after, kept, left })}` };
+});
+
+await test('Waveforms: the bass handover works without its three yellow lines; curves you can edit are still drawn', async () => {
+  const host = document.getElementById('hidden');
+  host.innerHTML = '<div id="ed"><div class="overs"></div><div id="deck1"></div><div id="deck2"></div><div id="deck3"></div><div class="canvasWrap" style="width:800px"><canvas id="edCanvas"></canvas><canvas id="edOverlay"></canvas></div></div>';
+  const ed = new Editor(host.querySelector('#ed'), { onChange() {}, onTrackChange() {} }), b = noiseBuf(60, 0.1, 3), t = tr({ aOut: 20, bIn: 10 });
+  t.styles = { ...t.styles, volume: 'overlap', eq: 'none' };
+  t.curves = Object.fromEntries(['low', 'mid', 'high'].map(k => [k, { a: [{ t: 0, v: 1 }, { t: 1, v: 0 }], b: [{ t: 0, v: 0 }, { t: 1, v: 1 }] }]));   // as the picker writes them
+  ed.set(gridded(b), gridded(b), t);
+  const curves = resolveCurves(t), swaps = ['low', 'mid', 'high'].every(k => curves[k].a.at(-1).v < curves[k].a[0].v), drawn = [], g = ed.g;
+  ed.cssW = 800; ed.lanes ||= [[20, 100], [126, 100], [232, 34]];
+  const fake = { save() {}, restore() {}, beginPath() {}, moveTo() {}, lineTo() {}, closePath() {}, fill() {}, setLineDash() {}, stroke() { drawn.push(this.strokeStyle); } };
+  ed.setTool('loop'); ed.g = fake; ed.drawCurves({ timing: ed.timing, curves }); ed.g = g; host.innerHTML = '';
+  return { ok: swaps && drawn.length === 2 && new Set(drawn).size === 2, detail: `bass handed over: ${swaps}; lines drawn: ${drawn.join(', ')}` };
 });
 
 const pass = results.filter(r => r.ok).length;
