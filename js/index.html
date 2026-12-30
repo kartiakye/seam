@@ -1,0 +1,147 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0f1a16">
+<title>Seam</title>
+<meta name="claude:search" content="Song transition editor and DJ mixing app. Add audio files, order them in a playlist, and edit beat-matched transitions on waveforms with chops, filters, reverb, effects, loops and stems. An Ideas panel suggests songs to mix next by sound, tempo, key, energy and mood. Dark interface with three decks on frequency or stem-coloured waveforms.">
+<link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+  <header class="top">
+    <button id="sideBtn" class="icon" title="Show or hide the library ( [ )" aria-label="Show or hide the library" aria-expanded="true"><svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true"><rect x="2.5" y="3.5" width="15" height="13" rx="2.5" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M8 4v12" stroke="currentColor" stroke-width="1.6"/></svg></button>
+    <div class="brand"><span class="logo"></span><span class="bname">Seam</span></div>
+    <div class="mixctl">
+      <select id="mixSelect" title="Your mixes" aria-label="Mix"></select>
+      <details class="menu"><summary title="Mix options" aria-label="Mix options">⋯</summary>
+        <div class="menu-pop">
+          <button id="newMix">New mix</button>
+          <button id="renameMix">Rename</button>
+          <button id="exportMix" title="Copy this mix's transitions as text">Export</button>
+          <label class="btn" title="Load a mix .json">Import<input type="file" id="importMix" class="vh" accept=".json,application/json"></label>
+          <hr>
+          <label class="chk" title="On: songs blend with their transitions. Off: they play back to back."><input type="checkbox" id="mixOn" checked> Mix the songs</label>
+          <label class="chk" title="Play in a new order each time, cutting from song to song on the beat"><input type="checkbox" id="shuffleChk"> Shuffle play</label>
+          <hr>
+          <button id="deleteMix" class="danger-t">Delete mix</button>
+        </div>
+      </details>
+    </div>
+    <div class="transport">
+      <button id="startBtn" class="icon" title="Back to the start of the set" aria-label="Back to the start of the set"><svg viewBox="0 0 20 20" width="16" height="16" fill="currentColor" aria-hidden="true"><rect x="3" y="4" width="2.4" height="12" rx="1"/><path d="M16.5 4.9v10.2a.8.8 0 0 1-1.2.7L7 10.7a.8.8 0 0 1 0-1.4l8.300-5.100a.8.8 0 0 1 1.200.7z"/></svg></button>
+      <button id="playBtn" class="primary" title="Play from the marker (Space)">▶ Play</button>
+      <button id="skipBtn" class="icon" title="Next song" aria-label="Next song"><svg viewBox="0 0 20 20" width="16" height="16" fill="currentColor" aria-hidden="true"><rect x="14.600" y="4" width="2.4" height="12" rx="1"/><path d="M3.500 4.900v10.200a.8.8 0 0 0 1.200.7l8.300-5.100a.8.8 0 0 0 0-1.400L4.700 4.200a.8.8 0 0 0-1.200.7z"/></svg></button>
+      <span id="clock" class="clock">0:00.0</span>
+      <span id="nowPlaying" class="muted np"></span>
+    </div>
+    <label class="switch" title="Just before each mix, the song that's playing eases to the next song's tempo so their beats line up. Tempos far apart lock at half or double time, or a triplet feel. The key never changes."><input type="checkbox" id="syncOn"><span></span>Beat sync</label>
+    <label class="vol" title="Master volume"><svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true"><path d="M3 8v4h3l4 3.500v-11L6 8z" fill="currentColor"/><path d="M13 7.200a4 4 0 0 1 0 5.600M15.200 5a7 7 0 0 1 0 10" fill="none" stroke="currentColor" stroke-width="1.600" stroke-linecap="round"/></svg><input aria-label="Master volume" type="range" id="master" min="0" max="1" step="0.01" value="0.9"></label>
+  </header>
+
+  <main>
+    <div class="scrim" id="scrim"></div>
+    <aside class="library">
+      <div class="libtabs" role="tablist">
+        <button id="tabLib" role="tab" class="on" aria-selected="true">Library</button>
+        <button id="tabFind" role="tab" aria-selected="false">Find music</button>
+      </div>
+      <div id="libPane">
+      <div class="libhead">
+        <h2>Library</h2>
+        <label class="btn primary">+ Add songs<input id="fileInput" class="vh" type="file" accept="audio/*,audio/mpeg,audio/mp3,audio/mp4,audio/x-m4a,.mp3,.m4a,.aac,.wav,.flac,.ogg,.opus,.aif,.aiff" multiple></label>
+        <label class="btn" id="folderBtn" title="Add every song in a folder">+ Folder<input id="folderInput" class="vh" type="file" webkitdirectory directory multiple></label>
+      </div>
+      <div class="aibox">
+        <label class="switch" title="Split each song you add, once, into drums, bass, vocals and the rest with AI, in this browser. Downloads the models once (about 400 MB, or 180 MB where the voice model can't run)."><input type="checkbox" id="aiOn"><span></span>AI stems</label>
+        <span id="aiStatus" class="muted"></span>
+        <button id="aiRetry" hidden>Retry</button>
+        <span id="space" class="space" hidden><span id="spaceText" class="muted" title="Songs, stems and the AI models, kept in this browser"></span><button id="clearAll" title="Delete every song, its stems and the playlists from this browser">Remove all</button></span>
+      </div>
+      <div id="libList" class="liblist"></div>
+      <p class="hint" id="libHint">Drop audio files or a whole folder anywhere (MP3, M4A, WAV, FLAC), or tap <b>+ Add songs</b>. Or tap <b>Find music</b> to pick songs from Audius. Songs stay in this browser on this device and are never uploaded. Tap <b>▶ Stems</b> on a song to hear it split into drums, bass, vocals and other, and mute or solo each.</p>
+      <button id="demoBtn" class="demo">Load two demo loops</button>
+      </div>
+
+      <div id="findPane" hidden>
+        <form id="findForm" class="findform" autocomplete="off">
+          <input id="findQ" type="search" placeholder="Search Audius: artist, song, vibe" enterkeyhint="search">
+          <button class="primary" type="submit">Search</button>
+        </form>
+        <div class="findfilters">
+          <select id="findGenre" title="Genre"><option value="">All genres</option></select>
+          <select id="findTime" title="Trending over"><option value="week">Trending this week</option><option value="month">This month</option><option value="allTime">All time</option></select>
+          <label class="chk" title="Only songs within about 6% of the last song in your playlist"><input type="checkbox" id="findTempo"> Near my tempo</label>
+        </div>
+        <div class="findbar"><span id="findStatus" class="muted"></span><span class="spacer"></span><button id="findAddAll" hidden>Add top 5</button></div>
+        <div id="findList" class="liblist findlist"></div>
+        <p class="hint">Music from <a href="https://audius.co" target="_blank" rel="noopener">Audius</a>, an open platform where artists let apps play their tracks. Tap a title to open it there. <b>+ Add</b> downloads the song into this browser and puts it at the end of your playlist. <button id="findKey" class="linkish">Audius API key</button></p>
+      </div>
+    </aside>
+
+    <section class="work">
+      <div class="stripbar">
+        <h2>Playlist</h2>
+        <span id="mixState" class="muted"></span>
+        <span class="spacer"></span>
+        <label class="switch build" title="Smart Reorder puts the calmest song first and builds to the one with the most energy. Off: it goes by tempo and key and keeps your first song first."><input type="checkbox" id="buildOn"><span></span>Low to high</label>
+        <button id="ideasBtn" title="Songs from your catalogue that would mix well here" hidden>♫ Ideas</button>
+        <button id="undoReorder" hidden>Undo reorder</button>
+        <details class="menu"><summary title="Playlist options" aria-label="Playlist options">⋯</summary>
+          <div class="menu-pop right">
+            <button id="reorderBtn" title="Re-sequence without touching the transitions: from low to high energy, or with Low to high off, by tempo and key with the first song kept first.">Smart Reorder</button>
+          </div>
+        </details>
+      </div>
+      <div class="strip" id="strip"></div>
+      <section class="ideas" id="ideas" aria-label="Mixing ideas" hidden></section>
+
+      <div class="editor" id="editor">
+        <div class="ed-toolbar">
+          <div class="ptabs" id="ptabs" role="tablist"><button data-tab="decks" role="tab">Decks</button><button data-tab="mix" role="tab">Mix</button><button data-tab="list" role="tab">Playlist</button></div>
+          <div class="ed-title"><span id="edSub"></span></div>
+          <details class="menu" id="winMenu"><summary title="Another window between these songs, or a jump inside one of them">+ Window</summary><div class="menu-pop"></div></details>
+          <span class="spacer"></span>
+          <span class="wavebar"><span class="zoom"><button id="zoomOut" title="Zoom out (−)" aria-label="Zoom out">−</button><input id="zoomR" type="range" min="0" max="1" step="0.005" aria-label="Zoom" title="Zoom"><button id="zoomIn" title="Zoom in (+)" aria-label="Zoom in">+</button><button id="fitBtn" title="Show the whole transition">Fit</button></span><span class="seg" id="waveSeg" role="group" aria-label="Waveform colours"><button data-wave="freq" title="Colour by frequency: bass red, mids green, highs blue">Frequency</button><button data-wave="stems" title="Colour by stem, once a song has AI stems: drums yellow, bass red, vocals green, the rest blue">Stems</button></span></span>
+          <span id="edDirty" class="dirty" hidden>Unsaved</span>
+          <button id="edUndo" class="icon" title="Undo (⌘Z / Ctrl+Z)" aria-label="Undo"><svg viewBox="0 0 20 20" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 4 3.500 7.500 7 11"/><path d="M4 7.500h7.500a4.500 4.500 0 0 1 0 9H8"/></svg></button>
+          <button id="edSave" class="primary" disabled>Save</button>
+        </div>
+        <div class="overs"></div>
+        <div class="tools" id="tools" role="tablist" aria-label="What to change in this mix"></div>
+        <div class="loopbar" id="loopbar" hidden></div>
+        <div class="sheet" id="sheet"></div>
+        <div class="stage">
+          <div class="panels">
+            <div class="dk d1" id="deck1"></div>
+            <div class="dk d2" id="deck2"></div>
+            <div class="dk d3" id="deck3"></div>
+          </div>
+          <div class="canvasWrap"><canvas id="edCanvas"></canvas><canvas id="edOverlay"></canvas></div>
+        </div>
+        <details class="help"><summary>How it works</summary><p class="hint"><b>Curves.</b> Tap a button above the waveforms and its curve is ready on both songs. Drag the line anywhere to bend it. Double-click a point to remove it. Points snap to beats; hold Alt for free. <b>The mix.</b> Drag inside the green window to choose where a song leaves or comes in, and its edges for the length. Drag a waveform outside it to slide the song. The two whole songs on top work the same way. <b>Playing.</b> Click a waveform to place the marker, and Play starts there. L loops 4 beats, Space plays and stops.</p></details>
+      </div>
+      <div class="empty" id="emptyEd"></div>
+    </section>
+  </main>
+
+  <div id="dropOverlay">Drop to add songs</div>
+  <div id="toast"></div>
+  <dialog id="dlg">
+    <form method="dialog" id="dlgForm">
+      <h3 id="dlgTitle"></h3>
+      <p id="dlgBody" class="muted"></p>
+      <input id="dlgInput" type="text" autocomplete="off" hidden>
+      <textarea id="dlgText" readonly hidden></textarea>
+      <div class="dlgBtns">
+        <button type="button" id="dlgExtra" hidden></button>
+        <span class="spacer"></span>
+        <button type="button" id="dlgCancel">Cancel</button>
+        <button type="submit" id="dlgOk" class="primary">OK</button>
+      </div>
+    </form>
+  </dialog>
+  <script type="module" src="js/app.js"></script>
+<div id="tempoPop" class="tempopop" hidden></div>
+</body>
+</html>

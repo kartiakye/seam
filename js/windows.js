@@ -44,14 +44,15 @@ export function thereAndBack(A, B, tr, sync = false) {
   };
   const b1 = place(B, tr.bIn + t.D * t.r), a1 = place(A, tr.aOut + t.D * rhoOf(A));
   if (b1 == null || a1 == null) return { why: `${(b1 == null ? B : A).name} is too short for another window` };
-  const bOut = onBar(B, b1 + stay(B)), aOut = onBar(A, a1 + len(A) + stay(A));
-  return { back: make(bOut, a1, LEN), again: make(aOut, onBar(B, bOut + len(B)), LEN) };
+  // Plain cuts: each song lands, as its window ends, on the bar where it was left.
+  const bOut = onBar(B, b1 + stay(B)), aOut = onBar(A, a1 + stay(A));
+  return { back: make(bOut, a1 - len(A), LEN), again: make(aOut, onBar(B, bOut + len(B)) - len(B), LEN) };
 }
 // A cut on the beat from one part of T to another. It lasts one beat, and lands on `to` as that beat ends.
 export function jump(T, from, to) {
-  if (!gridOk(T)) { const at = p => Math.max(1, Math.min(T.duration - 2, p)) - 0.5; return { ...make(at(from), at(to), null, { volume: 'swapEnd', eq: 'none' }), seconds: 0.5 }; }   // no beat to cut on
+  if (!gridOk(T)) { const at = p => Math.max(1, Math.min(T.duration - 2, p)) - 0.5; return { ...make(at(from), at(to), null, {}), seconds: 0.5 }; }   // no beat to cut on
   const beat = beatOf(T), lo = beat, hi = T.duration - 2 * beat, at = p => Math.max(lo, Math.min(hi, onBar(T, p)));
-  return make(at(from) - beat, at(to) - beat, 0.25, { volume: 'swapEnd', eq: 'none' });
+  return make(at(from) - beat, at(to) - beat, 0.25);
 }
 // Where window i of a playlist can be taken out: [first song to remove, how many], or null if its songs
 // meet only once.

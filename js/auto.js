@@ -1,6 +1,6 @@
-// Auto transitions and Smart Reorder, from each song's analysis.
-import { DEFAULT_STYLES, presetByKey } from './curves.js';
-import { beatMatchable, pickRate, SHORT_FADE, gridOk, keyAt, semisOf } from './timeline.js';
+// How two songs meet by default, and Smart Reorder, from each song's analysis.
+import { DEFAULT_STYLES } from './curves.js';
+import { beatMatchable, pickRate, SHORT_FADE, gridOk, keyAt, semisOf, transitionTiming, syncMatch, rhoOf } from './timeline.js';
 import { PEAK_RATE } from './analysis.js';
 
 // ---------- keys ----------
@@ -36,15 +36,6 @@ export function audibleRange(T) {
   return { start: s / PEAK_RATE, end: (e + 1) / PEAK_RATE };
 }
 
-// The level of a song's main body (its typical bar energy once it's going).
-const bodyCache = new WeakMap();
-export function bodyEnergy(T) {
-  if (bodyCache.has(T)) return bodyCache.get(T);
-  const e = T.bars.energy.filter(x => x > 0.05).sort((x, y) => x - y);
-  const v = e.length ? e[Math.floor(e.length * 0.6)] : 0.5;
-  bodyCache.set(T, v);
-  return v;
-}
 // Last bar A's music still reaches, and first bar B's music is audible from.
 export function musicBars(T) {
   const bar = 240 / T.bpm, n = T.bars.energy.length;
@@ -55,132 +46,27 @@ export function musicBars(T) {
   };
 }
 
-// Which placement rules a transition was planned with. Bump when they change so stored Auto
-// transitions are re-planned (2: Spotify-style window, not A's end into B's start).
-export const PLACEMENT_V = 2;
+// Bump when the way two songs meet by default changes: ones you never touched are then made again
+// (3: a plain cut on the beat. Before, Seam chose fades and effects by itself).
+export const PLACEMENT_V = 3;
 
-// A small cost for windows that sit right at A's last bar or B's first bars. Only decides between
-// candidates that match about equally well; a real fit elsewhere outweighs it.
-export function edgeHug(k, lastExit, j, firstB) {
-  let c = 0;
-  if (k > lastExit - 8) c += 0.3;          // exit inside A's final phrase
-  if (j < firstB + 4) c += 0.2;            // B from its very first bars
-  return c;
-}
-
-// A rough vocal flag: the mid band is clearly louder than is usual for this song.
-const medians = new WeakMap();
-function vocal(T, f) {
-  if (!medians.has(T)) { const m = [...T.bars.mid].sort((a, b) => a - b); medians.set(T, m[m.length >> 1] ?? 0); }
-  return f.mi - medians.get(T) > 0.06;
-}
-
-// Mean feature vector over bars [i0, i1).
-function feats(T, i0, i1) {
-  const b = T.bars;
-  return {
-    e: mean(b.energy, i0, i1), lo: mean(b.low, i0, i1), mi: mean(b.mid, i0, i1), hi: mean(b.high, i0, i1),
-    d: b.density?.length ? mean(b.density, i0, i1) : 0,
-  };
-}
-
-// ---------- Auto transition ----------
-// Scores every (exit phrase in A's last quarter, entry downbeat in B's first quarter, length)
-// by how well the two overlapping windows match in energy, timbre and onset density, and how
-// smoothly energy carries across the join. Then picks a preset from tempo, key and energy.
-export function autoTransition(A, B) {
-  const m = beatMatchable(A, B);
-  if (!m.ok || !A.bars || !B.bars) return shortFade(A, B);
-
-  const barA = 240 / A.bpm, barB = 240 / B.bpm;
-  const nA = A.bars.energy.length, nB = B.bars.energy.length;
-  const dBpm = Math.abs(m.r - 1);
-  const phraseStrength = new Map((A.phrases || []).map(p => [p.bar, p.strength]));
-  const lengths = dBpm <= 0.06 ? [8, 4] : [4, 2];
-  const mA = musicBars(A), mB = musicBars(B), bodyA = bodyEnergy(A), bodyB = bodyEnergy(B);
-  const lastExit = Math.min(nA, mA.last);
-
-  let best = null;
-  for (const L of lengths) {
-    for (let k = Math.max(L + 4, Math.floor(nA * 0.75)); k <= lastExit; k++) {   // exits in A's last ~25%, while its music plays
-      if (k % 4) continue;                       // exits on 4-bar boundaries, phrases (8) preferred
-      const ex = firstBeatEnd(A, k);
-      if (ex > A.duration - 0.25) continue;
-      for (let j = mB.first; j <= Math.max(mB.first, Math.floor(nB * 0.25)); j++) {   // entries in B's first ~25%, once its music starts
-        if (j + L > nB) break;
-        const fa = feats(A, k - L, k), fb = feats(B, j, j + L);
-        const after = feats(B, j + L, j + L + 4), before = feats(A, k - L - 4, k - L);
-        let cost = 0;
-        cost += 1.2 * Math.abs(fa.e - fb.e);                                     // energy match in the overlap
-        cost += 1.0 * (Math.abs(fa.lo - fb.lo) + Math.abs(fa.mi - fb.mi) + Math.abs(fa.hi - fb.hi)); // timbre
-        cost += 0.6 * Math.abs(fa.d - fb.d);                                     // onset density
-        cost += 0.8 * Math.abs(before.e - after.e);                              // energy carries across the join
-        cost += vocal(A, fa) && vocal(B, fb) ? 0.25 * (L / 8) : 0;                // both likely sung: vocals would clash
-        cost -= 0.5 * (phraseStrength.get(k) || 0) + (k % 8 === 0 ? 0.08 : 0);  // land on a phrase boundary
-        cost += j % 8 === 0 ? 0 : 0.06;                                          // B enters on a phrase start
-        cost += 1.6 * Math.max(0, 0.6 - fa.e / bodyA) + 1.2 * Math.max(0, 0.6 - fb.e / bodyB); // cut A's fade, skip B's empty intro
-        cost += edgeHug(k, lastExit, j, mB.first);                              // don't hug the edges
-        cost += 0.01 * (8 - L);                                                  // 8 bars unless there's a reason
-        if (!best || cost < best.cost) best = { cost, L, k, j, fa, fb };
-      }
-    }
-  }
-  if (!best) return shortFade(A, B);
-
-  let { L, k, j, fa, fb } = best;
-  if (vocal(A, fa) && vocal(B, fb) && L > 4) L = 4;                         // vocal overlap: shorter window
-  const aOut = A.firstBeat + (k - L) * barA;
-  const bIn = B.firstBeat + j * barB;
-  return {
-    v: 2, pv: PLACEMENT_V, auto: true, aOut, bIn, bars: L, tempoMatch: true,
-    styles: { ...pickPreset(A, B, m.r, fa, fb, phraseStrength.get(k) || 0).styles, loop: 'none' }, curves: {},
-  };
-}
-function firstBeatEnd(A, k) { return A.firstBeat + k * 240 / A.bpm; }
-
-function pickPreset(A, B, r, fa, fb, exitStrength) {
-  const dKey = camelotDistance(camelotOf(A), camelotOf(B));
-  const close = Math.abs(r - 1) < 0.03;
-  const rise = fb.e - fa.e;
-  // A real drop: both sides at full energy and A's exit is a big energy change (not a steady loop).
-  if (fa.e > 0.85 && fb.e > 0.85 && fa.d > 0.6 && fb.d > 0.6 && exitStrength > 0.25) return presetByKey('drop');
-  if (rise > 0.15) return presetByKey('lift');
-  if (rise < -0.15) return presetByKey(fb.lo > 0.5 ? 'bloom' : 'thaw');
-  if (close && dKey === 0) return presetByKey('smooth');
-  if (close && dKey === 1) return presetByKey('blend');
-  return presetByKey('smooth');
-}
-
-// Songs that can't be beat-matched get a short crossfade. It still follows the same placement:
-// A leaves on a bar in its last quarter before its fade-out or final phrase, and B comes in on a
-// bar in its first quarter once it's going, rather than A's last second into B's first.
-function shortFade(A, B) {
+// ---------- how two songs meet until you change it ----------
+// A plays to the last bar of its music, and B starts on its first. No fade and no effects: those are
+// yours to add. The window before the cut is the room to draw them in.
+export function plainJoin(A, B, sync = false) {
+  const tr = { v: 2, pv: PLACEMENT_V, auto: true, aOut: 0, bIn: 0, bars: 4, tempoMatch: true,
+    styles: { ...DEFAULT_STYLES }, curves: {} };
   const ra = audibleRange(A), rb = audibleRange(B);
-  const seconds = Math.max(3, Math.min(6, SHORT_FADE));
   let exit = ra.end, entry = rb.start;
-  if (A.bars?.energy?.length && A.bpm > 0) {
-    const bar = 240 / A.bpm, n = A.bars.energy.length, body = bodyEnergy(A), last = musicBars(A).last;
-    let best = null;
-    for (let k = Math.ceil(n * 0.75); k <= last; k++) {
-      if (k % 4) continue;
-      const strong = mean(A.bars.energy, k - 4, k) >= 0.6 * body;
-      const c = (strong ? 0 : 1) + edgeHug(k, last, 99, 0) - (k % 8 === 0 ? 0.05 : 0);
-      if (!best || c <= best.c) best = { k, c };   // ties: the later bar
-    }
-    if (best) exit = Math.min(ra.end, A.firstBeat + best.k * bar);
+  if (A.bars?.energy?.length && B.bars?.energy?.length && gridOk(A) && gridOk(B)) {
+    exit = Math.min(A.duration, A.firstBeat + musicBars(A).last * 240 / A.bpm);
+    entry = B.firstBeat + musicBars(B).first * 240 / B.bpm;
   }
-  if (B.bars?.energy?.length && B.bpm > 0) {
-    const bar = 240 / B.bpm, n = B.bars.energy.length, body = bodyEnergy(B), first = musicBars(B).first;
-    for (let j = first; j <= Math.floor(n * 0.25); j++) {
-      if (j % 4 === 0 && mean(B.bars.energy, j, j + 4) >= 0.6 * body) { entry = Math.max(rb.start, B.firstBeat + j * bar); break; }
-    }
-  }
-  return {
-    v: 2, pv: PLACEMENT_V, auto: true, bars: null, seconds, tempoMatch: true,
-    aOut: Math.max(0, Math.min(A.duration - seconds - 0.1, exit - seconds)),
-    bIn: Math.max(0, entry),
-    styles: { ...DEFAULT_STYLES, volume: 'smooth', eq: 'none', filter: 'none', effect: 'none', loop: 'none' }, curves: {},
-  };
+  if (!beatMatchable(A, B).ok && !(sync && syncMatch(A, B).ok)) { tr.bars = null; tr.seconds = SHORT_FADE; }
+  const t = transitionTiming(A, B, tr, undefined, sync);
+  tr.aOut = Math.max(0, exit - t.D * (t.sync ? t.sync.rateA : rhoOf(A)));
+  tr.bIn = entry - t.D * t.r;
+  return tr;
 }
 
 // ---------- Smart Reorder ----------
