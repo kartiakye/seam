@@ -81,7 +81,7 @@ Tap a button above the waveforms and its curves are on both songs, ready to drag
 | Effects (outgoing song) | Echo or Room, on its last beat unless you draw the send yourself. Quiet, and without bass |
 | Chop | Cuts a song in and out every 1, ½, ¼ or ⅛ beat, as deep as you draw |
 | Stems | Drums, bass, vocals and the rest, each with its own volume |
-| Loop (outgoing song) | ⅛ to 64 beats from any beat of the mix, a number of times or until it ends, optionally halving |
+| Loop (either song) | A window on each song, dragged to any place and length; a number of times or until the mix ends |
 | Beat | How the beats lock, and fine nudges by ear |
 
 - **Loop → Pitch** moves the loop up to 12 semitones up or down at the same speed. **Match the next song** picks the
@@ -103,13 +103,13 @@ Tap a button above the waveforms and its curves are on both songs, ready to drag
 - **Deck 3** plays part of any song on top, locked to the beat of the song under it, also through Beat
   sync. Add one with **Deck 3** in the library (while playing, it comes in on the next bar), then drag
   it, trim its ends, and switch its drums, bass, vocals and other parts on or off.
-- **Loop windows**: with the mix stopped, tap a **Loop** length to loop the outgoing song from the marker
-  (or from where the mix starts). It is saved with the transition. Drag either side of the blue window for
-  its length, or the window itself to choose what repeats. It snaps to beats, and to quarters when zoomed in.
-- **Live loops**: the loop bar comes up when the mix plays. Tap a length, or In and Out. ÷2, ×2, ‹ and › change
-  it in time. `L` starts and leaves a 4-beat loop. During a transition the outgoing song
-  loops while the next one keeps coming in; the loop is for that play only and isn't saved. The
-  blue window can be dragged as it goes round; the change is heard when you let go.
+- **Loop windows**: with the mix stopped, tap **Loop** next to **1** or **2** to loop that song, from the marker if it is
+  on it. Drag either side of the blue window for its length, or the window itself to choose what repeats. It stays exactly
+  where you let go; hold Alt to snap to beats. The outgoing song loops inside the mix. The incoming song can loop
+  anywhere from where it comes in, then plays on from the loop's end, so the songs after it start later.
+- **Live loops**: the loop bar comes up when the mix plays. Tap Loop, or In and Out, then drag the blue window. ÷2 and ×2
+  change it in time. `L` starts and leaves a loop. During a transition the outgoing song loops while the next one
+  keeps coming in; the loop is for that play only and isn't saved.
 - **Beat** shows whether the drums are locked and whether both songs' 1s land together, with one tap to
   line them up. Pick the ratio, and how long the song before takes to ease over.
 - The library folds away with the button at the top left or `[`.
