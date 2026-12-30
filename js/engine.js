@@ -5,7 +5,8 @@
 // All automation is scheduled on the audio clock. The same graph code renders offline for tests.
 import * as db from './db.js';
 import { PHONE } from './device.js';
-import { posAt, rateAt, timeAtPos, loopSemis, mixLoop, pitchLoop, loopNow } from './timeline.js';
+// The engine counts places in a song with its loop written out (u), and plays from such a copy of it.
+import { uAt as posAt, rateAt, timeAtU as timeAtPos, srcOf, toU, unrolled, loopSemis, mixLoop, pitchLoop, loopNow } from './timeline.js';
 import { evalCurve, MAP, PARAMS, STEM_PARAM, usesStems, loopPlan, chopGate } from './curves.js';
 import { wsola, wsolaSteps, wsolaReplay, pitchGlide, pitchReplay, pitchGrains, pitchSteps, StretchStream } from './stretch.js';
 import { STEMS } from './stems.js';
@@ -19,6 +20,7 @@ const LOOP_XF = 0.004;      // loop jump crossfade
 // Decoded songs kept in memory, about 85 MB each: phones close a page that keeps too many.
 const CACHE_SIZE = 3;             // decoded songs, about 90 MB each
 const MUTED_SIZE = 2;   // songs with some stems off, as big again
+const LOOPED_SIZE = 2;   // songs with a loop written out, the same
 const PITCHED_SIZE = 2;  // songs at another pitch, the same
 const PITCHED_STEMS = (PHONE ? 96 : 200) * 1e6;   // bytes of stems at another pitch (always the last two stretches)
 const GRAINS_SIZE = 12;   // how songs are read at another pitch: well under 1 MB each, and the slow part to work out
@@ -181,9 +183,32 @@ export function stemRegions(v, sr) {
     const a = seg.start, b = seg.start + seg.dur;
     const pa = posAt(v, a);
     const pb = side === 'out' && seg.loop ? pa + seg.dur * rateAt(v, a) : posAt(v, b);
-    out.push({ side, a, b, s0: Math.max(0, Math.floor((pa - 0.08) * sr)), s1: Math.ceil((Math.min(v.track.duration, pb) + 0.12) * sr) });
+    out.push({ side, a, b, s0: Math.max(0, Math.floor((pa - 0.08) * sr)), s1: Math.ceil((Math.min(toU(v, v.track.duration), pb) + 0.12) * sr) });
   }
   return out;
+}
+
+// Samples [u0, u1) of voice v with its loop written out. bufs hold the song from sample s0 on. Where it
+// jumps back it fades over from what would have come next, so there's no click.
+function writeOut(ctx, buf, s0, v, u0, u1) {
+  const sr = buf.sampleRate, xf = Math.round(LOOP_XF * sr), out = ctx.createBuffer(buf.numberOfChannels, Math.max(1, u1 - u0), sr);
+  const parts = unrolled(v, u0 / sr, u1 / sr).map(([a, b, p]) => [Math.round(a * sr) - u0, Math.round(b * sr) - u0, Math.round(p * sr) - s0]);
+  for (let c = 0; c < buf.numberOfChannels; c++) {
+    const x = buf.getChannelData(c), y = out.getChannelData(c);
+    parts.forEach(([a, b, p], i) => {
+      const from = Math.max(0, -p), n = Math.min(b - a, x.length - p, y.length - a);
+      if (n > from) y.set(x.subarray(p + from, p + n), a + from);
+      if (!i) return;
+      const on = parts[i - 1][2] + parts[i - 1][1] - parts[i - 1][0], m = Math.min(xf, b - a, y.length - a);
+      for (let k = 0; k < m; k++) { const w = 0.5 - 0.5 * Math.cos(Math.PI * (k + 1) / (m + 1)); y[a + k] = y[a + k] * w + (x[on + k] || 0) * (1 - w); }
+    });
+  }
+  return out;
+}
+const againKey = v => `|again ${v.again.s.toFixed(4)} ${v.again.e.toFixed(4)} ${v.again.n}`;
+function withRepeats(ctx, buf, v) {
+  const out = writeOut(ctx, buf, 0, v, 0, Math.round(toU(v, buf.duration) * buf.sampleRate));
+  return Object.assign(out, { seamKey: (buf.seamKey ?? v.track.id) + againKey(v), plain: buf });
 }
 
 // What A plays through its window when it loops (see loopPlan in curves.js), from song position p.
@@ -546,6 +571,7 @@ export class Engine {
     this.pitched = new Map(); // songs at another pitch: 'what it was made from|semitones' -> buf (a promise)
     this.pitchedStems = new Map(); // 'id|semitones|...' -> { id, semis, s0, s1, p }, p a promise of their buffers
     this.grains = new Map();  // 'id|semitones' -> its grains (a promise)
+    this.looped = new Map();  // songs with their loop written out: key -> buf
     this.muted = new Map();   // songs with some stems off: 'id|stems' -> { a, b, buf (a promise) }
     this.ai.on((what, id) => { if (what === 'done') { this.stems.drop(id); this.dropPitchedStems(id); this.dropMuted(id); } });
   }
@@ -553,10 +579,20 @@ export class Engine {
   // Split the windows of this voice that use stems. A failed split plays without stems.
   prepareStems(v, buf, onProgress = null) {
     const regs = stemRegions(v, buf.sampleRate), id = v.track.id, room = this.ai.has(id) ? Math.round(STEM_ROOM * buf.sampleRate) : 0;
+    const song = buf.plain || buf;                          // the song without its repeats
     const get = async r => {
-      if (buf.grains) return this.pitchStems(v, buf, r, room, onProgress);
-      return this.stems.covering(id, buf, r.s0, r.s1) || this.stems.get(this.ctx, id, await this.getBuffer(id), r.s0 - room, r.s1 + room, onProgress);
+      if (song.grains) return this.pitchStems(v, song, r, room, onProgress);
+      return this.stems.covering(id, song, r.s0, r.s1) || this.stems.get(this.ctx, id, await this.getBuffer(id), r.s0 - room, r.s1 + room, onProgress);
     };
+    if (v.again) {                                          // split the part of the song it is made of, then write the repeats out
+      const sr = buf.sampleRate, wide = async r => {
+        const s1 = Math.min(buf.length, r.s1), parts = unrolled(v, r.s0 / sr, s1 / sr), pad = Math.round(0.02 * sr);
+        const lo = Math.max(0, Math.floor(Math.min(...parts.map(p => p[2])) * sr) - pad), hi = Math.min(song.length, Math.ceil(Math.max(...parts.map(p => p[2] + p[1] - p[0])) * sr) + pad);
+        const x = await get({ ...r, s0: lo, s1: hi });
+        return { s0: r.s0, s1, bufs: Object.fromEntries(STEMS.map(k => [k, writeOut(this.ctx, x.bufs[k], x.s0, v, r.s0, s1)])) };
+      };
+      return Promise.all(regs.map(r => wide(r).then(x => ({ ...r, ...x })).catch(e => { console.warn('Stem split failed', e); return null; }))).then(list => list.filter(Boolean));
+    }
     return Promise.all(regs.map(r => get(r).then(x => ({ ...r, s0: x.s0, s1: x.s1, bufs: x.bufs }))
       .catch(e => { console.warn('Stem split failed', e); return null; })))
       .then(list => list.filter(Boolean));
@@ -620,7 +656,7 @@ export class Engine {
   // Let go of every song but these, and of every copy at another speed. What is playing goes on.
   free(keep = []) {
     dropCopies(() => true);
-    const ids = new Set([...this.cache.keys(), ...[...this.pitched.keys(), ...this.muted.keys()].map(k => k.split('|')[0]), ...[...this.pitchedStems.values()].map(x => x.id), ...[...this.stems.cache.keys()].map(k => k.split('|')[1])]);
+    const ids = new Set([...this.cache.keys(), ...[...this.pitched.keys(), ...this.muted.keys(), ...this.looped.keys()].map(k => k.split('|')[0]), ...[...this.pitchedStems.values()].map(x => x.id), ...[...this.stems.cache.keys()].map(k => k.split('|')[1])]);
     for (const id of ids) if (!keep.includes(id)) { this.forget(id); this.stems.drop(id); }
   }
 
@@ -632,6 +668,7 @@ export class Engine {
   dropPitchedStems(id) { for (const [k, x] of [...this.pitchedStems]) if (x.id === id) this.pitchedStems.delete(k); }
   // Also what was made from them at another pitch.
   dropMuted(id) {
+    for (const k of [...this.looped.keys()]) if (k.startsWith(id + '|')) this.looped.delete(k);
     for (const k of [...this.muted.keys()]) if (k.startsWith(id + '|')) this.muted.delete(k);
     for (const k of [...this.pitched.keys()]) if (k.startsWith(id + '|') && !k.startsWith(id + '|p')) this.pitched.delete(k);
   }
@@ -718,6 +755,16 @@ export class Engine {
 
   // What voice v plays from: its song, at the pitch it is set to.
   async voiceBuffer(v) {
+    const buf = await this.pitchedBuffer(v);
+    if (!v.again) return buf;
+    const key = (buf.seamKey ?? v.track.id) + againKey(v), was = this.looped.get(key);
+    this.looped.delete(key);
+    const out = was?.plain === buf ? was : withRepeats(this.ctx, buf, v);
+    this.looped.set(key, out);
+    while (this.looped.size > LOOPED_SIZE) this.looped.delete(this.looped.keys().next().value);
+    return out;
+  }
+  async pitchedBuffer(v) {
     const buf = await this.songBuffer(v);
     if (!v.semis) return buf;
     return this.shiftPitch(buf, v.track.id, v.semis).catch(e => { console.warn('could not change the pitch of', v.track.name, e); return buf; });
@@ -728,8 +775,8 @@ export class Engine {
     const buf = await this.getBuffer(v.track.id), off = offStems(v);
     if (!off.length) return buf;
     const id = v.track.id, name = `${id}|${off.join()}`, was = this.muted.get(name), sr = buf.sampleRate;
-    const last = Math.max(posAt(v, v.end), v.out ? posAt(v, v.out.start) + v.out.dur * rateAt(v, v.out.start) : 0);
-    let a = Math.max(0, Math.floor((posAt(v, v.Ts) - 2) * sr)), b = Math.min(buf.length, Math.ceil((last + 2) * sr));
+    const last = Math.max(srcOf(v, posAt(v, v.end)), v.again?.e ?? 0, v.out ? srcOf(v, posAt(v, v.out.start) + v.out.dur * rateAt(v, v.out.start)) : 0);
+    let a = Math.max(0, Math.floor((Math.min(posAt(v, v.Ts), v.again?.s ?? Infinity) - 2) * sr)), b = Math.min(buf.length, Math.ceil((last + 2) * sr));
     if (this.ai.has(id)) { a = 0; b = buf.length; }        // quick with AI stems, and then moving a window changes nothing
     if (was && was.a <= a && was.b >= b) { this.muted.delete(name); this.muted.set(name, was); }
     else {
@@ -885,9 +932,11 @@ export class Engine {
     if (cur?.exiting) return { ok: false };
     if (!cur && (nowMix < v.Ts || nowMix >= v.end)) return { ok: false, why: 'That song isn\'t playing.' };
     beats = beats ?? cur?.beats ?? 4; semis = semis ?? cur?.semis ?? 0;
-    if (pb == null) pb = cur ? cur.pb + shift * beat : v.track.firstBeat + Math.ceil((posAt(v, nowMix) - v.track.firstBeat) / beat + 0.08) * beat;
+    if (pb != null) pb = toU(v, pb);
+    else if (cur) pb = cur.pb + shift * beat;
+    else { const u = posAt(v, nowMix), p = srcOf(v, u); pb = u - p + v.track.firstBeat + Math.ceil((p - v.track.firstBeat) / beat + 0.08) * beat; }
     const Lsrc = beats * beat, tb = timeAtPos(v, pb);
-    if (v.out && tb >= v.out.start - 1e-3) return cur ? { ok: false, why: 'The next mix starts there. Exit the loop to go into it.' } : this.loopInMix(v, { beats, pb, shift });
+    if (v.out && tb >= v.out.start - 1e-3) return cur ? { ok: false, why: 'The next mix starts there. Exit the loop to go into it.' } : this.loopInMix(v, { beats, pb: srcOf(v, pb), shift });
     const rho = cur ? cur.rho : rateAt(v, tb), Lout = Lsrc / rho, step = beat / rho;
     const over = sess.voices.filter(o => o !== v && o.Ts < tb + Lout && o.end > tb - 0.05);
     if (over.some(o => o.layer)) return { ok: false, why: 'Deck 3 is playing on top. Loop once it ends, or during the mix.' };
@@ -1038,7 +1087,7 @@ export class Engine {
     const L = this.session?.loop, M = this.mixLooping, N = M && loopNow(M, this.now());
     return L ? { v: L.v, beats: L.beats, semis: L.semis || 0, exiting: !!L.exiting } : N ? { v: M, beats: N.beats, semis: M.out.loopKey?.semis || 0, exiting: !!N.exiting, inMix: true, planned: !!N.planned } : null;
   }
-  get loopRange() { const L = this.session?.loop; return L ? { v: L.v, pb: L.pb, Lsrc: L.Lsrc, beats: L.beats, semis: L.semis || 0 } : null; }
+  get loopRange() { const L = this.session?.loop; return L ? { v: L.v, pb: srcOf(L.v, L.pb), Lsrc: L.Lsrc, beats: L.beats, semis: L.semis || 0 } : null; }
 
   stop() {
     this.pending = null;
@@ -1199,7 +1248,8 @@ export async function renderOffline(voices, buffers, { from = 0, dur, sampleRate
   const toCtx = t => t - from;
   for (const v of voices) {
     if (v.end <= from || v.Ts >= from + dur) continue;
-    scheduleVoice(ctx, out, v, buffers.get(v.track.id), { toCtx, startT: Math.max(from, v.Ts), stopT: Math.min(v.end, from + dur), stems: stems?.get(v) || [] });
+    const buf = buffers.get(v.track.id);
+    scheduleVoice(ctx, out, v, v.again ? withRepeats(ctx, buf, v) : buf, { toCtx, startT: Math.max(from, v.Ts), stopT: Math.min(v.end, from + dur), stems: stems?.get(v) || [] });
   }
   return ctx.startRendering();
 }
