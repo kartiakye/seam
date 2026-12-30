@@ -1,5 +1,5 @@
 // Mix timeline maths: when each song plays, at what speed, and where automation lands.
-import { resolveCurves, effectOf, chopOf, reverbOf, loopOf, hasGap, evalCurve, stockCurves, STEM_PARAM, loopPlan } from './curves.js';
+import { resolveCurves, effectOf, chopOf, reverbOf, loopOf, loopBOf, hasGap, evalCurve, stockCurves, STEM_PARAM, loopPlan } from './curves.js';
 import { GRID_OK } from './analysis.js';
 import { hasPulse, pulseAt } from './pulse.js';
 
@@ -208,8 +208,36 @@ export function rateAt(v, t) {
   return rh(v);
 }
 
-export function posAt(v, t) {
-  if (v.follow) return v.p0 + v.follow.k * (posAt(v.follow.v, t) - v.follow.at);
+// A song with a loop in it (v.again = { s, e, n }: seconds s to e of the song play n times) is counted as if
+// the repeats were written out. That count is u; the place in the song itself is p.
+// uAt and timeAtU go by u, posAt and timeAtPos by p. Without a loop they are the same.
+const more = v => (v.again ? (v.again.n - 1) * (v.again.e - v.again.s) : 0);
+export function srcOf(v, u) {
+  const g = v.again;
+  if (!g || u < g.e - 1e-9) return u;
+  const L = g.e - g.s;
+  return u - Math.min(g.n - 1, Math.floor((u - g.s) / L + 1e-9)) * L;
+}
+// A place inside the loop is where it is first heard, one after it comes after the last repeat.
+export const toU = (v, p) => (v.again && p >= v.again.e - 1e-9 ? p + more(v) : p);
+export const posAt = (v, t) => srcOf(v, uAt(v, t));
+export const timeAtPos = (v, p) => timeAtU(v, toU(v, p));
+// The mix times each pass of v's loop starts, and where the last one ends.
+export const passes = v => (v.again ? Array.from({ length: v.again.n + 1 }, (_, i) => timeAtU(v, v.again.s + i * (v.again.e - v.again.s))) : []);
+// The stretches of the song that make up [u0, u1): [u from, u to, p from].
+export function unrolled(v, u0, u1) {
+  const g = v.again, out = [];
+  if (!g) return [[u0, u1, u0]];
+  const L = g.e - g.s, ends = [...Array.from({ length: g.n - 1 }, (_, i) => g.e + i * L), Infinity];
+  let u = u0;
+  for (const e of ends) { if (e <= u) continue; const to = Math.min(e, u1); if (to > u) out.push([u, to, srcOf(v, u)]); u = to; if (u >= u1) break; }
+  return out;
+}
+// The same moment of a song in two versions of the mix: mix time t in `from`, as a time in `to`.
+export const sameMoment = (from, t, to) => (JSON.stringify(from.again) === JSON.stringify(to.again) ? timeAtU(to, uAt(from, t)) : timeAtPos(to, posAt(from, t)));
+
+export function uAt(v, t) {
+  if (v.follow) return v.p0 + v.follow.k * (uAt(v.follow.v, t) - v.follow.at);
   if (v.G && t > v.G.t0) return v.G.p0 + eased(rh(v), v.G.r1, v.G.R, t - v.G.t0);
   let tau = t - v.Ts;
   if (tau <= v.D0) return v.p0 + v.r0 * tau;
@@ -222,13 +250,13 @@ export function posAt(v, t) {
   return p1 + (v.r0 + rh(v)) / 2 * v.R + rh(v) * (tau - v.R);
 }
 
-export function timeAtPos(v, p) {
-  if (v.follow) return timeAtPos(v.follow.v, v.follow.at + (p - v.p0) / v.follow.k);
+export function timeAtU(v, p) {
+  if (v.follow) return timeAtU(v.follow.v, v.follow.at + (p - v.p0) / v.follow.k);
   if (v.G && p > v.G.p0) {
-    const { t0, R, r1 } = v.G, pe = posAt(v, t0 + R);
+    const { t0, R, r1 } = v.G, pe = uAt(v, t0 + R);
     if (p >= pe) return t0 + R + (p - pe) / r1;
     let lo = t0, hi = t0 + R;
-    for (let i = 0; i < 40; i++) { const mid = (lo + hi) / 2; if (posAt(v, mid) < p) lo = mid; else hi = mid; }
+    for (let i = 0; i < 40; i++) { const mid = (lo + hi) / 2; if (uAt(v, mid) < p) lo = mid; else hi = mid; }
     return (lo + hi) / 2;
   }
   const p1 = v.p0 + v.r0 * v.D0;
@@ -236,7 +264,7 @@ export function timeAtPos(v, p) {
   const p2 = p1 + (v.r0 + rh(v)) / 2 * v.R;
   if (p >= p2) return v.Ts + v.D0 + v.R + (p - p2) / rh(v);
   let lo = v.Ts + v.D0, hi = lo + v.R; // monotonic: bisect
-  for (let i = 0; i < 40; i++) { const mid = (lo + hi) / 2; if (posAt(v, mid) < p) lo = mid; else hi = mid; }
+  for (let i = 0; i < 40; i++) { const mid = (lo + hi) / 2; if (uAt(v, mid) < p) lo = mid; else hi = mid; }
   return (lo + hi) / 2;
 }
 
@@ -248,7 +276,7 @@ const inWindow = (v, t) => !!v.out && t >= v.out.start && t < v.out.start + v.ou
 // The song position heard at mix time t, loops in the window included.
 export function heardPos(v, t) {
   if (!inWindow(v, t) || !v.out.loop) return posAt(v, t);
-  return posAt(v, v.out.start) + heardAt(loopPlan(v.out.loop, beatsIn(v, v.out.start + v.out.dur)), beatsIn(v, t)) * 60 / v.track.bpm;
+  return srcOf(v, uAt(v, v.out.start) + heardAt(loopPlan(v.out.loop, beatsIn(v, v.out.start + v.out.dur)), beatsIn(v, t)) * 60 / v.track.bpm);
 }
 // The loop v is in at mix time t, or null: one tapped in, or the one planned for the mix. x0 is where it
 // began (beats into the window), src the beat of the song it starts on.
@@ -264,9 +292,9 @@ export const beatsInto = beatsIn;
 // changed or left. The mix itself runs on: the next song keeps coming in, and v's own fade, EQ and effects
 // carry on. beats, pb and shift as in Engine.liveLoop. Gives { v } or { why }.
 export function mixLoop(v, now, { beats = null, pb = null, shift = 0, exit = false } = {}) {
-  const seg = v.out, bpm = v.track.bpm, total = beatsIn(v, seg.start + seg.dur), p0 = posAt(v, seg.start);
+  const seg = v.out, bpm = v.track.bpm, total = beatsIn(v, seg.start + seg.dur), p0 = uAt(v, seg.start);
   const plan = seg.loop ? loopPlan(seg.loop, total) : [[0, total, Infinity, 0]], on = loopNow(v, now), was = on?.exiting ? null : on;
-  const grid = (((v.track.firstBeat - p0) * bpm / 60) % 1 + 1) % 1, near = Math.max(0, beatsIn(v, now));
+  const grid = (((v.track.firstBeat - srcOf(v, p0)) * bpm / 60) % 1 + 1) % 1, near = Math.max(0, beatsIn(v, now));
   const from = (x, ...then) => [...plan.filter(p => p[0] < x - 1e-6).map(p => [p[0], Math.min(p[1], x), p[2], p[3]]), ...then.filter(p => p[1] - p[0] > 1e-6)];
   const made = (list, live) => ({ v: { ...v, out: { ...seg, loop: { plan: list }, live, before: seg.before || seg } } });
   if (exit) {
@@ -277,7 +305,7 @@ export function mixLoop(v, now, { beats = null, pb = null, shift = 0, exit = fal
   const x = Math.max(0, grid + Math.ceil(near + 0.08 - grid));
   if (x > total - 0.25) return { why: 'This mix is nearly over. Loop the next song instead.' };
   const len = beats ?? was?.beats ?? 4, fit = Math.max(0, total - Math.min(len, total - x));
-  const src = Math.max(0, Math.min(fit, pb != null ? (pb - p0) * bpm / 60 : was ? was.src + shift : heardAt(plan, x)));
+  const src = Math.max(0, Math.min(fit, pb != null ? (toU(v, pb) - p0) * bpm / 60 : was ? was.src + shift : heardAt(plan, x)));
   const x0 = was ? was.x0 : x, phase = (x - x0) % len, join = phase > 1e-6 && len - phase > 1e-6 ? Math.min(total, x + len - phase) : x;
   return made(from(x, [x, join, Infinity, src + phase], [join, total, len, src]), { x0, src, beats: len });
 }
@@ -287,12 +315,22 @@ export const unlooped = v => (v.out?.before ? { ...v, out: v.out.before } : v);
 // Sets voice v to reach speed s.rateA by song position `at`, easing over s.beats of its beats, or
 // over what it has played on its own if that's less. False if there isn't even a bar to do it in.
 function glide(v, at, s) {
-  const r0 = rh(v), beat = 60 / v.track.bpm, free = at - posAt(v, v.Ts + v.D0 + v.R);
+  at = toU(v, at);
+  const r0 = rh(v), beat = 60 / v.track.bpm, free = at - uAt(v, v.Ts + v.D0 + v.R);
   if (!s.beats) return free > 0;
   const span = Math.min(s.beats * beat, free);
   if (span < 4 * beat) return false;
-  v.G = { t0: timeAtPos(v, at - span), p0: at - span, R: 2 * span / (r0 + s.rateA), r1: s.rateA };
+  v.G = { t0: timeAtU(v, at - span), p0: at - span, R: 2 * span / (r0 + s.rateA), r1: s.rateA };
   return true;
+}
+
+// The loop l of an incoming song v as { s, e, n }, or null if the song comes in after it.
+function againOf(v, l) {
+  if (!l) return null;
+  const s = l.s, e = Math.min(l.s + l.len, v.track.duration - 0.02), L = e - s;
+  if (L < 0.02 || e <= v.p0 + 0.005) return null;
+  const n = l.times ?? Math.max(2, Math.ceil((v.p0 + v.r0 * v.D0 - s) / L - 1e-6));   // until the mix ends: the pass it is in then is finished
+  return n > 1 ? { s, e, n } : null;
 }
 
 // tracks: songs in play order; trans[i] joins tracks[i] -> tracks[i+1].
@@ -327,7 +365,9 @@ export function buildTimeline(tracks, trans, { mixOn = true, sync = false, layer
     A.end = start + tm.D;
     // A window that opens before B's file does: B starts later.
     const bIn = tr.bIn + (tm.dB || 0), wait = tr.bIn < 0 ? Math.min(tm.D, Math.max(0, -bIn / tm.r)) : 0;
-    voices.push({ track: T, stems: T.stems, semis: semisOf(T), Ts: start + wait, p0: Math.max(0, bIn), r0: tm.r, rho, D0: tm.D - wait, R: tm.R, in: seg, out: null, end: null });
+    const v = { track: T, stems: T.stems, semis: semisOf(T), Ts: start + wait, p0: Math.max(0, bIn), r0: tm.r, rho, D0: tm.D - wait, R: tm.R, in: seg, out: null, end: null };
+    v.again = againOf(v, loopBOf(tr));
+    voices.push(v);
   }
   for (const v of voices) {
     const bufEnd = timeAtPos(v, v.track.duration);
@@ -356,12 +396,12 @@ export function layerVoice(l, voices) {
   const beat = 60 / H.track.bpm, Ts = timeAtPos(H, l.at), next = voices[i + 1];
   // Past the host's end it only stays locked if Beat sync tied the next song to the host.
   const lim = H.out ? (H.out.sync ? next?.G?.t0 ?? next?.end ?? H.end : H.end) : H.end;
-  const end = Math.min(timeAtPos(H, l.at + l.beats * beat), timeAtPos(H, l.at + (l.track.duration - l.from) / m.k), lim), dur = end - Ts;
+  const u = toU(H, l.at), end = Math.min(timeAtU(H, u + l.beats * beat), timeAtU(H, u + (l.track.duration - l.from) / m.k), lim), dur = end - Ts;
   if (!(dur > 0.2) || Ts < H.Ts - 1e-6) return null;
   const g = Math.max(0, Math.min(1, l.gain ?? 0.8)), f = Math.min(0.45, Math.max(0.004, (l.fade ?? 1) * beat) / dur);
   const curves = stockCurves({}), dA = hasPulse(H.track) && hasPulse(l.track) ? pulseAt(l.track, l.from) - pulseAt(H.track, l.at) * m.k : 0;
   curves.vol = { a: [{ t: 0, v: g }, { t: 1, v: g }], b: [{ t: 0, v: 0 }, { t: f, v: g }, { t: 1 - f, v: g }, { t: 1, v: 0 }] };
   for (const [k, p] of Object.entries(STEM_PARAM)) { const v = l.stems?.[k] ?? 1; curves[p] = { a: curves[p].a, b: [{ t: 0, v }, { t: 1, v }] }; }
-  return { track: l.track, semis: semisOf(l.track), Ts, p0: Math.max(0, l.from + dA), r0: m.k * rateAt(H, Ts), rho: 1, D0: dur, R: 0, follow: { v: H, k: m.k, at: posAt(H, Ts) },
+  return { track: l.track, semis: semisOf(l.track), Ts, p0: Math.max(0, l.from + dA), r0: m.k * rateAt(H, Ts), rho: 1, D0: dur, R: 0, follow: { v: H, k: m.k, at: uAt(H, Ts) },
     in: { start: Ts, dur, curves, beat }, out: null, end, layer: l };
 }

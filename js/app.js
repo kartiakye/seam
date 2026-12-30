@@ -5,9 +5,9 @@ import { analyze, detectKey, regrid, ANALYSIS_VERSION } from './analysis.js';
 import { Editor } from './editor.js';
 import {
   PRESETS, INGREDIENTS, PARAMS, evalCurve, matchPreset, transitionLabel, hasCustomCurves, hasGap, gapName,
-  applyPreset, setStyle, cloneTr, validateTransition, migrateTransition, loopOf, setLoop, effectOf, effectKey, CHOPS, chopOf, setChop, reverbOf, LOOP_LENGTHS, beatsLabel,
+  applyPreset, setStyle, cloneTr, validateTransition, migrateTransition, loopOf, setLoop, loopBOf, setLoopB, effectOf, effectKey, CHOPS, chopOf, setChop, reverbOf, beatsLabel,
 } from './curves.js';
-import { buildTimeline, transitionTiming, beatMatchable, gridOk, RAMP_BEATS, MAX_TEMPO, rhoOf, syncMatch, keyShift, keyAt, loopShift, semisOf, keyName, MAX_PITCH, pickRate, posAt, timeAtPos, syncRatios, EASES, layerVoice, keepPlace, heardPos, unlooped } from './timeline.js';
+import { buildTimeline, transitionTiming, beatMatchable, gridOk, RAMP_BEATS, MAX_TEMPO, rhoOf, syncMatch, keyShift, keyAt, loopShift, semisOf, keyName, MAX_PITCH, pickRate, posAt, timeAtPos, sameMoment, syncRatios, EASES, layerVoice, keepPlace, heardPos, unlooped } from './timeline.js';
 import { plainJoin, smartReorder, lowToHigh, energyOf, energyLevel, camelotOf, PLACEMENT_V } from './auto.js';
 import { DrumBeats } from './drumbeats.js';
 import { STEMS, STEM_LABELS } from './stems.js';
@@ -129,7 +129,7 @@ async function retime() {
     if (await engine.swap(vs, splitStatus, { from: v, to }) && S.play === play) play.voices = vs;
   } catch (e) {
     console.warn(e);
-    if (S.play === play) startMix(timeAtPos(to, posAt(v, engine.now())), vs);
+    if (S.play === play) startMix(sameMoment(v, engine.now(), to), vs);
   }
 }
 // A tempo slider on the move: song T plays at r times its own speed, and you hear and see it right away.
@@ -1063,6 +1063,11 @@ function saveDraft() {
 $('#edSave').addEventListener('click', () => { if (saveDraft()) toast('Transition saved.'); });
 $('#edUndo').addEventListener('click', () => { if (!editor.popUndo()) toast('Nothing to undo.'); });
 
+// Where in the incoming song transition t leaves it, its loop counted.
+function enteredAt(t, tm) {
+  const l = loopBOf(t.tr), p = t.tr.bIn + tm.D * tm.r;
+  return l && p > l.s ? Math.max(p, l.s + l.len) : p;
+}
 function renderEditor() {
   const ids = S.mix.trackIds;
   const ok = S.draft && S.sel != null && S.sel < ids.length - 1 && transitionAt(S.sel)?.k === S.draft.k;
@@ -1084,7 +1089,7 @@ function renderEditor() {
   $('#edSave').disabled = !S.draft.dirty;
   // A song that came in just before can only leave once its own window is over.
   const was = S.sel ? transitionAt(S.sel - 1) : null, wt = was && transitionTiming(was.A, was.B, was.tr, undefined, syncOn());
-  const from = was && new Set(ids).size < ids.length ? was.tr.bIn + wt.D * wt.r + 0.5 : 0;
+  const from = was && new Set(ids).size < ids.length ? enteredAt(was, wt) + 0.5 : 0;
   editor.set(A, B, S.draft.tr, { keepView: true, deck: S.sel % 2, layers: layersOf(), songs: S.tracks, from });
   renderWindowMenu();
   renderControls();
@@ -1133,7 +1138,10 @@ const drawn = (k, side, p = PARAMS[k]) => p.decks.includes(side) && editor.curve
 function toolButton(k, tr, lock) {
   const I = INGREDIENTS[k], l = loopOf(tr), n = l && loopShift(editor.A, editor.B, tr), ps = I?.params || [];
   let set, body;
-  if (k === 'loop') { set = !!l; body = `<span class="ts">${l ? `${beatsLabel(l.beats)} beat${l.beats === 1 ? '' : 's'}${n ? ` ${signed(n)}` : ''}` : 'Off'}</span>`; }
+  if (k === 'loop') {
+    const on = deckSides().map(({ s, n: i }) => { const z = loopSecs(s); return z ? `${i}: ${z.toFixed(1)}s${s === 'a' && n ? ` ${signed(n)}` : ''}` : ''; }).filter(Boolean);
+    set = !!on.length; body = `<span class="ts">${on.join(' ') || 'Off'}</span>`;
+  }
   else if (k === 'beat') { set = lock.state !== 'no'; body = `<span class="ts"><span class="lock ${lock.state}">${esc(lock.short)}</span></span>`; }
   else if (k === 'cut') { const c = chopOf(tr); set = !!c; body = `<span class="ts">${c ? chopSides(c) : 'Off'}</span>`; }
   else {
@@ -1187,10 +1195,8 @@ function beatSheet() {
 // The loop bar has the length, place and pitch; this is the rest.
 function loopMore() {
   const { A, B } = editor, tr = S.draft.tr, l = loopOf(tr), n = loopShift(A, B, tr), to = keyShift(A, B);
-  return `<div class="srow loopmore"><select id="loopTimes" aria-label="Repeats"><option value="">Until the mix ends</option>${[2, 3, 4, 6, 8, 16].map(x => `<option value="${x}" ${l.times === x ? 'selected' : ''}>${x} times, then plays on</option>`).join('')}</select>
-      <label class="chk"><input type="checkbox" id="loopHalve" ${l.halving ? 'checked' : ''}> Get shorter as it goes</label></div>
-    <div class="srow">${to ? btn('lp', 'match', `Match next song's key (${signed(to)})`, tr.loopKey === true || n === to) : ''}${n ? `<span class="seg">${LOOP_MOVES.map(([k, name, why]) => btn('lm', k, name, (tr.loopMove || '') === k, why)).join('')}</span>` : ''}</div>
-    <span class="muted small">${esc(loopFit(A, B, n))}</span>`;
+  return `<div class="srow loopmore" title="${esc(loopFit(A, B, n))}"><b class="dnum">${editor.deckA + 1}</b><label class="chk"><input type="checkbox" id="loopHalve" ${l.halving ? 'checked' : ''}> Get shorter as it goes</label>
+    ${to ? btn('lp', 'match', `Match next song's key (${signed(to)})`, tr.loopKey === true || n === to) : ''}${n ? `<span class="seg">${LOOP_MOVES.map(([k, name, why]) => btn('lm', k, name, (tr.loopMove || '') === k, why)).join('')}</span>` : ''}</div>`;
 }
 // The two songs in deck order, with the number and name each deck shows.
 const deckSides = () => (editor.deckA ? ['b', 'a'] : ['a', 'b']).map((s, i) => ({ s, n: i + 1, T: s === 'a' ? editor.A : editor.B }));
@@ -1229,10 +1235,9 @@ function loopFit(A, B, n) {
 }
 $('#sheet').addEventListener('change', e => {
   const tr = S.draft?.tr, { id, checked, value } = e.target, chop = e.target.dataset.chop;
-  if (!tr || !chop && !['fadeChk', 'bassChk', 'revSize', 'tempoChk', 'loopTimes', 'loopHalve', 'fxAmount'].includes(id)) return;
+  if (!tr || !chop && !['fadeChk', 'bassChk', 'revSize', 'tempoChk', 'loopHalve', 'fxAmount'].includes(id)) return;
   editor.pushUndo();
   if (id === 'tempoChk') tr.tempoMatch = checked;
-  if (id === 'loopTimes') setLoop(tr, { ...loopOf(tr), times: +value || null });
   if (id === 'loopHalve') setLoop(tr, { ...loopOf(tr), halving: checked });
   if (chop) setChop(tr, chop, CHOPS[+value]);
   if (id === 'revSize') tr.reverb = { size: +value };
@@ -1260,10 +1265,8 @@ $('#sheet').addEventListener('click', e => {
   if (tr && 'ratio' in d) edit(() => { if (d.ratio) tr.ratio = d.ratio; else delete tr.ratio; });
   if (tr && 'ease' in d) edit(() => { if (d.ease) tr.ease = +d.ease; else delete tr.ease; });
   if (tr && 'fine' in d) edit(() => { tr.aOut = Math.max(0, tr.aOut - d.fine * editor.ra); });
-  if (tr && 'len' in d) edit(() => setLoop(tr, +d.len ? { ...loopOf(tr), beats: +d.len } : null));
   if (tr && 'lp' in d) edit(() => setLoopPitch(tr, d.lp === 'match' ? true : +d.lp));
   if (tr && 'lm' in d) edit(() => { if (d.lm) tr.loopMove = d.lm; else delete tr.loopMove; });
-  if (tr && 'start' in d) edit(() => setLoop(tr, { ...loopOf(tr), start: Math.max(0, (loopOf(tr).start || 0) + +d.start) }));
   if (tr && 'fxbeats' in d) edit(() => { tr.fx = { ...tr.fx, beats: +d.fxbeats }; });
   if ('reset' in d) { editor.selPt = null; edit(() => resetTool(tr, shownTool())); }
   if (d.style) edit(() => setStyle(tr, shownTool(), d.style));
@@ -1302,7 +1305,7 @@ function markTime(voices) {
   const vA = voices[S.sel], vB = voices[S.sel + 1], t = editor.mark, D = editor.timing.D;
   if (vA.out && t >= 0 && t <= D) return vA.out.start + t;
   const [v, own] = t <= 0 ? [vA, editor.vA] : [vB, editor.vB];
-  return Math.max(v.Ts, timeAtPos(v, posAt(own, editor.base + t)));
+  return Math.max(v.Ts, sameMoment(own, editor.base + t, v));
 }
 // Go to mix time t while playing, and leave the marker there for the next Play.
 async function seekMix(t) {
@@ -1317,8 +1320,8 @@ async function seekMix(t) {
   if (S.sel !== i || !editor.tr) return;
   const { out } = vs[i], rel = out ? t - out.start : -1;
   if (out && rel >= 0 && rel <= out.dur) editor.setMark(rel);
-  else if (t < vs[i].end && rel < 0) editor.setMark(timeAtPos(editor.vA, posAt(vs[i], t)) - editor.base);
-  else editor.setMark(timeAtPos(editor.vB, posAt(vs[i + 1], t)) - editor.base);
+  else if (t < vs[i].end && rel < 0) editor.setMark(sameMoment(vs[i], t, editor.vA) - editor.base);
+  else editor.setMark(sameMoment(vs[i + 1], t, editor.vB) - editor.base);
 }
 async function startMix(from = 0, voices = null, shuffled = !voices && $('#shuffleChk').checked) {
   const hold = S.play?.kind === 'mix' && engine.playing, was = S.play;   // a seek: the music goes on until the new place is ready
@@ -1410,41 +1413,68 @@ function frame() {
 requestAnimationFrame(frame);
 
 // ---------- loops ----------
-// Stopped: the loop of the transition on screen, saved with it. While the mix plays: loop the song that's on,
-// any length, and move or resize it as it goes round. During a transition it's the outgoing song, and the
+// While the mix plays: loop the song that's on, any length, and move or resize it as it goes round. During a transition it's the outgoing song, and the
 // next one keeps coming in.
 let loopBarKey = '';
 function renderLoopBar() {
-  if (S.draft && editor.tr && toolShown !== shownTool()) { toolShown = shownTool(); renderControls(); return; }   // playing began or ended
+  const shown = shownTool() + (S.play?.kind === 'mix');
+  if (S.draft && editor.tr && toolShown !== shown) { toolShown = shown; renderControls(); return; }   // playing began or ended
   const el = $('#loopbar'), playing = S.play?.kind === 'mix', live = playing && editor.live, edit = !playing && S.draft && editor.tr;
   if (playing && !live) return;                          // about to start
   el.hidden = !live && !edit;
   if (el.hidden) { loopBarKey = ''; return; }
-  const P = edit && loopOf(S.draft.tr), L = edit ? P : engine.looping, v = live?.vA;
-  const under = live && S.play.voices.some(o => o.layer && live.now >= o.Ts - 0.5 && live.now < o.end), ok = !!edit || !!L || !under || !!v.out && live.now >= v.out.start;
-  const semis = edit ? loopShift(editor.A, editor.B, S.draft.tr) : L?.semis || 0;
-  const key = [!!edit, L?.beats, L?.exiting, ok, S.loopIn?.p, semis].join();
+  if (edit) { editLoopBar(el); return; }
+  const L = engine.looping, v = live.vA;
+  const under = S.play.voices.some(o => o.layer && live.now >= o.Ts - 0.5 && live.now < o.end), ok = !!L || !under || !!v.out && live.now >= v.out.start;
+  const semis = L?.semis || 0, key = [!!L, L?.exiting, ok, S.loopIn?.p, semis].join();
   if (key === loopBarKey) return;
   loopBarKey = key;
   const off = ok && !L?.exiting ? '' : 'disabled', b = (l, t, title, cls = '') => `<button data-l="${l}" class="${cls}" title="${title}" ${off}>${t}</button>`;
-  el.innerHTML = `<b>Loop</b>${LOOP_LENGTHS.map(n => b(n, beatsLabel(n), `Loop ${beatsLabel(n)} beat${n === 1 ? '' : 's'}${edit && !L ? ' from the marker, or from where the mix starts' : ''}`, L?.beats === n ? 'on' : '')).join('')}${edit ? '' : `<span class="gap"></span>${b('in', 'In', 'Start a loop of your own here', S.loopIn ? 'armed' : '')}${b('out', 'Out', 'End it here and loop it')}`}
-    ${L ? `<span class="gap"></span>${b('half', '÷2', 'Half as long')}${b('dbl', '×2', 'Twice as long')}${b('back', '‹', 'Move the loop a beat earlier')}${b('fwd', '›', 'Move the loop a beat later')}<span class="gap"></span><span class="muted">Pitch</span>${b('down', '−', 'Loop a semitone lower')}<span class="lpv">${semis ? signed(semis) : '0'}</span>${b('up', '+', 'Loop a semitone higher')}<span class="gap"></span>${edit ? b('exit', 'Remove', 'No loop in this transition') : `<button data-l="exit" class="primary" ${L.exiting ? 'disabled' : ''}>${L.exiting ? 'Leaving…' : 'Exit'}</button>`}${LOOP_LENGTHS.includes(L.beats) ? '' : `<span class="muted">${beatsLabel(L.beats)} beats</span>`}` : ok ? '' : '<span class="muted small">Ready when one song plays on its own</span>'}`;
+  el.innerHTML = `${L ? '' : b('4', 'Loop', 'Loop the song that is on. Then drag the blue window')}${b('in', 'In', 'Start a loop of your own here', S.loopIn ? 'armed' : '')}${b('out', 'Out', 'End it here and loop it')}
+    ${L ? `<span class="gap"></span>${b('half', '÷2', 'Half as long')}${b('dbl', '×2', 'Twice as long')}<span class="gap"></span><span class="muted">Pitch</span>${b('down', '−', 'Loop a semitone lower')}<span class="lpv">${semis ? signed(semis) : '0'}</span>${b('up', '+', 'Loop a semitone higher')}<span class="gap"></span>${b('exit', 'Exit', 'Leave the loop')}` : ''}`;
+}
+// Stopped: a loop for each song, saved with the transition. How long and where is up to the blue windows.
+const loopSecs = side => { const tr = S.draft?.tr, l = tr && (side === 'a' ? loopOf(tr) : loopBOf(tr)); return l ? (side === 'a' ? l.beats * 60 / editor.A.bpm : l.len) : 0; };
+function editLoopBar(el) {
+  const tr = S.draft.tr, semis = loopShift(editor.A, editor.B, tr), sides = deckSides().map(({ s, n, T }) => ({ s, n, T, secs: loopSecs(s), times: (s === 'a' ? loopOf(tr) : loopBOf(tr))?.times || null }));
+  const key = 'edit' + JSON.stringify([semis, sides.map(q => [q.s, q.T.id, q.secs.toFixed(2), q.times])]);
+  if (key === loopBarKey) return;
+  loopBarKey = key;
+  el.innerHTML = sides.map(({ s, n, T, secs, times }) => `<span class="ldeck d${n}"><b class="dnum" title="${esc(T.name)}">${n}</b><button data-loop="${s}" class="${secs ? 'on' : ''}" aria-pressed="${!!secs}" title="${secs ? 'Take the loop off' : `Loop ${esc(T.name)}, from the marker if it is in the mix. Then drag the blue window`}">Loop</button>${secs ? `<span class="lsec">${secs.toFixed(2)} s</span><select data-times="${s}" aria-label="Repeats on song ${n}"><option value="">To mix end</option>${[...new Set([2, 3, 4, 6, 8, 16, times].filter(Boolean))].sort((a, b) => a - b).map(x => `<option value="${x}" ${times === x ? 'selected' : ''}>${x} times</option>`).join('')}</select>${s === 'a' ? `<span class="muted">Pitch</span><button data-l="down" title="Loop a semitone lower">−</button><span class="lpv">${semis ? signed(semis) : '0'}</span><button data-l="up" title="Loop a semitone higher">+</button>` : ''}` : ''}</span>`).join('');
+}
+$('#loopbar').addEventListener('click', e => { const s = e.target.closest('[data-loop]')?.dataset.loop; if (s) toggleLoop(s); });
+$('#loopbar').addEventListener('change', e => {
+  const s = e.target.dataset.times, tr = S.draft?.tr, times = +e.target.value || null;
+  if (!s || !tr) return;
+  editor.pushUndo();
+  if (s === 'a') setLoop(tr, { ...loopOf(tr), times }); else setLoopB(tr, { ...loopBOf(tr), times });
+  editor.changed();
+});
+// A new loop starts at the marker if that is on this song in the mix, else where the song is first heard
+// mixing. It begins about a bar long.
+function toggleLoop(s) {
+  const tr = S.draft?.tr;
+  if (!tr || !editor.tr) return;
+  const { D, beat } = editor.timing, t = editor.mark, T = s === 'a' ? editor.A : editor.B, bar = gridOk(T) ? 240 / T.bpm : 2;
+  editor.pushUndo();
+  if (s === 'a') {
+    const W = D / beat, x = t > 0 && t / beat < W - 0.25 ? t / beat : 0;
+    setLoop(tr, loopOf(tr) ? null : { beats: Math.max(0.125, Math.min(W - x, bar * T.bpm / 60)), start: x });
+  } else if (loopBOf(tr)) setLoopB(tr, null);
+  else {
+    const at = t > 0 ? t : hasGap(tr) ? D : 0, p = Math.max(editor.vB.p0, posAt(editor.vB, Math.max(editor.vB.Ts, editor.base + at))), len = Math.min(bar, T.duration - p - 0.1);
+    if (len < 0.1) { editor.undo.pop(); toast('There is not enough of that song left to loop.'); return; }
+    setLoopB(tr, { s: p, len, times: at < D * 0.9 && !hasGap(tr) ? null : 4 });
+  }
+  editor.changed();
 }
 function loopEdit(what) {
-  const tr = S.draft?.tr, l = tr && loopOf(tr);
-  if (!tr || !editor.tr || (!l && !(+what))) return;
-  if (what === 'up' || what === 'down') {
-    const n = loopShift(editor.A, editor.B, tr) + (what === 'up' ? 1 : -1);
-    if (Math.abs(n) > MAX_PITCH) return;
-    editor.pushUndo(); setLoopPitch(tr, n); tr.auto = false; editor.changed(); return;
-  }
-  const W = editor.timing.D / editor.timing.beat, at = editor.mark / editor.timing.beat, start = l?.start || 0;
-  const next = what === 'exit' ? null : what === 'half' ? { ...l, beats: Math.max(0.125, l.beats / 2) } : what === 'dbl' ? { ...l, beats: Math.min(64, l.beats * 2) }
-    : what === 'back' ? { ...l, start: Math.max(0, start - 1) } : what === 'fwd' ? { ...l, start: Math.max(start, Math.min(W - Math.min(l.beats, W), start + 1)) }
-      : l ? { ...l, beats: +what } : { beats: +what, start: at > 0 && at < W - 0.25 ? editor.loopStart(at) : 0 };
-  editor.pushUndo();
-  setLoop(tr, next);
-  editor.changed();
+  const tr = S.draft?.tr;
+  if (!tr || !editor.tr) return;
+  if (what !== 'up' && what !== 'down') { toggleLoop('a'); return; }
+  const n = loopShift(editor.A, editor.B, tr) + (what === 'up' ? 1 : -1);
+  if (!loopOf(tr) || Math.abs(n) > MAX_PITCH) return;
+  editor.pushUndo(); setLoopPitch(tr, n); tr.auto = false; editor.changed();
 }
 editor.liveBeats = () => { const L = engine.looping; return L && !L.exiting ? L.beats : 0; };
 editor.onLiveLoop = change => loopDo(change);
@@ -1452,7 +1482,7 @@ async function loopDo(what) {
   if (S.play?.kind !== 'mix') { loopEdit(what); return; }
   const v = editor.live?.vA, T = v?.track, L = engine.looping;
   if (!v) return;
-  const beat = 60 / T.bpm, here = T.firstBeat + Math.round((heardPos(v, engine.now()) - T.firstBeat) / beat) * beat, play = S.play;
+  const beat = 60 / T.bpm, here = heardPos(v, engine.now()), play = S.play;
   let r;
   if (typeof what === 'object') r = await engine.liveLoop(v, what);   // dragged on the waveform
   else if (what === 'exit') { const vs = await engine.exitLoop(); if (Array.isArray(vs) && S.play === play) play.voices = vs; return; }
@@ -1460,13 +1490,12 @@ async function loopDo(what) {
   else if (what === 'in') { S.loopIn = S.loopIn ? null : { v, p: here }; return; }
   else if (what === 'out') {
     if (S.loopIn?.v.track !== v.track) { toast('Tap In where the loop should start, then Out where it should end.'); return; }
-    const beats = Math.round((here - S.loopIn.p) / beat), pb = S.loopIn.p;
+    const beats = (here - S.loopIn.p) / beat, pb = S.loopIn.p;
     S.loopIn = null;
-    if (beats < 1) { toast('Out has to come after In.'); return; }
+    if (beats < 0.125) { toast('Out has to come after In.'); return; }
     r = await engine.liveLoop(v, { beats: Math.min(64, beats), pb });
   } else if (what === 'half') r = await engine.liveLoop(v, { beats: Math.max(0.125, L.beats / 2) });
   else if (what === 'dbl') r = await engine.liveLoop(v, { beats: Math.min(64, L.beats * 2) });
-  else if (what === 'back' || what === 'fwd') r = await engine.liveLoop(v, { shift: what === 'back' ? -1 : 1 });
   else r = await engine.liveLoop(v, { beats: +what });
   if (r?.voices && S.play === play) play.voices = r.voices;
   if (r && !r.ok && r.why) toast(r.why);

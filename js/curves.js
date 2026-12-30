@@ -373,7 +373,6 @@ export function reverbOf(tr) {
 // ---------- loops ----------
 // A loop on the outgoing song, in its beats: { beats: length, start: where in the window it begins,
 // times: passes before A plays on (null: until the window ends), halving: gets shorter as it goes }.
-export const LOOP_LENGTHS = [0.25, 0.5, 1, 2, 4, 8, 16, 32];
 const NAMED_LOOPS = { 1: 'l1', 2: 'l2', 4: 'l4', 8: 'l8', 16: 'l16' };
 export function loopOf(tr) {
   if (tr.styles.loop !== 'custom') return INGREDIENTS.loop.styles[tr.styles.loop]?.loop || null;
@@ -385,6 +384,18 @@ export function setLoop(tr, loop) {
   delete tr.loop;
   tr.styles = { ...tr.styles, loop: !loop ? 'none' : plain || 'custom' };
   if (loop && !plain) tr.loop = { beats: loop.beats, start: loop.start || 0, times: loop.times || null, halving: !!loop.halving };
+  tr.auto = false;
+}
+// The incoming song's loop, in seconds of that song: { s: where it starts, len, times: how often it plays
+// (null: until the mix ends) }. It can be anywhere from where the song comes in. The song then carries on
+// from the loop's end, so everything after it comes later.
+export const MIN_LOOP = 0.05, MAX_LOOP = 60;
+export function loopBOf(tr) {
+  const l = tr?.loopB;
+  return l ? { s: Math.max(0, l.s), len: Math.max(MIN_LOOP, Math.min(MAX_LOOP, l.len)), times: l.times > 0 ? Math.round(l.times) : null } : null;
+}
+export function setLoopB(tr, l) {
+  if (l) tr.loopB = { s: l.s, len: l.len, times: l.times || null }; else delete tr.loopB;
   tr.auto = false;
 }
 export const beatsLabel = b => ({ 0.125: '⅛', 0.25: '¼', 0.5: '½', 0.75: '¾', 1.5: '1½' }[b] || String(Math.round(b * 100) / 100));
@@ -450,6 +461,7 @@ export function validateTransition(tr) {
   if ((tr.bars == null || tr.seconds != null) && !(tr.seconds > 0 && tr.seconds <= MAX_WINDOW)) errs.push('seconds');
   for (const ing of ING_KEYS) if (!INGREDIENTS[ing].styles[tr.styles?.[ing] ?? (['stems', 'cut', 'reverb'].includes(ing) ? 'none' : undefined)]) errs.push('style ' + ing);
   if (tr.styles?.loop === 'custom' && !(tr.loop?.beats >= 0.125 && tr.loop.beats <= 64)) errs.push('loop length');
+  if (tr.loopB && !(tr.loopB.s >= 0 && tr.loopB.len >= MIN_LOOP && tr.loopB.len <= MAX_LOOP && (tr.loopB.times == null || tr.loopB.times >= 1 && tr.loopB.times <= 64))) errs.push('loop on the next song');
   for (const [k, sides] of Object.entries(tr.curves || {})) {
     if (!PARAMS[k]) { errs.push('curve ' + k); continue; }
     for (const s of ['a', 'b']) if (sides[s] && !validCurve(sides[s])) errs.push(`curve ${k}.${s}`);
