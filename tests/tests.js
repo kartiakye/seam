@@ -4,9 +4,9 @@ import { analyze, keyFromSamples, camelot, loudness, fft, GRID_OK } from '../js/
 import { Engine, renderOffline, loopBuffer, limiter, loudGain, TARGET_LUFS, stemRegions } from '../js/engine.js';
 import { splitRegion, regionSlice, STEMS } from '../js/stems.js';
 import { AiStems, stemPeaks } from '../js/aistems.js';
-import { buildTimeline, transitionTiming, posAt, rateAt, timeAtPos, syncMatch, keyShift, keyAt, keyName, syncRatios, keepPlace, mixLoop, heardPos, unlooped, loopNow, pitchLoop, loopSemis } from '../js/timeline.js';
+import { passes, sameMoment, buildTimeline, transitionTiming, posAt, rateAt, timeAtPos, syncMatch, keyShift, keyAt, keyName, syncRatios, keepPlace, mixLoop, heardPos, unlooped, loopNow, pitchLoop, loopSemis } from '../js/timeline.js';
 import { PARAMS,
-  evalCurve, applyPreset, setLoop, loopOf, loopPlan, setStyle, transitionLabel, validateTransition, migrateTransition, resolveCurves, PRESETS, setCurve, STEM_KEYS, setChop, chopOf, reverbOf, matchPreset,
+  evalCurve, applyPreset, setLoop, loopOf, setLoopB, loopBOf, loopPlan, setStyle, transitionLabel, validateTransition, migrateTransition, resolveCurves, PRESETS, setCurve, STEM_KEYS, setChop, chopOf, reverbOf, matchPreset,
 } from '../js/curves.js';
 import { PRESETS as LEGACY } from '../js/legacy-presets.js';
 import { camelotOf, plainJoin, smartReorder, camelotDistance, pathCost } from '../js/auto.js';
@@ -438,7 +438,7 @@ await test('Loop buttons during a transition: loops on the beat, changes length,
   };
 });
 
-await test('Loop window: its sides set the length and the middle moves it, on the beat, also in a mix with no beat-match and while playing', async () => {
+await test('Loop window, outgoing song: drags to any length and place, snaps to beats only with Alt, also with no beat-match and while playing', async () => {
   const host = document.getElementById('hidden'), b = noiseBuf(120, 0.1, 3), got = [];
   host.innerHTML = '<div id="ed"><div class="overs"></div><div id="deck1"></div><div id="deck2"></div><div id="deck3"></div><div class="canvasWrap" style="width:800px"><canvas id="edCanvas"></canvas><canvas id="edOverlay"></canvas></div></div>';
   const same = (l, beats, start) => l.beats === beats && near(l.start || 0, start, 1e-6);
@@ -448,17 +448,91 @@ await test('Loop window: its sides set the length and the middle moves it, on th
     setLoop(t, { beats: 8, start: 4 });
     ed.setTool('loop'); ed.set(A, B, t); ed.size(800, ed.cssH); ed.fit(); ed.draw();
     const y = ed.laneOf('a')[0] + 20, aOut = t.aOut, D = ed.timing.D, px = ed.timing.beat * ed.view.pps;
-    const ev = x => { const r = ed.cv.getBoundingClientRect(); return { button: 0, type: 'pointerup', pointerId: 1, pointerType: 'mouse', clientX: r.left + x, clientY: r.top + y }; };
-    const drag = (beat, by) => { const x = ed.x(beat * ed.timing.beat); ed.down(ev(x)); ed.move(ev(x + by * px)); ed.up(ev(x + by * px)); return { ...loopOf(t) }; };
+    const ev = (x, altKey) => { const r = ed.cv.getBoundingClientRect(); return { button: 0, type: 'pointerup', pointerId: 1, pointerType: 'mouse', clientX: r.left + x, clientY: r.top + y, altKey }; };
+    const drag = (beat, by, alt = true) => { const x = ed.x(beat * ed.timing.beat); ed.down(ev(x, alt)); ed.move(ev(x + by * px, alt)); ed.up(ev(x + by * px, alt)); return { ...loopOf(t) }; };
     const l1 = drag(12, -3.8), l2 = drag(4, -2.1), l3 = drag(4, 5.2);                      // right side in, left side out, the window along
     const loop = buildTimeline([A, B], [t])[0].out.loop, still = t.aOut === aOut && ed.timing.D === D;
     ed.popUndo();
-    got.push({ name, l1, l2, l3, ok: same(l1, 4, 4) && same(l2, 6, 2) && same(l3, 6, 7) && loop?.beats === 6 && loop.start === 7 && still && same(loopOf(t), 6, 2) && !validateTransition(t).length });
+    const f1 = drag(8, 1.37, false), free = near(f1.beats, 7.37, 0.02) && near(f1.start, 2, 1e-6); ed.popUndo();      // no Alt: exactly where it is let go
+    got.push({ name, l1, l2, l3, ok: free && same(l1, 4, 4) && same(l2, 6, 2) && same(l3, 6, 7) && loop?.beats === 6 && loop.start === 7 && still && same(loopOf(t), 6, 2) && !validateTransition(t).length });
   }
   // While playing, a planned loop is changed from the pass you hear.
   const v = buildTimeline([gridded(b), gridded(b)], [tr({ aOut: 60, bIn: 20, bars: 8, styles: { loop: 'l4' } })])[0], on = loopNow(v, 63), w = mixLoop(v, 63, { beats: 2, shift: 1 }).v, l = loopNow(w, 65);
   const live = on.planned && on.beats === 4 && l.beats === 2 && l.src === 1 && !l.planned && heardPos(w, 66.1) >= 60.5 && heardPos(w, 66.1) < 61.5 && loopNow(mixLoop(v, 63, { exit: true }).v, 70) === null;
   return { ok: got.every(g => g.ok) && live, detail: got.map(g => `${g.name}: ${[g.l1, g.l2, g.l3].map(q => `${q.beats} beats from ${q.start}`).join(' → ')}`).join('; ') + `; changed while playing: ${live}` };
+});
+
+await test('Loop on the next song: repeats exactly the part you set, then plays on from its end, at any tempo, pitch and with Beat sync', async () => {
+  // B is a rising tone, so its pitch says which moment of the song is heard.
+  const bB = makeBuf(60, t => 0.4 * Math.sin(2 * Math.PI * (300 * t + 5 * t * t))), silent = makeBuf(60, () => 0), bad = [], said = [];
+  const heard = (x, t, up = 1) => { let c = 0, a = 0, b = 0; for (let i = Math.round(t * SR) + 1; i < (t + 0.12) * SR; i++) if (x[i - 1] < 0 && x[i] >= 0) { const q = i - x[i] / (x[i] - x[i - 1]); if (!c++) a = q; b = q; } return ((c - 1) * SR / (b - a) / up - 300) / 10; };
+  for (const [name, o, bpmA, opts] of [['as it is', {}, 120, {}], ['slower', { rho: 0.9 }, 120, {}], ['matched to 126', {}, 126, {}], ['3 semitones up', { semis: 3 }, 120, {}], ['Beat sync', {}, 126, { sync: true }]]) {
+    const A = gridded(silent, bpmA), B = Object.assign(gridded(bB, 120), o), t = tr({ aOut: 40, bIn: 10, bars: 2, styles: { volume: 'cutInFadeOut' } });
+    setLoopB(t, { s: 12.313, len: 1.777, times: 3 });
+    const vs = buildTimeline([A, B], [t], opts), v = vs[1], plain = buildTimeline([A, B], [{ ...t, loopB: undefined }], opts)[1], from = vs[0].out.start, turn = passes(v), joins = [...turn, v.Ts + v.D0, v.Ts + v.D0 + v.R, v.G?.t0 ?? -9], up = 2 ** ((o.semis || 0) / 12);
+    const e = new Engine(); e.ensure(); e.getBuffer = async id => (id === B.id ? bB : silent);
+    const ctx = new OfflineAudioContext(2, Math.ceil(14 * SR), SR), was = e.ctx; e.ctx = { createBuffer: (...a) => ctx.createBuffer(...a), sampleRate: SR };
+    const buf = o.semis ? await e.pitchedBuffer(v) : bB; was.close?.();
+    // How far what is heard is from where the song should be, clear of the jumps and of where the stretching changes. A stretched tone can only be
+    // read so well, so the same song without a loop says how well.
+    const errors = async w => {
+      const x = (await renderOffline([w], new Map([[B.id, buf]]), { from, dur: 14, sampleRate: SR })).getChannelData(0), out = [];
+      for (let q = 0.3; q < 13.5; q += 0.21) if (!joins.some(z => z - from > q - 0.08 && z - from < q + 0.2)) out.push(heard(x, q, up) - posAt(w, from + q + 0.06));
+      return out;
+    };
+    const got = await errors(v), ref = await errors(plain), top = a => Math.max(...a.map(Math.abs)), avg = a => Math.abs(a.reduce((p, q) => p + q, 0) / a.length), worst = top(got), n = got.length;
+    const later = v.end - plain.end, extra = 2 * 1.777 / (o.rho || 1);
+    if (!(worst < Math.max(0.05, 1.5 * top(ref))) || !(avg(got) < 0.02) || n < 30) bad.push(`${name}: off by ${worst.toFixed(3)} s of song, ${avg(got).toFixed(3)} on average (${top(ref).toFixed(3)} without a loop)`);
+    if (opts.sync || bpmA === 126 ? !(later > 3.3 && later < 3.7) : !near(later, extra, 0.01)) bad.push(`${name}: ends ${later.toFixed(3)} s later`);
+    if (turn.length !== 4 || validateTransition(t).length) bad.push(`${name}: ${turn.length} turns`);
+    said.push(`${name}: within ${(worst * 1000).toFixed(0)} ms (${(top(ref) * 1000).toFixed(0)} with no loop), ${(avg(got) * 1000).toFixed(1)} on average`);
+  }
+  return { ok: !bad.length, detail: bad.join('; ') || said.join(', ') };
+});
+
+await test('Loop on the next song: no click where it comes round, its stems loop alike, and the mix after it still leaves at its place', async () => {
+  const f = 220.37, bB = sineBuf(60, f, 0.4), silent = makeBuf(60, () => 0), A = gridded(silent), B = gridded(bB), C = gridded(silent);
+  const t = tr({ aOut: 40, bIn: 5, bars: 2, styles: { volume: 'cutInFadeOut', stems: 'vocalSwap' } }), t2 = tr({ aOut: 30, bIn: 0, bars: 2 });
+  setLoopB(t, { s: 6.1, len: 0.613, times: null });
+  const vs = buildTimeline([A, B, C], [t, t2]), v = vs[1], g = v.again, sEnd = v.in.start + v.in.dur, turn = passes(v);
+  const covers = turn.at(-1) >= sEnd - 1e-6 && turn.at(-2) < sEnd;                       // until the mix ends: the pass it is in is finished
+  const leaves = near(posAt(v, v.out.start), 30, 1e-6), later = near(v.out.start - buildTimeline([A, B, C], [{ ...t, loopB: null }, t2])[1].out.start, (g.n - 1) * 0.613, 1e-6);
+  const e = new Engine(), regs = stemRegions(v, SR), parts = [];
+  e.ctx = new OfflineAudioContext(2, 1, SR); e.ai.has = () => false;
+  e.stems.covering = () => null; e.getBuffer = async () => bB;
+  e.stems.get = async (c, id, b, s0, s1) => { s0 = Math.max(0, s0); s1 = Math.min(b.length, s1); parts.push([s0, s1]); return { s0, s1, bufs: Object.fromEntries(STEMS.map(k => { const y = c.createBuffer(2, s1 - s0, SR); for (let i = 0; i < 2; i++) { const x = b.getChannelData(i).slice(s0, s1); y.copyToChannel(k === 'vocals' ? x.fill(0) : x.map(q => q / 3), i); } return [k, y]; })) }; };
+  const buf = await e.voiceBuffer(v), stems = await e.prepareStems(v, buf), run = st => renderOffline([v], new Map([[B.id, bB]]), { from: v.in.start, dur: 6, sampleRate: SR, stems: st && new Map([[v, st]]) });
+  const x = (await run(null)).getChannelData(0), y = (await run(stems)).getChannelData(0), w = 2 * Math.PI * f / SR;
+  let jump = 0, diff = 0;
+  for (let i = Math.round(0.3 * SR); i < 5.8 * SR; i++) { jump = Math.max(jump, Math.abs(x[i + 1] - 2 * x[i] + x[i - 1])); diff = Math.max(diff, Math.abs(x[i] - y[i])); }
+  const smooth = jump < 0.02, split = parts.length === 1 && (parts[0][1] - parts[0][0]) / SR < 4.5;   // only the part of the song it is made of
+  return { ok: covers && leaves && later && smooth && diff < 0.02 && stems.length === regs.length && split, detail: `${g.n} passes; sharpest bend ${jump.toExponential(1)} (the tone's own ${(0.4 * w * w).toExponential(1)}); stems against the song ${diff.toExponential(1)}; ${JSON.stringify({ covers, leaves, later, split })}` };
+});
+
+await test('Loop windows on both songs: each drags freely on its own deck, never moves the other or the mix, and undoes', async () => {
+  const host = document.getElementById('hidden'), b = noiseBuf(120, 0.1, 3), bad = [];
+  host.innerHTML = '<div id="ed"><div class="overs"></div><div id="deck1"></div><div id="deck2"></div><div id="deck3"></div><div class="canvasWrap" style="width:1000px"><canvas id="edCanvas"></canvas><canvas id="edOverlay"></canvas></div></div>';
+  for (const deck of [0, 1]) {
+    const t = tr({ aOut: 60, bIn: 20, bars: 8 }), ed = new Editor(host.querySelector('#ed'), { onChange() {}, onTrackChange() {} }), A = gridded(b), B = gridded(b);
+    ed.cv.setPointerCapture = () => {};
+    setLoop(t, { beats: 5.3, start: 3.1 }); setLoopB(t, { s: 24, len: 3, times: 2 });
+    ed.setTool('loop'); ed.set(A, B, t, { deck }); ed.size(1000, ed.cssH); ed.fit(); ed.draw();
+    const drag = (side, at, by, altKey = false) => { const r = ed.cv.getBoundingClientRect(), y = r.top + ed.laneOf(side)[0] + 22, x = r.left + ed.x(at), ev = q => ({ button: 0, type: 'pointerup', pointerId: 1, pointerType: 'mouse', clientX: q, clientY: y, altKey }); ed.down(ev(x)); ed.move(ev(x + by * ed.view.pps)); ed.up(ev(x + by * ed.view.pps)); };
+    const is = (what, l, s, len) => { if (!near(l.s, s, 0.02) || !near(l.len, len, 0.02)) bad.push(`deck ${deck + 1} ${what}: ${l.s.toFixed(3)} + ${l.len.toFixed(3)}`); }, a0 = JSON.stringify(loopOf(t));
+    drag('b', 7, 1.234); is('right side', loopBOf(t), 24, 4.234);
+    drag('b', 4, -0.777); is('left side', loopBOf(t), 23.223, 5.011);
+    drag('b', 5, 2.345); is('whole window', loopBOf(t), 25.568, 5.011);
+    ed.popUndo(); is('undo', loopBOf(t), 23.223, 5.011);
+    drag('b', 5, 0.1, true); if (Math.abs(loopBOf(t).s * 2 % 1) > 1e-6) bad.push('Alt does not snap');
+    drag('b', 5, -60); is('stops where the song comes in', loopBOf(t), 20, 5.011);
+    if (JSON.stringify(loopOf(t)) !== a0) bad.push('the other loop moved');
+    const b0 = JSON.stringify(loopBOf(t)); drag('a', 3.1 * 0.5 + 1, 0.4);
+    if (!near(loopOf(t).start, 3.9, 0.05) || JSON.stringify(loopBOf(t)) !== b0) bad.push(`outgoing loop: ${JSON.stringify(loopOf(t))}`);
+    if (t.aOut !== 60 || t.bIn !== 20 || t.bars !== 8 || validateTransition(t).length) bad.push('the mix moved');
+  }
+  const v = buildTimeline([gridded(b), gridded(b)], [(() => { const t = tr({ aOut: 60, bIn: 20, bars: 8 }); setLoopB(t, { s: 40, len: 2.5, times: 3 }); return t; })()])[1], q = passes(v), w = { ...v, again: null };
+  if (!near(sameMoment(v, q[1] + 1, v), q[1] + 1, 1e-6) || !near(posAt(w, sameMoment(v, q[1] + 1, w)), 41, 1e-6)) bad.push('the playhead jumps');
+  return { ok: !bad.length, detail: bad.join('; ') || 'on either deck: both sides, the whole window, undo, Alt and the limits' };
 });
 
 await test('10. Mix off plays back to back with no transitions; on restores the saved ones', async () => {
