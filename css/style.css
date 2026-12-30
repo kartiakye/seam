@@ -364,13 +364,13 @@ dialog textarea { width: 100%; height: 160px; font: 11px/1.4 ui-monospace, Menlo
   /* Decks: the songs. Mix: the tools and their curves, on waveforms as tall as the screen allows. */
   .ed-title { display: none; }
   body[data-tab=list] .ed-toolbar { margin: 0; } body[data-tab=list] :is(.wavebar, .loopbar) { display: none; }
-  body:not([data-tab=mix]) :is(.tools, .sheet, .help, #autoBtn, #autoSays), body:not([data-tab=decks]) :is(.overs, .panels) { display: none; }
+  body:not([data-tab=mix]) :is(.tools, .sheet, .help), body:not([data-tab=decks]) :is(.overs, .panels) { display: none; }
   body[data-tab=decks] .loopbar:not([hidden]) { display: flex; }
   body[data-tab=list] .stage, body:not([data-tab=list]):not(.nosongs) :is(.stripbar, .strip, .ideas) { display: none; }
   .loopmore { flex-wrap: nowrap; } #loopTimes { max-width: 150px; }
   .wavebar { flex: 1 0 100%; order: 5; justify-content: space-between; } .wavebar button { min-height: 32px; padding: 2px 10px; }
   body[data-tab=mix] .wavebar { order: 7; flex: none; } body[data-tab=mix] .wavebar .seg { display: none; }
-  #autoBtn { order: 5; } #autoSays { order: 6; flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; } body[data-tab=mix] .ed-toolbar::after { display: block; }
+  body[data-tab=mix] .ed-toolbar::after { display: block; }
   .ed-toolbar::after { display: none; }
   .stage { grid-template-columns: minmax(0, 1fr); gap: 6px; }
   .stage .canvasWrap { order: -1; }
