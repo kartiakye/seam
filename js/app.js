@@ -4,13 +4,11 @@ import { Engine } from './engine.js';
 import { analyze, detectKey, regrid, ANALYSIS_VERSION } from './analysis.js';
 import { Editor } from './editor.js';
 import {
-  PRESETS, INGREDIENTS, ING_KEYS, PARAMS, evalCurve, matchPreset, transitionLabel, hasCustomCurves, hasGap, gapName,
+  PRESETS, INGREDIENTS, PARAMS, evalCurve, matchPreset, transitionLabel, hasCustomCurves, hasGap, gapName,
   applyPreset, setStyle, cloneTr, validateTransition, migrateTransition, loopOf, setLoop, effectOf, effectKey, CHOPS, chopOf, setChop, reverbOf, LOOP_LENGTHS, beatsLabel,
 } from './curves.js';
 import { buildTimeline, transitionTiming, beatMatchable, gridOk, RAMP_BEATS, MAX_TEMPO, rhoOf, syncMatch, keyShift, keyAt, loopShift, semisOf, keyName, MAX_PITCH, pickRate, posAt, timeAtPos, syncRatios, EASES, layerVoice, keepPlace, heardPos, unlooped } from './timeline.js';
-import { pickTransitions, measure, judge, profile, kind, title, FEATURES } from './picker.js';
-import { Taste } from './taste.js';
-import { autoTransition, smartReorder, lowToHigh, energyOf, energyLevel, camelotOf, PLACEMENT_V } from './auto.js';
+import { plainJoin, smartReorder, lowToHigh, energyOf, energyLevel, camelotOf, PLACEMENT_V } from './auto.js';
 import { DrumBeats } from './drumbeats.js';
 import { STEMS, STEM_LABELS } from './stems.js';
 import * as audius from './audius.js';
@@ -256,59 +254,12 @@ async function pulseSongs() {
 // The key of transition i of the open mix.
 const keyOf = i => keysOf(S.mix.trackIds)[i];
 
-// The picker (picker.js) makes and scores the options for a pair; taste learns from what you save.
-const taste = new Taste(judge, FEATURES.length, (() => { try { return localStorage; } catch (e) { return null; } })());
-const levels = T => engine.ai.peaksById.get(T.id) || null;   // how loud each AI stem is, if the song has them
-function choicesFor(A, B, before = null) {
-  try { return pickTransitions(A, B, { stems: levels, taste, sync: syncOn(), avoid: before?.styles ? kind(before.styles) : null }); }
-  catch (e) { console.error('picker:', e); return []; }
-}
-const autoFor = (A, B, before = null) => choicesFor(A, B, before)[0]?.tr || autoTransition(A, B);
-
-// The three offered for the open pair. They stay put while you try them, until the songs, their stems
-// or Beat sync change.
-let offered = { key: '', list: [] };
-function offers() {
-  const { A, B } = editor, key = [S.draft.k, editor.from, syncOn(), A.bpm, B.bpm, A.firstBeat, B.firstBeat, semisOf(A), semisOf(B), !!levels(A), !!levels(B)].join('|');
-  if (offered.key !== key) {
-    offered = { key, list: A === B ? [] : choicesFor(A, B, S.sel ? S.mix.trans[keyOf(S.sel - 1)] : null).filter(o => o.tr.aOut >= editor.from) };
-  }
-  return offered.list;
-}
-const samePlan = (p, q) => Math.abs(p.aOut - q.aOut) < 0.02 && Math.abs(p.bIn - q.bIn) < 0.02 && p.bars === q.bars && ING_KEYS.every(k => (p.styles[k] ?? 'none') === (q.styles[k] ?? 'none')) && !Object.keys(q.curves || {}).length;
-// A save says: for these two songs, this one rather than the others offered.
-function learnFrom(A, B, tr, k, list, later = false) {
-  try {
-    const x = measure(A, B, tr, { a: profile(A, levels(A)), b: profile(B, levels(B)), sync: syncOn() });
-    taste.add(k, x, list.filter(o => !samePlan(o.tr, tr)).map(o => o.x), later);
-  } catch (e) { console.error('taste:', e); }
-}
-// Once: the transitions you made by hand before the picker existed count as saves too.
-async function learnOldSaves() {
-  try { if (localStorage.getItem('seam.picks.old')) return; localStorage.setItem('seam.picks.old', '1'); } catch (e) { return; }
-  const n = taste.count;
-  for (const m of S.mixes) for (const [k, tr] of Object.entries(m.trans)) {
-    const [A, B] = endsOf(k).map(id => S.tracks.get(id));
-    if (tr.auto || tr.dj || !A || !B || A === B || taste.has(k)) continue;
-    for (const T of [A, B]) if (!levels(T) && engine.ai.has(T.id)) try { await engine.ai.peaks(T.id); } catch (e) { /* it guesses the voice instead */ }
-    learnFrom(A, B, tr, k, choicesFor(A, B), true);
-    await new Promise(r => setTimeout(r, 0));
-  }
-  if (taste.count > n) { taste.save(); taste.learn(); if (S.draft && editor.tr) renderAuto(); }
-}
-// AI stem levels are kept on disk; the picker needs those of the playlist's songs in memory.
-async function loadLevels() {
-  let more = false;
-  for (const T of mixTracks()) if (!levels(T) && engine.ai.has(T.id)) try { more = !!(await engine.ai.peaks(T.id)) || more; } catch (e) { /* it guesses the voice instead */ }
-  if (more && S.draft && editor.tr) renderAuto();
-}
-
 function transitionAt(i) {
   const ids = S.mix.trackIds;
   const A = S.tracks.get(ids[i]), B = S.tracks.get(ids[i + 1]);
   if (!A || !B) return null;
   const k = keyOf(i);
-  if (!S.mix.trans[k]) { S.mix.trans[k] = A === B ? jump(A, A.duration / 3, 2 * A.duration / 3) : autoFor(A, B, i ? S.mix.trans[keyOf(i - 1)] : null); saveMix(); }
+  if (!S.mix.trans[k]) { S.mix.trans[k] = A === B ? jump(A, A.duration / 3, 2 * A.duration / 3) : plainJoin(A, B, syncOn()); saveMix(); }
   return { A, B, tr: S.mix.trans[k], k };
 }
 
@@ -326,15 +277,15 @@ function fullTimeline() {
   return buildTimeline(tracks, trans, { mixOn: S.mix.mixOn !== false, sync: syncOn(), layers: layerList() });
 }
 
-// Shuffled play: a new order each time, with Auto transitions for every new pair.
+// Shuffled play: a new order each time, one song straight after the other on the beat.
 function shuffledTimeline() {
   const tracks = mixTracks();
   for (let i = tracks.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [tracks[i], tracks[j]] = [tracks[j], tracks[i]]; }
-  const trans = tracks.slice(1).map((B, i) => autoFor(tracks[i], B));
+  const trans = tracks.slice(1).map((B, i) => plainJoin(tracks[i], B, syncOn()));
   return buildTimeline(tracks, trans, { mixOn: S.mix.mixOn !== false, sync: syncOn() });
 }
 
-// Re-run Auto for saved transitions still marked Auto that involve this track.
+// Cuts you never touched (auto) are placed again when this track's beat changes.
 function refreshAutos(trackId) {
   for (const m of S.mixes) {
     let changed = false;
@@ -342,7 +293,7 @@ function refreshAutos(trackId) {
       const [a, b] = endsOf(k);
       if (!tr.auto || (a !== trackId && b !== trackId)) continue;
       const A = S.tracks.get(a), B = S.tracks.get(b);
-      if (A && B) { m.trans[k] = autoFor(A, B); changed = true; }
+      if (A && B) { m.trans[k] = plainJoin(A, B, syncOn(m)); changed = true; }
     }
     if (changed) db.put('mixes', m);
   }
@@ -514,7 +465,7 @@ function keyBadge(T, mix = false) {
   const c = mix ? camelotOf(T) : T.key?.camelot, n = mix ? semisOf(T) : 0;
   return c ? `<span class="key k${c.slice(0, -1)}" title="${keyName(c, true)}${n ? `. Pitch ${signed(n)}: its own key is ${keyName(T.key.camelot, true)} (${T.key.camelot})` : ''}">${keyName(c)} ${c}${n ? ` ${signed(n)}` : ''}</span>` : '<span class="key">—</span>';
 }
-const gridWarn = T => (gridOk(T) ? '' : '<span class="warn" title="No clear beat grid: transitions with this song are short crossfades">!</span>');
+const gridWarn = T => (gridOk(T) ? '' : '<span class="warn" title="No clear beat grid: transitions with this song are not beat-matched">!</span>');
 
 function aiBadge(T) {
   const st = engine.ai.status(T.id);
@@ -545,7 +496,7 @@ engine.ai.on((what, id) => {
   if (what === 'full') toast('No room left in this browser for more stems. Remove some songs first.');
   const now = performance.now();
   if (what === 'done' || what === 'failed' || what === 'full' || !engine.ai.current || now - aiRender > 500) { aiRender = now; renderAiStatus(); if (!S.lib || S.play?.kind !== 'lib') renderLibrary(); }
-  if (what === 'done') { editor.waves.refresh(id); editor.redraw(); findBeats(); loadLevels(); }
+  if (what === 'done') { editor.waves.refresh(id); editor.redraw(); findBeats(); }
 });
 
 function renderLibrary() {
@@ -724,14 +675,14 @@ $('#importMix').addEventListener('change', async e => {
       const [a, b] = endsOf(k);
       if (!idMap[a] || !idMap[b]) continue;
       const tr = migrateTransition(tr0);
-      if (validateTransition(tr).length) { bad++; continue; } // invalid ones fall back to Auto
+      if (validateTransition(tr).length) { bad++; continue; } // invalid ones become a plain cut
       m.trans[pairKey(idMap[a], idMap[b]) + (/#\d+$/.exec(k)?.[0] || '')] = tr;
     }
     await db.put('mixes', m);
     S.draft = null;
     selectMix(m);
     if (missing.length) toast(`Add these songs to the library, then import again: ${missing.join(', ')}`);
-    else if (bad) toast(`${bad} transition(s) in the file were invalid and were replaced with Auto.`);
+    else if (bad) toast(`${bad} transition(s) in the file were invalid and were replaced with a plain cut.`);
   } catch (err) {
     toast("Couldn't import: " + err.message);
   }
@@ -777,7 +728,7 @@ function renderStrip() {
       let label = '';
       if (t) {
         const tm = transitionTiming(t.A, t.B, t.tr, undefined, syncOn());
-        label = t.A === t.B ? `Jump · ${tm.D < 1.5 ? 'cut' : `${tm.D.toFixed(1)} s`}` : `${tm.sync ? '⇄ ' : ''}${t.tr.auto ? 'Auto' : 'Custom'} · ${!tm.secs ? `${tm.D.toFixed(1)} s` : hasGap(t.tr) ? gapName(t.tr) : `${tm.D.toFixed(1)} s fade`}`;
+        label = t.A === t.B ? `Jump · ${tm.D < 1.5 ? 'cut' : `${tm.D.toFixed(1)} s`}` : `${tm.sync ? '⇄ ' : ''}${t.tr.auto ? 'Cut' : `Custom · ${!tm.secs ? `${tm.D.toFixed(1)} s` : hasGap(t.tr) ? gapName(t.tr) : `${tm.D.toFixed(1)} s fade`}`}`;
       }
       html += `<button class="chip ${i === S.sel ? 'on' : ''} ${on ? '' : 'off'} " data-sel="${i}" title="Edit this transition">${esc(label)}</button>`;
     }
@@ -1100,13 +1051,11 @@ function saveDraft() {
   const errs = validateTransition(S.draft.tr);
   if (errs.length) { toast('Not saved: ' + errs.join(', ')); return false; }
   if (S.draft.tr.dj && S.draft.dirty) delete S.draft.tr.dj; // edited by hand: yours now
-  if (S.draft.dirty && editor.tr && editor.A !== editor.B && !/#/.test(S.draft.k)) learnFrom(editor.A, editor.B, S.draft.tr, S.draft.k, offers());
   S.mix.trans[S.draft.k] = cloneTr(S.draft.tr);
   S.draft.dirty = false;
   saveMix();
   $('#edDirty').hidden = true;
   $('#edSave').disabled = true;
-  renderAuto();
   renderStrip();
   return true;
 }
@@ -1148,42 +1097,12 @@ function renderControls() {
   const tr = S.draft.tr;
   const tm = transitionTiming(A, B, tr, undefined, syncOn());
 
-  renderAuto();
   const lock = lockState(A, B, tr, tm);
   $('#tools').innerHTML = TOOLS.map(k => toolButton(k, tr, lock)).join('');
   document.body.dataset.tool = shownTool();
   editor.setTool(shownTool());
   renderSheet();
   renderLoopBar();
-}
-
-// Auto: the best way the picker knows to join these two songs. Again: the next best.
-const autoAt = () => offers().findIndex(o => samePlan(o.tr, S.draft.tr));
-function renderAuto() {
-  if (!S.draft || !editor.tr) return;
-  const list = offers(), i = autoAt(), only = !!removable(S.mix.trackIds, S.sel), plain = beatMatchable(editor.A, editor.B);   // Auto doesn't know about your other windows
-  $('#autoBtn').hidden = only; $('#autoBtn').classList.toggle('on', i >= 0);
-  $('#autoBtn').textContent = i >= 0 && list.length > 1 ? 'Another' : 'Auto';
-  $('#autoBtn').title = "Sets everything from both songs' analysis. Tap again for another take.";
-  const says = $('#autoSays');
-  says.textContent = !only && i >= 0 ? `Auto: ${title(list[i].tr)}` : plain.ok || syncOn() ? '' : 'No beat-match';
-  says.title = !only && i >= 0 ? list[i].why : plain.why || '';
-}
-$('#autoBtn').addEventListener('click', () => {
-  if (!S.draft) return;
-  const list = offers(), i = (autoAt() + 1) % Math.max(1, list.length);
-  usePlan(i ? { ...cloneTr(list[i].tr), auto: false } : cloneTr(list[0]?.tr || autoTransition(editor.A, editor.B)));
-});
-$('#forgetTaste').addEventListener('click', async () => {
-  if (!(await ask({ title: 'Forget what Auto learned?', body: 'Auto goes back to its own judgement. Your mixes stay as they are.', ok: 'Forget' }))) return;
-  taste.forget(); offered.key = ''; renderAuto();
-});
-function usePlan(tr) {
-  editor.pushUndo();
-  for (const key of Object.keys(S.draft.tr)) delete S.draft.tr[key];
-  Object.assign(S.draft.tr, tr);
-  editor.changed();
-  editor.fit();
 }
 
 // How the two songs' beats meet in this transition, in a few words and in full.
@@ -1232,11 +1151,18 @@ $('#tools').addEventListener('click', e => {
   renderControls();
   $(`#tools [data-tool=${k}]`)?.focus({ preventScroll: true });
 });
-// Back to nothing: the plain crossfade, or the tool off.
-function resetTool(tr, k) {
-  if (k === 'cut') { setChop(tr, 'a', 0); setChop(tr, 'b', 0); } else setStyle(tr, k, k === 'volume' ? 'smooth' : 'none');
+// A crossfade needs the next song from the start of the window, a cut only from its end: the place it
+// starts from in that song stays the same.
+function crossfade(tr, on) {
+  const was = !hasGap(tr), at = tr.styles.volume === 'swapHalf' ? 0.5 : 1, move = on === was ? 0 : (on ? at : -1) * editor.timing.D * editor.timing.r;
+  setStyle(tr, 'volume', on ? 'smooth' : 'swapEnd');
+  tr.bIn += move;
 }
-const isPlain = (tr, k) => (k === 'cut' ? !chopOf(tr) : (tr.styles[k] ?? 'none') === (k === 'volume' ? 'smooth' : 'none')) && !INGREDIENTS[k].params.some(p => tr.curves?.[p]);
+// Back to nothing: a cut on the beat, or the tool off.
+function resetTool(tr, k) {
+  if (k === 'cut') { setChop(tr, 'a', 0); setChop(tr, 'b', 0); } else if (k === 'volume') crossfade(tr, false); else setStyle(tr, k, 'none');
+}
+const isPlain = (tr, k) => (k === 'cut' ? !chopOf(tr) : (tr.styles[k] ?? 'none') === (k === 'volume' ? 'swapEnd' : 'none')) && !INGREDIENTS[k].params.some(p => tr.curves?.[p]);
 function renderSheet() {
   const k = shownTool(), el = $('#sheet'), tr = S.draft.tr, live = S.play?.kind === 'mix';
   if (k === 'loop') { el.innerHTML = !live && loopOf(tr) ? loopMore() : ''; return; }
@@ -1245,7 +1171,7 @@ function renderSheet() {
   el.innerHTML = `${ps.length > 1 ? `<span class="seg">${ps.map(p => `<button data-param="${p}" class="${editor.param === p ? 'on' : ''}">${SHORT[p]}</button>`).join('')}</span>` : ''}
     ${k === 'volume' ? bassRow() : k === 'reverb' ? reverbRow() : k === 'effect' ? effectRow() : k === 'cut' ? chopSheet() : ''}
     <span class="sgroup end">${live ? '<span class="muted small shint">Stop to draw</span>' : pts ? `${seg ? `<button data-seg title="How the line leaves this point">${seg === 'eased' ? 'Make straight' : 'Make smooth'}</button>` : ''}${i > 0 && i < pts.length - 1 ? '<button data-delpt>Remove point</button>' : ''}` : '<span class="muted small shint">Drag the line to bend it</span>'}
-    <button data-reset ${isPlain(tr, k) ? 'disabled' : ''} title="${k === 'volume' ? 'Back to a plain crossfade' : 'Back to nothing'}">Reset</button></span>`;
+    <button data-reset ${isPlain(tr, k) ? 'disabled' : ''} title="${k === 'volume' ? 'Back to a cut, with no fade' : 'Back to nothing'}">Reset</button></span>`;
 }
 const btn = (attr, v, label, on, title = '') => `<button data-${attr}="${v}" class="${on ? 'on' : ''}" ${title ? `title="${title}"` : ''}>${label}</button>`;
 function beatSheet() {
@@ -1282,7 +1208,7 @@ function reverbRow() {
 }
 const swapsBass = tr => tr.styles.eq !== 'none' || ['low', 'mid', 'high'].some(k => tr.curves?.[k]);
 function bassRow() {
-  return `<div class="srow"><label class="chk" title="Swaps the bass from one song to the other halfway, so they don't turn to mud."><input type="checkbox" id="bassChk" ${swapsBass(S.draft.tr) ? 'checked' : ''}> One bass at a time</label></div>`;
+  return `<div class="srow"><label class="chk" title="Fades one song into the other over the window. Off: a cut on the beat."><input type="checkbox" id="fadeChk" ${hasGap(S.draft.tr) && !S.draft.tr.curves?.vol ? '' : 'checked'}> Crossfade</label><label class="chk" title="Swaps the bass from one song to the other halfway, so they don't turn to mud."><input type="checkbox" id="bassChk" ${swapsBass(S.draft.tr) ? 'checked' : ''}> One bass at a time</label></div>`;
 }
 function effectRow() {
   const tr = S.draft.tr, fx = effectOf(tr), on = effectKey(tr.styles.effect);
@@ -1303,13 +1229,14 @@ function loopFit(A, B, n) {
 }
 $('#sheet').addEventListener('change', e => {
   const tr = S.draft?.tr, { id, checked, value } = e.target, chop = e.target.dataset.chop;
-  if (!tr || !chop && !['bassChk', 'revSize', 'tempoChk', 'loopTimes', 'loopHalve', 'fxAmount'].includes(id)) return;
+  if (!tr || !chop && !['fadeChk', 'bassChk', 'revSize', 'tempoChk', 'loopTimes', 'loopHalve', 'fxAmount'].includes(id)) return;
   editor.pushUndo();
   if (id === 'tempoChk') tr.tempoMatch = checked;
   if (id === 'loopTimes') setLoop(tr, { ...loopOf(tr), times: +value || null });
   if (id === 'loopHalve') setLoop(tr, { ...loopOf(tr), halving: checked });
   if (chop) setChop(tr, chop, CHOPS[+value]);
   if (id === 'revSize') tr.reverb = { size: +value };
+  if (id === 'fadeChk') crossfade(tr, checked);
   if (id === 'bassChk') setStyle(tr, 'eq', checked ? 'centerSwap' : 'none');
   if (id === 'fxAmount') tr.fx = { ...tr.fx, amount: +value };
   tr.auto = false;
@@ -1810,17 +1737,20 @@ async function boot() {
   forgetDj(tracks);
   try { const have = await db.fileIds(); for (const T of tracks) if (!have.has(T.id)) S.lost.add(T.id); } catch (e) { console.warn('could not check the songs\' audio', e); }
   S.mixes = mixes.sort((a, b) => a.createdAt - b.createdAt);
+  // Pairs you pressed Save on while Seam still had Auto.
+  let saved = new Set();
+  try { saved = new Set((JSON.parse(localStorage.getItem('seam.picks'))?.picks || []).map(p => p.k)); } catch (e) { /* nothing kept */ }
   // Old mixes: move every transition to the ingredient model.
   for (const m of S.mixes) {
     let changed = false;
     for (const [k, tr] of Object.entries(m.trans || {})) {
       if (tr.v !== 2 || !tr.styles?.stems) { m.trans[k] = migrateTransition(tr); changed = true; }
-      // Auto transitions planned with the old placement (A's end into B's start): plan them again.
+      // Fades and effects Seam chose by itself become plain cuts. Ones you saved are yours and stay.
       const t2 = m.trans[k];
       if (t2.dj && t2.dj !== true) { t2.dj = true; changed = true; } // planned by the old AI DJ, not by you: the mark stays, its notes go
       if (t2.auto && t2.pv !== PLACEMENT_V) {
         const [a, b] = endsOf(k), A = S.tracks.get(a), B = S.tracks.get(b);
-        if (A && B) { m.trans[k] = autoFor(A, B); changed = true; }
+        if (saved.has(k)) { t2.auto = false; changed = true; } else if (A && B) { m.trans[k] = plainJoin(A, B, syncOn(m)); changed = true; }
       }
     }
     if (m.mixOn == null) { m.mixOn = true; changed = true; }
@@ -1830,7 +1760,7 @@ async function boot() {
   try { last = localStorage.getItem('seam.mix'); } catch (e) { /* private mode */ }
   S.mix = S.mixes.find(m => m.id === last) || S.mixes[0] || newMix('My mix');
   S.mix.trackIds = S.mix.trackIds.filter(id => S.tracks.has(id));
-  try { await engine.ai.init(); await loadLevels(); } catch (e) { console.warn('AI stems store unavailable', e); }
+  try { await engine.ai.init(); } catch (e) { console.warn('AI stems store unavailable', e); }
   renderAll();
   renderAiStatus();
   renderSpace();
@@ -1840,7 +1770,6 @@ async function boot() {
   pulseSongs();
   if (!db.persistent) toast('This browser is blocking storage, so songs and mixes last only until you close the page.');
   upgradeOldTracks();
-  learnOldSaves();
   if (!serverUrl()) return;
   S.cat = new Catalogue(serverUrl());
   renderStrip();

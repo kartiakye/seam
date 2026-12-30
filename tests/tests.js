@@ -9,14 +9,12 @@ import { PARAMS,
   evalCurve, applyPreset, setLoop, loopOf, loopPlan, setStyle, transitionLabel, validateTransition, migrateTransition, resolveCurves, PRESETS, setCurve, STEM_KEYS, setChop, chopOf, reverbOf, matchPreset,
 } from '../js/curves.js';
 import { PRESETS as LEGACY } from '../js/legacy-presets.js';
-import { camelotOf, autoTransition, smartReorder, camelotDistance, pathCost } from '../js/auto.js';
+import { camelotOf, plainJoin, smartReorder, camelotDistance, pathCost } from '../js/auto.js';
 import { Editor, NUDGE } from '../js/editor.js';
 import { structure, cuePoints, phraseOffset } from '../js/sections.js';
 import { lowToHigh, energyOf, energyLevel } from '../js/auto.js';
 import { drumBeat } from '../js/drumbeat.js';
 import { findBeat } from '../js/beat.js';
-import { pickTransitions, judge, title, FEATURES } from '../js/picker.js';
-import { Taste, hits } from '../js/taste.js';
 import { StemService } from '../js/stemsvc.js';
 import { wsola, pitchSteps, StretchStream } from '../js/stretch.js';
 
@@ -199,7 +197,7 @@ await test('4. 126 → 120 BPM: B on A\'s grid (±5 ms), back at 126 BPM after 1
 await test('5. ΔBPM > 10%: no stretch, no bar lengths, short crossfade', async () => {
   const A = gridded(makeBuf(30, () => 0), 120), B = gridded(makeBuf(30, () => 0), 140);
   const tm = transitionTiming(A, B, tr());
-  const auto = autoTransition(A, B);
+  const auto = plainJoin(A, B);
   return { ok: !tm.matched && tm.r === 1 && tm.D >= 3 && tm.D <= 6 && auto.bars == null, detail: `matched=${tm.matched}, rate=${tm.r}, ${tm.D} s, auto bars=${auto.bars}, reason: ${tm.why}` };
 });
 
@@ -297,10 +295,10 @@ await test('A tempo change keeps a swap on the same moment of both songs, and ho
   return { ok: out.every(o => [o.p1, o.p2, o.p3].every(p => same(p, o.p0, o.sync)) && near(o.p2[2], 1.08, 1e-6) && near(o.p2[3], 1.08, 1e-6)), detail: out.map(o => `${o.sync ? 'Beat sync' : 'plain'}: A ${[o.p0, o.p1, o.p2, o.p3].map(p => p[0].toFixed(3)).join(' ')}, B ${[o.p0, o.p1, o.p2, o.p3].map(p => p[1].toFixed(3)).join(' ')}`).join('; ') };
 });
 
-await test('7. Presets keep position and length, Auto resets, labels show the preset or Custom', async () => {
+await test('7. Presets keep position and length, a plain cut is remade the same, labels show the preset or Custom', async () => {
   const bA = clickBuf(120, 124), bB = clickBuf(120, 126);
   const A = track(bA), B = track(bB);
-  const auto = autoTransition(A, B);
+  const auto = plainJoin(A, B);
   const t = JSON.parse(JSON.stringify(auto));
   const l0 = transitionLabel(t);
   t.aOut += 4; t.bars = 4;
@@ -309,10 +307,10 @@ await test('7. Presets keep position and length, Auto resets, labels show the pr
   const l1 = transitionLabel(t);
   setStyle(t, 'eq', 'none');
   const l2 = transitionLabel(t);
-  const again = autoTransition(A, B);
+  const again = plainJoin(A, B);
   return {
-    ok: l0 === 'Auto' && keeps && l1 === 'Blend' && l2 === 'Custom' && again.aOut === auto.aOut && again.bars === auto.bars,
-    detail: `auto: ${l0} (${auto.bars} bars, out at ${auto.aOut.toFixed(2)} s); after preset: ${l1}, position kept=${keeps}; edited: ${l2}`,
+    ok: l0 === 'Cut' && keeps && l1 === 'Blend' && l2 === 'Custom' && again.aOut === auto.aOut && again.bars === auto.bars,
+    detail: `plain: ${l0} (${auto.bars} bars, out at ${auto.aOut.toFixed(2)} s); after preset: ${l1}, position kept=${keeps}; edited: ${l2}`,
   };
 });
 
@@ -800,14 +798,23 @@ await test('Smart Reorder keeps the first song and lowers the path cost', async 
   return { ok: r[0].id === 'a' && pathCost(r) < pathCost(list) && r.length === list.length, detail: `${list.map(t => t.id).join('')} (cost ${pathCost(list).toFixed(2)}) → ${r.map(t => t.id).join('')} (cost ${pathCost(r).toFixed(2)})` };
 });
 
-await test('Auto picks a beat-matched window on downbeats for compatible songs', async () => {
-  const A = track(clickBuf(150, 124)), B = track(clickBuf(150, 126)); // drums only, no vocal-like mids
-  const t = autoTransition(A, B);
-  const barA = 240 / A.bpm, barB = 240 / B.bpm;
-  const onBar = x => Math.abs(x - Math.round(x)) < 1e-6;
-  const onBarA = onBar((t.aOut - A.firstBeat) / barA), onBarB = onBar((t.bIn - B.firstBeat) / barB);
-  const tm = transitionTiming(A, B, t);
-  return { ok: t.bars === 8 && onBarA && onBarB && tm.matched && t.aOut > A.duration * 0.6 && (t.aOut + 8 * barA) <= A.duration, detail: `${t.bars} bars, A out at ${t.aOut.toFixed(2)} s of ${A.duration.toFixed(0)}, B in at ${t.bIn.toFixed(2)} s, ${transitionLabel(t)} → ${PRESETS.find(p => Object.entries(p.styles).every(([k, v]) => t.styles[k] === v))?.label}` };
+await test('Two songs next to each other: a cut on the beat, with no fade and no effect on either', async () => {
+  const A = track(clickBuf(150, 124)), B = track(clickBuf(150, 126)), far = track(clickBuf(150, 90)), bad = [], said = [];
+  for (const [b, sync] of [[B, false], [B, true], [far, false], [far, true]]) {
+    const t = plainJoin(A, b, sync), at = `${Math.round(b.bpm)}${sync ? ' sync' : ''}`, c = resolveCurves(t), tm = transitionTiming(A, b, t, undefined, sync);
+    const errs = validateTransition(t); if (errs.length) bad.push(`${at}: ${errs}`);
+    // the only thing that moves is who is on: each volume is 0 or 1 except for a click-free sixteenth of a beat
+    for (const [k, p] of Object.entries(PARAMS)) for (const s of ['a', 'b']) for (let i = 0; i <= 100; i++) {
+      const v = evalCurve(c[k][s], i / 100);
+      if (k === 'vol' ? i < 99 && v !== (s === 'a' ? 1 : 0) : v !== p.neutral) { bad.push(`${at}: ${k}.${s} moves`); break; }
+    }
+    for (const g of ['eq', 'filter', 'effect', 'loop', 'stems']) if (t.styles[g] !== 'none') bad.push(`${at}: ${g}`);
+    const lands = (t.bIn + tm.D * tm.r - b.firstBeat) / (240 / b.bpm);
+    if (Math.abs(lands - Math.round(lands)) > 1e-6) bad.push(`${at}: lands off the bar, ${lands}`);
+    if (t.aOut + tm.D * (tm.sync ? tm.sync.rateA : 1) > A.duration + 1e-6) bad.push(`${at}: runs past the end`);
+    said.push(`${at}: ${tm.matched ? 'on the beat' : 'not matched'}`);
+  }
+  return { ok: !bad.length, detail: bad.join('; ') || said.join(', ') };
 });
 
 // ---------- the parts of a song ----------
@@ -836,7 +843,7 @@ await test('Song parts: phrases start after a pickup, and so do the flags', asyn
   return { ok: po === 2 && bars.length > 2 && bars.every(b => b % 4 === 2), detail: `phrases start on bar ${po}; flags on bars ${bars.join(', ')}` };
 });
 
-await test('Auto never mixes over trailing silence or an empty lead-in', async () => {
+await test('A plain cut skips trailing silence and an empty lead-in', async () => {
   const A = clubSong('a', 124, '8A'), B = clubSong('b', 125, '8A');
   const pad = (T, lead, tail) => {
     const bar = 240 / T.bpm, z = (n, v) => new Array(n).fill(v);
@@ -849,21 +856,12 @@ await test('Auto never mixes over trailing silence or an empty lead-in', async (
   };
   const A2 = pad(A, 0, 8), B2 = pad(B, 4, 0);
   const lastA = A.bars.energy.length, barA = 240 / A2.bpm, barB = 240 / B2.bpm;
-  const au = autoTransition(A2, B2);
-  const ends = x => (x.aOut - A2.firstBeat) / barA + x.bars, starts = x => (x.bIn - B2.firstBeat) / barB;
-  const ok = ends(au) <= lastA + 1e-6 && starts(au) >= 4 - 1e-6;
+  const au = plainJoin(A2, B2);
+  const ends = x => (x.aOut - A2.firstBeat) / barA + x.bars, starts = x => (x.bIn - B2.firstBeat) / barB + x.bars;
+  const ok = Math.abs(ends(au) - lastA) < 1e-6 && Math.abs(starts(au) - 4) < 1e-6;
   return { ok, detail: `A out by bar ${ends(au).toFixed(0)}, B in at ${starts(au).toFixed(0)} (music ends at bar ${lastA}, B's starts at 4)` };
 });
 
-await test('Auto: songs at full energy to the last bar still don\'t mix end-to-start', async () => {
-  const FULL = [16, 0.8, 0.5, 0.3, 0.3], CH = [16, 1, 0.55, 0.45, 0.35], VS = [16, 0.75, 0.45, 0.42, 0.3];
-  const A = song('a', 124, '8A', [FULL, VS, CH, VS, CH, FULL]), B = song('b', 125, '8A', [FULL, VS, CH, VS, CH, FULL]);
-  const n = A.bars.energy.length, bar = 240 / A.bpm, barB = 240 / B.bpm;
-  const au = autoTransition(A, B);
-  const endBar = x => Math.round((x.aOut - A.firstBeat) / bar) + x.bars, inBar = x => Math.round((x.bIn - B.firstBeat) / barB);
-  const ok = endBar(au) <= n - 8 && endBar(au) >= n * 0.75 && inBar(au) >= 4 && inBar(au) <= n * 0.25;
-  return { ok, detail: `A out at bar ${endBar(au)} of ${n}, B in at ${inBar(au)}` };
-});
 
 await test('Stop and restart, rendered: A rings out into near-silence, then B starts on its first beat', async () => {
   // A: loud 440 Hz at 120 BPM. B: 900 Hz pulses from its very first sample, at 90 BPM.
@@ -1291,37 +1289,7 @@ await test('Pitch: up to 12 semitones up or down is exact, the beat stays put, a
   return { ok: ok && keys && keyShift(X, Y) === 0 && camelotOf(X) === '3A', detail: out.join('; ') };
 });
 
-// ---------- the transition picker ----------
-await test('Picker: three different, valid choices per pair, on the songs\' own bars, and not the same for every pair', () => {
-  const song = (id, bpm, camelot, sung) => {                     // 96 bars; sung(bar) says where the voice is
-    const n = 96, bar = 240 / bpm, dur = n * bar + 1, e = Array.from({ length: n }, (_, i) => (i < 8 || i >= 88 ? 0.45 : i % 32 < 8 ? 0.6 : 0.95)), len = Math.round(dur * 100), flat = v => new Float32Array(len).fill(v);
-    const stems = { drums: new Uint8Array(len).fill(200), bass: new Uint8Array(len).fill(180), other: new Uint8Array(len).fill(160), vocals: Uint8Array.from({ length: len }, (_, i) => (sung(Math.floor(i / 100 / bar)) ? 220 : 4)) };
-    return { T: { id, name: id, bpm, firstBeat: 0, gridConfidence: 1, duration: dur, key: { camelot }, peaks: { low: flat(0.6), mid: flat(0.5), high: flat(0.4) }, phrases: [],
-      bars: { energy: e, low: e.map(v => v * 0.5), mid: e.map((v, i) => (sung(i) ? 0.35 : 0.2)), high: e.map(v => v * 0.2), density: e } }, stems };
-  };
-  const always = song('always', 124, '8A', i => i > 3), gaps = song('gaps', 126, '8A', i => i % 16 < 8), far = song('far', 125, '3B', i => i > 15), slow = song('slow', 88, '1A', () => false), all = [always, gaps, far, slow];
-  const stems = T => all.find(s => s.T === T).stems, bad = [], first = new Set(), i = k => FEATURES.indexOf(k);
-  for (const a of all) for (const b of all) if (a !== b) {
-    const r = pickTransitions(a.T, b.T, { stems, sync: true }), at = `${a.T.id}>${b.T.id}`;
-    if (r.length !== 3 || new Set(r.map(o => o.kind)).size !== 3) bad.push(`${at}: ${r.map(o => o.kind)}`);
-    for (const o of r) { const errs = validateTransition(o.tr); if (errs.length) bad.push(`${at}: ${errs}`); if (!o.why || !title(o.tr)) bad.push(`${at}: no words`); }
-    if (r[0]?.x[i('voices')] > 0.1) bad.push(`${at}: two voices at once`);
-    first.add(JSON.stringify(r[0]?.tr.styles));
-  }
-  return { ok: !bad.length && first.size >= 3, detail: bad.join('; ') || `12 pairs, ${first.size} different first choices` };
-});
 
-await test('Picker taste: nothing changes without saves, a few saves nudge it, and it is kept and forgotten', () => {
-  const kept = new Map(), store = { getItem: k => kept.get(k) ?? null, setItem: (k, v) => kept.set(k, v) }, n = FEATURES.length, L = FEATURES.indexOf('length');
-  const x = () => FEATURES.map(() => (rand() + 1) / 2), t = new Taste(judge, n, store), zero = t.score(x());
-  const pair = () => { const p = [x(), x(), x()].sort((a, b) => b[L] - a[L]); return { win: p[0], lose: p.slice(1) }; };   // someone who likes long mixes
-  const unseen = Array.from({ length: 80 }, pair), before = hits(unseen, judge);
-  for (let i = 0; i < 40; i++) { const p = pair(); t.add('p' + i, p.win, p.lose, i < 39); }
-  t.add('p39', t.picks[39].win, t.picks[39].lose);
-  const after = hits(unseen, v => judge(v) + t.score(v)), again = new Taste(judge, n, store), same = again.count === 40 && near(again.score(unseen[0].win), t.score(unseen[0].win), 1e-9);
-  again.forget();
-  return { ok: zero === 0 && after > before + 0.1 && same && again.score(unseen[0].win) === 0 && new Taste(judge, n, store).count === 0, detail: `on pairs it was not shown, it guesses ${(100 * before).toFixed(0)}% → ${(100 * after).toFixed(0)}% after 40 saves` };
-});
 
 await test('Low to high: the set never steps down in energy, and near-equal songs swap for a better fit', () => {
   const T = (id, bpm, key, drive) => ({ id, name: id, bpm, gridConfidence: 1, key: { camelot: key }, drive });
@@ -1341,7 +1309,7 @@ await test('Windows: back to a song and jumps inside one keep every other transi
   const keys = W.keysOf(m.trackIds), kept = m.trackIds.join('') === 'ABABC' && keys.join() === 'A>B,B>A,A>B#2,B>C' && m.trans['A>B'] === first && m.trans['A>B#2'] === add.again && m.trans['B>C'] === last;
   const by = { A, B, C }, line = () => buildTimeline(m.trackIds.map(id => by[id]), W.keysOf(m.trackIds).map(k => m.trans[k])), vs = line();
   // each time a song comes back, it carries on from where it was left, and leaves after its own window is over
-  const on = Math.abs(vs[2].p0 - posAt(vs[0], vs[0].end)) < 0.02 && Math.abs(vs[3].p0 - posAt(vs[1], vs[1].end)) < 0.02 && vs.slice(1).every((v, i) => !v.out || v.out.start > v.in.start + v.in.dur - 1e-6);
+  const lands = v => posAt(v, v.in.start + v.in.dur), on = Math.abs(lands(vs[2]) - posAt(vs[0], vs[0].end)) < 0.02 && Math.abs(lands(vs[3]) - posAt(vs[1], vs[1].end)) < 0.02 && [add.back, add.again].every(t => t.styles.volume === 'swapEnd' && ['eq', 'filter', 'effect', 'stems'].every(k => t.styles[k] === 'none')) && vs.slice(1).every((v, i) => !v.out || v.out.start > v.in.start + v.in.dur - 1e-6);
   const seen = W.windowsIn(vs, 'A').map(w => w.i + w.side).join() === '0a,1b,2a' && W.windowsIn(vs, 'B').map(w => w.i + w.side).join() === '0b,1a,2b,3a';
   const J = W.jump(A, 20, 50); errs.push(...validateTransition(J));
   W.changeList(m, l => l.splice(0, 0, { ...l[0], next: 'A', tr: J }));

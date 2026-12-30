@@ -112,7 +112,7 @@ export const INGREDIENTS = {
       fadeInFastOut: { label: 'Fade in, fast out', curves: () => ({ vol: { a: [P(0, 1), P(0.875, 1, 'sinOut'), P(1, 0)], b: [P(0, 0, 'eased'), P(1, 1)] } }) },
     },
   },
-  // Has no card of its own: the picker uses it to hand the bass over (see the Volume sheet's switch).
+  // Has no card of its own: it hands the bass over when you ask for it (see the Volume sheet's switch).
   eq: {
     hidden: true, label: 'EQ', color: YELLOW, params: ['low', 'mid', 'high'],
     styles: {
@@ -242,7 +242,7 @@ export const INGREDIENTS = {
   },
 };
 export const ING_KEYS = Object.keys(INGREDIENTS);
-export const DEFAULT_STYLES = { volume: 'smooth', eq: 'centerSwap', filter: 'none', effect: 'none', loop: 'none', stems: 'none' };
+export const DEFAULT_STYLES = { volume: 'swapEnd', eq: 'none', filter: 'none', effect: 'none', loop: 'none', stems: 'none' };   // a cut: no fade, no effects
 
 // ---------- presets ----------
 // Named recipes. A transition's preset is derived from its styles, never stored.
@@ -277,7 +277,7 @@ export function matchPreset(styles) {
 
 // What the chip between two songs says.
 export function transitionLabel(tr) {
-  if (tr.auto) return 'Auto';
+  if (tr.auto) return 'Cut';
   if (hasCustomCurves(tr)) return 'Custom';
   return matchPreset(tr.styles)?.label || 'Custom';
 }
@@ -468,7 +468,7 @@ export function migrateTransition(tr) {
     return tr;
   }
   const beats = tr.lengthBeats || 32;
-  const out = { v: 2, aOut: tr.aOut, bIn: tr.bIn, bars: beats / 4, tempoMatch: tr.sync !== false, auto: false, styles: { ...DEFAULT_STYLES }, curves: {} };
+  const out = { v: 2, aOut: tr.aOut, bIn: tr.bIn, bars: beats / 4, tempoMatch: tr.sync !== false, auto: false, styles: { ...DEFAULT_STYLES, volume: 'smooth', eq: 'centerSwap' }, curves: {} };
   const p = presetByKey(OLD_PRESET[tr.preset] || 'smooth');
   out.styles = { ...p.styles, loop: 'none' };
   if (tr.lanes) {

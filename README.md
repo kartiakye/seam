@@ -11,33 +11,23 @@ ahead, saved with the playlist and rendered live when it plays. Your audio files
 - The beat is found from how 24 bands of the sound repeat through the whole song (`js/beat.js`), so swung,
   live or vocal-heavy songs get one too. Songs added before are listened to again once, in the background;
   a tempo or grid you set by hand is kept.
-- Each row shows BPM and key. A red **!** means Seam found no steady beat, so its transitions are
-  short crossfades instead of beat-matched ones. If AI stems are on, it tries once more on the drums alone.
-- A chip between two songs shows the transition (**Auto** or **Custom**) and its length.
+- Each row shows BPM and key. A red **!** means Seam found no steady beat, so its transitions
+  are not beat-matched. If AI stems are on, it tries once more on the drums alone.
+- A chip between two songs shows the transition: **Cut** until you change it, then **Custom** and its length.
   Click it to edit.
 - **Mix** switch: off plays the songs back to back with no gap; on brings the saved transitions back.
 - **Smart Reorder** re-sequences the playlist from low to high energy, or with **Low to high** off, by
   tempo, key and energy (the first song stays first). **Undo reorder** puts it back.
 - Each card shows the song's energy as ⚡1 to 10, an estimate you can click to correct. Going low to high the
   set never steps down; songs at the same level may trade places for a better fit in tempo, key and sound.
-- **Shuffle** plays a new order using Auto transitions only. **⏭** skips to the next song (during a
+- **Shuffle** plays a new order, cutting from song to song on the beat. **⏭** skips to the next song (during a
   transition it jumps to just after it).
 
-## The transition picker
+## Between two songs
 
-For every two neighbouring songs, Seam builds many different transitions, plays each one through on
-paper and offers the best three that differ. **Auto** takes the first; tap another to try it, then **Save**.
-
-- **Options** (`js/picker.js`): where the first song leaves, where the next comes in, how long, and how
-  (volume, EQ, filter, effect, loop, stems). The best of each kind is then fine-tuned for the pair.
-- **Measured**, bar by bar: two voices at once, two basses, keys that rub, holes in the energy, a sung
-  line cut off, whether a part ends and a new one starts, songs that sound too unlike to be cut together.
-  With AI stems it hears the voices themselves; without them it guesses from the mids.
-- **Learns** (`js/taste.js`): each save says "for this pair, this one over the others offered". A small
-  network (30 measurements, 16 units, 1 score) learns from that in your browser and corrects the scores.
-  It weighs little after a few saves. From 15 it must also guess saves it wasn't shown at least as well
-  as the plain scores do, or it isn't used. **Forget** clears it. Nothing is sent anywhere.
-- Transitions you already have stay as they are, unless they are Auto and a song's beat is found anew.
+Seam adds no fades or effects by itself. Two neighbouring songs meet in a cut on the beat: the first plays to the
+last bar of its music, the next starts on its first. Everything else is yours to add with the tools. Cuts you haven't
+touched are placed again if a song's beat is found anew; anything you edited stays as it is.
 
 ## Beat sync
 
@@ -85,7 +75,7 @@ Tap a button above the waveforms and its curves are on both songs, ready to drag
 
 | Button | What it does |
 |---|---|
-| Volume | How the two songs cross over. **One bass at a time** swaps the bass halfway |
+| Volume | How the two songs cross over: a cut until you draw a fade or tick **Crossfade**. **One bass at a time** swaps the bass halfway |
 | Filter | Low-pass, high-pass and a white-noise riser |
 | Reverb | How much room each song is in; a slider sets its size, ringing for 1 to 4 seconds |
 | Effects (outgoing song) | Echo or Room, on its last beat unless you draw the send yourself. Quiet, and without bass |
@@ -99,8 +89,7 @@ Tap a button above the waveforms and its curves are on both songs, ready to drag
   slide there, step a little each time the loop comes round, or start there. The loop bar has the same − and +, also
   while the mix plays: then the loop changes on its next beat, for that play only, and a loop outside a mix goes back to
   the song's own pitch when you leave it. If **Stems** is on, the drums keep their pitch and only the rest moves.
-- There are no presets. **Auto** sets everything from both songs' analysis; tap it again for another take. It learns from
-  the transitions you save (**⋯ → Forget what Auto learned** starts it over). **Reset** clears one button.
+- There are no presets and nothing is set for you. **Reset** clears one button.
 - **Curves**: drag the line anywhere to bend it there. Points snap to beats and the midpoint (hold Alt for free).
   Double-click or right-click a point to remove it; a line can leave a point smoothly or straight.
 - **The decks** show one waveform per song, coloured by **Frequency** (bass red, mids green, highs blue)
@@ -135,7 +124,7 @@ Tap a button above the waveforms and its curves are on both songs, ready to drag
   plays in, and uses it to choose transitions, order songs and slide loops into key.
 - **Tempo match**: during the window the incoming song is time-stretched to the outgoing song's tempo
   without changing its key, then eases back to its own tempo over 16 beats. Songs more than 10% apart
-  are never stretched; they get a short crossfade.
+  are never stretched; they are not beat-matched.
 - Edits apply to a draft: **Save** keeps them, **✕** asks before discarding. **Undo** (⌘Z) steps back.
 
 ## Playback
