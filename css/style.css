@@ -255,6 +255,7 @@ body:not([data-tool=loop]) .loopbar { display: none; }
 .loopbar button { min-width: 36px; padding: 4px 8px; font-variant-numeric: tabular-nums; }
 .loopbar button.on, .loopbar button.armed { background: var(--green); color: var(--on-loop); font-weight: 700; }
 .loopbar .gap { width: 10px; }
+.loopbar .ldeck { display: inline-flex; align-items: center; gap: 6px; margin-right: 14px; } .loopbar .ldeck select { width: 116px; } .loopbar .ldeck b { display: inline-grid; } .loopbar .lsec { min-width: 52px; font-weight: 700; font-variant-numeric: tabular-nums; }
 .loopbar .lpv { min-width: 28px; text-align: center; font-weight: 700; font-variant-numeric: tabular-nums; }
 
 /* ---------- tools: each button draws its own curve ---------- */
